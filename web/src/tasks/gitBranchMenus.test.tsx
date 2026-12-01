@@ -19,7 +19,7 @@ function setup(page: 'task' | 'history', remote: boolean, initialPending = false
   sessionStorage.setItem('bugflow.sessionToken', 'test-token');
   const initial = deferredResponse(), refresh = deferredResponse(), mutation = deferredResponse();
   const deviceId = remote ? 'remote' : 'local';
-  const project = { id: 'p', deviceId, name: 'Codex', cwd: '/repo', online: true, gitBranches: true };
+  const project = { id: 'p', deviceId, name: 'Codex', cwd: '/repo', commonDirectories: ['/repo/work'], online: true, gitBranches: true };
   const response = (current = 'main') => Response.json(remote ? { status: 'completed', result: state(current) } : state(current));
   let reads = 0;
   let refreshSignal: AbortSignal | null | undefined;
@@ -91,6 +91,26 @@ describe.each(['task', 'history'] as const)('%s branch menu', page => {
     expect(screen.queryByRole('button', { name: 'feature/work' })).toBeNull();
     await act(async () => { fixture.initial.resolve(fixture.response()); });
     expect(await screen.findByRole('button', { name: 'feature/work' })).toBeTruthy();
+    fixture.client.clear();
+  });
+
+  it('supersedes an in-flight directory read and keeps showing the selected directory', async () => {
+    const fixture = setup(page, true, true);
+    const user = userEvent.setup();
+    await openMode();
+    const reads = () => fixture.fetchMock.mock.calls.filter(([url]) => url === '/api/task-center/git');
+    await waitFor(() => expect(reads()).toHaveLength(1));
+    await user.click(screen.getByLabelText('工作目录：/repo'));
+    await user.click(screen.getByRole('button', { name: /\/repo\/work/ }));
+    await waitFor(() => expect(reads()).toHaveLength(2));
+    const [initial, selected] = reads().map(([, init]) => JSON.parse(String(init?.body)));
+    expect(selected).toMatchObject({ cwd: '/repo/work', readScope: initial.readScope, readSequence: initial.readSequence + 1 });
+    expect(initial.readScope).toMatch(/^[a-f0-9-]{36}$/);
+    expect(reads()[0]![1]?.signal?.aborted).toBe(true);
+    await act(async () => { fixture.refresh.resolve(fixture.response('feature/work')); });
+    await waitFor(() => expect(screen.getByLabelText('Git 分支').textContent).toContain('feature/work'));
+    await act(async () => { fixture.initial.resolve(fixture.response('main')); });
+    expect(screen.getByLabelText('Git 分支').textContent).toContain('feature/work');
     fixture.client.clear();
   });
 });

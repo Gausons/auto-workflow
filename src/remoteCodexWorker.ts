@@ -292,7 +292,8 @@ export class RemoteCodexWorker {
     return this.gitSync;
   }
   private async syncGitOnce() {
-    const snapshot = await this.request('GET') as TaskCenterData;
+    const params = new URLSearchParams({ deviceId: this.deviceId, scope: 'git' });
+    const snapshot = await this.request('GET', undefined, `/api/task-center/device-state?${params}`) as TaskCenterData;
     await syncRemoteGit({ request: this.request, deviceId: this.deviceId, directory: this.directory, projects: () => this.projects() }, snapshot);
   }
   private async syncOnce(includeGit: boolean) {

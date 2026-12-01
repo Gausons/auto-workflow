@@ -110,6 +110,86 @@ test('WebSocket execution feedback commits before acknowledgment, rejects anothe
   assert.equal(f.db.readTaskCenter('default').executions[0].output?.length, output.length);
 });
 
+test('a branch read wakes only its connector and is available in full and Git-only snapshots', { timeout: 20_000 }, async t => {
+  const f = await fixture(t);
+  f.db.mutateTaskCenter('default', state => {
+    const device = state.devices.find(item => item.id === 'remote')!;
+    device.capabilities = { gitBranches: true };
+    device.codexProjects = [{ id: 'project', cwd: f.rootDir, name: 'Codex', models: [{ id: 'model', name: 'Model' }] }];
+  });
+  const device = await f.connect({ type: 'subscribe', channel: 'device-control', deviceId: 'remote', token: f.tokens.connector });
+  const other = await f.connect({ type: 'subscribe', channel: 'device-control', deviceId: 'another-device', token: f.tokens.connector });
+  await device.next('ready'); await other.next('ready');
+  const version = f.db.readTaskCenterVersion('default'), requestId = randomUUID();
+  const submit = await fetch(f.base + '/api/task-center/git', { method: 'POST',
+    headers: { Authorization: `Bearer ${f.tokens.owner}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId: 'remote', projectId: 'project', action: 'list', requestId }) });
+  assert.equal(submit.status, 200); await submit.json();
+  const hint = await device.next('device-control');
+  assert.deepEqual(hint, { type: 'device-control', version, scope: 'git' });
+  assert.equal(other.queue.some(item => item.type === 'device-control'), false);
+  const read = (id: string, scope: string, token: string) => fetch(f.base + `/api/task-center/device-state?deviceId=${id}${scope}`, { headers: { Authorization: `Bearer ${token}` } });
+  for (const scope of ['', '&scope=git']) {
+    const response = await read('remote', scope, f.tokens.connector);
+    assert.equal(response.status, 200);
+    const state = await response.json() as { gitRequests: { id: string }[]; executions: Execution[]; devices: { codexProjects: { models?: { id: string }[] }[] }[] };
+    assert.deepEqual(state.gitRequests.map(item => item.id), [requestId]);
+    assert.deepEqual(state.executions.map(item => item.id), scope ? [] : [f.job.id]);
+    assert.equal(state.devices[0].codexProjects[0].models?.[0].id, scope ? undefined : 'model');
+    const unrelated = await read('another-device', scope, f.tokens.connector);
+    assert.deepEqual((await unrelated.json() as { gitRequests: unknown[] }).gitRequests, []);
+  }
+  for (const [token, status] of [[f.tokens.owner, 403], [f.tokens.viewer, 403], [f.tokens.other, 404]] as const) {
+    const response = await read('remote', '&scope=git', token); assert.equal(response.status, status); await response.json();
+  }
+});
+
+test('branch result wait returns on report and rechecks the caller after waiting', { timeout: 20_000 }, async t => {
+  const f = await fixture(t);
+  f.db.mutateTaskCenter('default', state => {
+    state.devices[0].capabilities = { gitBranches: true };
+    state.devices[0].codexProjects = [{ id: 'p', cwd: f.rootDir, name: 'Codex' }];
+  });
+  const post = async (path: string, token: string, body: Record<string, unknown>) => {
+    const response = await fetch(f.base + '/api/task-center/' + path, { method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    assert.equal(response.status, 200); await response.json();
+  };
+  const result = { repository: true, current: 'main', changes: 0, branches: ['main'] };
+  const submit = (requestId: string) => post('git', f.tokens.owner, { deviceId: 'remote', projectId: 'p', action: 'list', requestId });
+  const action = (requestId: string, action: string) => post('git-action', f.tokens.connector,
+    { requestId, action, ...(action === 'report' && { status: 'completed', result }) });
+  const wait = (id: string, token: string, ms = 3000) => fetch(f.base + `/api/task-center/git?requestId=${id}&waitMs=${ms}`, { headers: { Authorization: `Bearer ${token}` } });
+  const id = randomUUID();
+  await submit(id);
+  const version = f.db.readTaskCenterVersion('default');
+  for (const [token, ms, status] of [[f.tokens.connector, 3000, 403], [f.tokens.other, 3000, 404], [f.tokens.owner, 3001, 400]] as const) {
+    const response = await wait(id, token, ms); assert.equal(response.status, status); await response.json();
+  }
+  let settled = false;
+  const accepted = once(f.app.server, 'request');
+  const pending = wait(id, f.tokens.owner).then(response => { settled = true; return response; });
+  await accepted;
+  await action(id, 'claim'); await action(id, 'verify');
+  assert.equal(settled, false);
+  const reportingAt = performance.now();
+  await action(id, 'report');
+  const response = await pending;
+  assert.ok(performance.now() - reportingAt < 2500, 'report should wake the HTTP waiter before its 3 second timeout');
+  assert.equal(response.status, 200);
+  const receipt = await response.json() as { status: string; result: unknown };
+  assert.equal(receipt.status, 'completed'); assert.deepEqual(receipt.result, result);
+  assert.equal(f.db.readTaskCenterVersion('default'), version);
+
+  const second = randomUUID();
+  await submit(second); await action(second, 'claim');
+  const received = once(f.app.server, 'request'), revoked = wait(second, f.tokens.owner);
+  await received;
+  f.db.logout(f.tokens.owner);
+  await action(second, 'report');
+  const denied = await revoked; assert.equal(denied.status, 401); await denied.json();
+});
+
 test('live WebSockets follow revoked permissions and server shutdown releases every connection', { timeout: 20_000 }, async t => {
   const f = await fixture(t);
   const device = await f.connect({ type: 'subscribe', channel: 'device-control', deviceId: 'remote', token: f.tokens.connector }); await device.next('ready');

@@ -35,3 +35,15 @@ it('aborts waits and removes listeners without reading or resubmitting a command
   stop.abort(); await expect(running).rejects.toMatchObject({ name: 'AbortError' });
   update(target, 'ours', 'completed'); await Promise.resolve(); expect(read).not.toHaveBeenCalled();
 });
+
+it('starts the next long poll immediately after the previous wait and bounds it by the deadline', async () => {
+  vi.useFakeTimers();
+  const read = vi.fn()
+    .mockImplementationOnce((waitMs: number) => new Promise(resolve => setTimeout(() => resolve({ status: 'running' }), waitMs)))
+    .mockResolvedValueOnce({ status: 'completed' });
+  const loading = waitForRemoteRequest(client(), 'gitRequests', 'ours', { status: 'pending' }, read, 4000, undefined, true);
+  expect(read.mock.calls).toEqual([[3000]]);
+  await vi.advanceTimersByTimeAsync(3000);
+  await expect(loading).resolves.toEqual({ status: 'completed' });
+  expect(read.mock.calls).toEqual([[3000], [1000]]);
+});

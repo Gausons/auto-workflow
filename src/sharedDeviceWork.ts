@@ -5,12 +5,12 @@ import { httpError } from './rbac.js';
 type Database = ReturnType<typeof openDatabase>;
 export type DeviceWorkKind = 'execution' | 'report' | 'directory' | 'git' | 'handoff' | 'sourceContext' | 'transferSource' | 'transferTarget';
 
-export function sharedDeviceScopes(database: Database, origin: string, accountId: string, deviceId?: string) {
+export function sharedDeviceScopes(database: Database, origin: string, accountId: string, deviceId?: string, readState = database.readTaskCenter) {
   const teams = new Map<string, { tenantId: string; memberId: string; devices: Set<string>; data: TaskCenterData }>();
   for (const share of database.workspaceDevices.destinations(origin, accountId, deviceId)) {
     let team = teams.get(share.tenantId);
     if (!team) {
-      team = { tenantId: share.tenantId, memberId: share.memberId, devices: new Set(), data: database.readTaskCenter(share.tenantId) };
+      team = { tenantId: share.tenantId, memberId: share.memberId, devices: new Set(), data: readState(share.tenantId) };
       teams.set(share.tenantId, team);
     }
     if (team.data.devices.some(d => d.sharedFromPersonal && d.id === share.deviceId && d.owner === share.memberId)) team.devices.add(share.deviceId);
@@ -51,7 +51,7 @@ export function sharedWorkRoute(database: Database, origin: string, accountId: s
     return target && scope.devices.has(target);
   });
   if (!matches.length) return;
-  if (matches.length !== 1 || deviceWorkTarget(database.readTaskCenter(origin), kind, id)) throw httpError(409, '设备请求标识冲突，请核对原记录');
+  if (matches.length !== 1 || (kind === 'git' && database.remoteGitReads.get(origin, id)) || deviceWorkTarget(database.readTaskCenter(origin), kind, id)) throw httpError(409, '设备请求标识冲突，请核对原记录');
   const scope = matches[0];
   return { tenantId: scope.tenantId, memberId: scope.memberId, deviceId: deviceWorkTarget(scope.data, kind, id)! };
 }

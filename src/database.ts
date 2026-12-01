@@ -1,4 +1,6 @@
 import { createSearchVectorStore } from './searchVectorStore.js';
+import { createDeviceControlState } from './storage/deviceControlState.js';
+import { createRemoteGitReadStore } from './storage/remoteGitReads.js';
 import { openPostgres, postgresConfig } from './storage/postgres.js';
 import type { Connection } from './storage/connection.js';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
@@ -64,6 +66,8 @@ export function openDatabase(environment: Record<string, string | undefined>) {
     data.devices.push(...workspaceDevices.devices(tenantId));
     return data;
   }
+
+  const deviceControl = createDeviceControlState(db, readTaskCenter);
 
   function transaction<T>(fn: () => T): T {
     db.exec('BEGIN');
@@ -163,7 +167,7 @@ export function openDatabase(environment: Record<string, string | undefined>) {
     return { tenantId, version, changes };
   }
   function mutateTaskCenter<T>(tenantId: string, update: (data: TaskCenterData) => T): T {
-    const { result, events } = transaction(() => {
+    const { result, data, events } = transaction(() => {
       const data = readTaskCenter(tenantId), before = taskCenterState(data), historyIds = new Set<string>();
       pendingHistoryIds = historyIds;
       let result: T;
@@ -182,8 +186,9 @@ export function openDatabase(environment: Record<string, string | undefined>) {
         }
       }
       for (const [team, devices] of teams) events.push(saveChange(team, readStoredCenter(team), { devices }));
-      return { result, events };
+      return { result, data, events };
     });
+    deviceControl.committed(tenantId, data, events[0]!.changes);
     for (const event of events) for (const listener of taskCenterListeners.get(event.tenantId) || []) listener(event.version, event.changes);
     return result;
   }
@@ -374,6 +379,11 @@ export function openDatabase(environment: Record<string, string | undefined>) {
     },
     isTeamWorkspace: (tenantId: string) => Boolean(db.prepare('SELECT 1 FROM team_workspaces WHERE tenant_id = ?').get(tenantId)),
     readTaskCenter,
+    remoteGitReads: createRemoteGitReadStore(db, transaction),
+    readDeviceOwner: deviceControl.readDeviceOwner,
+    readDeviceGitState: deviceControl.readDeviceGitState,
+    readLegacyGitRequest: deviceControl.readLegacyGitRequest,
+    readDeviceControlState: deviceControl.readDeviceControlState,
     readTaskCenterVersion: (tenantId: string) => readTaskCenterProjection(() => taskCenterVersion(db.prepare(
       "SELECT payload::json -> 'syncVersion' AS version FROM task_centers WHERE tenant_id = ?"
     ).get(tenantId)?.version), () => readTaskCenter(tenantId).syncVersion || 0),

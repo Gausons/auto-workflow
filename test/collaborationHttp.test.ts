@@ -42,17 +42,21 @@ test('only team members can read collaborations and only execution roles can pub
   const base = '/api/workspaces/collaborations';
   assert.equal((await request('', base)).status, 401);
   assert.equal((await request(owner.token, base)).status, 400);
-  const { deploymentToken } = await post<{ deploymentToken: string }>(token, '/api/auth/device-deployment', {}, 201);
-  const connector = await post<{ token: string }>('', '/api/auth/device-deployment/exchange', { deploymentToken }, 200);
   const participants = ['api', 'web'].map(name => ({
     name, responsibility: `实现 ${name} 模块`, projectId: 'repo', deviceId: `device-${name}`
   }));
-  for (const p of participants) {
+  async function connectDevice(p: (typeof participants)[number]) {
+    const { deploymentToken } = await post<{ deploymentToken: string }>(token, '/api/auth/device-deployment', {}, 201);
+    const connector = await post<{ token: string }>('', '/api/auth/device-deployment/exchange', { deploymentToken }, 200);
     await post(connector.token, '/api/task-center', {
       action: 'heartbeat', deviceId: p.deviceId, name: p.name, agents: ['codex'], capabilities: { collaborationSessions: true }, sessions: [],
       codexProjects: [{ id: 'repo', cwd: `/repo/${p.name}`, name: p.name, agent: 'codex', protocol: 'acp' }]
     }, 200);
+    return connector.token;
   }
+  const apiDevice = await connectDevice(participants[0]);
+  const webDevice = await connectDevice(participants[1]);
+  assert.notEqual(apiDevice, webDevice);
   const input = { title: '联调登录', goal: '交付登录功能', participants, requestId: randomUUID() };
   assert.equal((await request(viewer.token, base, 'POST', input)).status, 403);
   const { id } = await post<{ id: string }>(token, base, input, 201);
@@ -69,26 +73,31 @@ test('only team members can read collaborations and only execution roles can pub
   assert.equal(updated.documents[0].body, doc.body);
   const run = { requestId: randomUUID(), revision: updated.revision, participantId: doc.toParticipantId, documentIds: [document.id] };
   assert.equal((await request(viewer.token, `${endpoint}/runs`, 'POST', run)).status, 403);
-  assert.equal((await request(connector.token, endpoint)).status, 403);
-  assert.equal((await request(connector.token, `${endpoint}/runs`, 'POST', run)).status, 403);
+  assert.equal((await request(apiDevice, endpoint)).status, 403);
+  assert.equal((await request(apiDevice, `${endpoint}/runs`, 'POST', run)).status, 403);
   assert.equal((await request(token, `${endpoint}/other`, 'POST', {})).status, 404);
   assert.equal((await request(token, `${endpoint}/documents`, 'GET')).status, 404);
   const execution = await post<{ executionId: string }>(token, `${endpoint}/runs`, run, 202);
-  const snapshot = async (suffix = '') => (await (await request(connector.token, '/api/task-center' + suffix)).json()) as TaskCenterData;
-  const sync = await snapshot();
+  const snapshot = async (deviceToken: string, suffix = '') => {
+    const response = await request(deviceToken, '/api/task-center' + suffix);
+    assert.equal(response.status, 200);
+    return await response.json() as TaskCenterData;
+  };
+  const sync = await snapshot(apiDevice);
   assert.ok(!('collaborations' in sync));
   assert.ok(!JSON.stringify(sync).includes(doc.body));
-  const source = await snapshot('/device-state?deviceId=device-api');
+  const source = await snapshot(apiDevice, '/device-state?deviceId=device-api');
   assert.ok(!JSON.stringify(source).includes(doc.body));
-  const destination = await snapshot('/device-state?deviceId=device-web');
+  const destination = await snapshot(webDevice, '/device-state?deviceId=device-web');
   assert.equal(destination.executions[0].id, execution.executionId);
   assert.ok(destination.executions[0].prompt.includes(doc.body));
   const heartbeat = { action: 'heartbeat', deviceId: 'device-web', name: 'web', agents: ['codex'], sessions: [] };
-  await post(connector.token, '/api/task-center', heartbeat, 200);
+  await post(apiDevice, '/api/task-center', heartbeat, 403);
+  await post(webDevice, '/api/task-center', heartbeat, 200);
   const claim = { action: 'claim', executionId: execution.executionId };
-  assert.equal((await request(connector.token, '/api/task-center/execution-action', 'POST', claim)).status, 422);
-  await post(connector.token, '/api/task-center', { ...heartbeat, capabilities: { collaborationSessions: true } }, 200);
-  await post(connector.token, '/api/task-center/execution-action', claim, 200);
+  assert.equal((await request(webDevice, '/api/task-center/execution-action', 'POST', claim)).status, 422);
+  await post(webDevice, '/api/task-center', { ...heartbeat, capabilities: { collaborationSessions: true } }, 200);
+  await post(webDevice, '/api/task-center/execution-action', claim, 200);
   const browserSnapshot = await (await request(token, '/api/task-center')).json() as TaskCenterData;
   assert.ok(!('collaborations' in browserSnapshot));
   assert.ok(browserSnapshot.tasks.some(item => item.id === initial.parentTaskId));

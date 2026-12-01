@@ -279,6 +279,17 @@ describe('NewTaskPage', () => {
     expect(reads).toHaveLength(2);
   });
 
+  it('reuses the default directory result when its absolute path is selected explicitly', async () => {
+    const fetchMock = setup(['work.execute'], false, false, null, true, true, false,
+      [{ ...targets.projects[0], commonDirectories: ['/repo'] }]);
+    await screen.findByText('main');
+    await userEvent.setup().click(screen.getByLabelText('工作目录：/repo'));
+    fireEvent.click(screen.getByRole('button', { name: '/repo' }));
+    expect(screen.getByLabelText('工作目录')).toHaveProperty('value', '/repo');
+    expect(screen.getByLabelText('Git 分支').textContent).toContain('main');
+    expect(fetchMock.mock.calls.filter(([path]) => path === '/api/task-center/git')).toHaveLength(1);
+  });
+
   it('shows remote branches and sends create operations to the selected device', async () => {
     const fetchMock = setup(['work.execute'], false, true);
     const user = userEvent.setup();

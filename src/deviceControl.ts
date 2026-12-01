@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { openDatabase } from './database.js';
 import { sharedDeviceScopes } from './sharedDeviceWork.js';
 import { httpError, permissionsFor } from './rbac.js';
-import type { TaskCenterData } from '../shared/taskTypes.js';
+import type { GitRequest, TaskCenterData } from '../shared/taskTypes.js';
 
 // Notifications contain no commands. Claims and durable receipts remain the
 // authority for execution; reconnects always reconcile the current device state.
@@ -16,32 +16,84 @@ function controlKey(data: TaskCenterData, deviceId: string) {
   ]);
 }
 
+function requestDeviceId(params: URLSearchParams) {
+  const deviceId = params.get('deviceId');
+  if (!deviceId || deviceId === 'local' || !/^[a-zA-Z0-9_-]{1,80}$/.test(deviceId) || params.getAll('deviceId').length !== 1) throw httpError(400, '设备标识无效');
+  return deviceId;
+}
+
+function assertOwner(data: Pick<TaskCenterData, 'devices'>, deviceId: string, userId: string) {
+  const device = data.devices.find(item => item.id === deviceId);
+  if (!device) throw httpError(404, '设备不存在');
+  if (device.owner !== userId) throw httpError(403, '只有目标设备连接器账号可以读取控制状态');
+  if (device.sharedFromPersonal) throw httpError(403, '共享设备使用个人空间的连接器领取任务');
+}
+
+const workerRequest = (request: GitRequest) => request.workerId ? { ...request, id: request.workerId } : request;
+
 export function createDeviceControl(database: ReturnType<typeof openDatabase>, tenantId: string) {
   const connections = new Set<ServerResponse>();
-  const snapshot = (params: URLSearchParams, userId: string, boundDevice?: string): TaskCenterData => {
-    const deviceId = params.get('deviceId');
-    if (!deviceId || deviceId === 'local' || !/^[a-zA-Z0-9_-]{1,80}$/.test(deviceId) || params.getAll('deviceId').length !== 1) throw httpError(400, '设备标识无效');
-    const data = database.readTaskCenter(tenantId);
-    const device = data.devices.find(item => item.id === deviceId);
-    if (!device) throw httpError(404, '设备不存在');
-    if (device.owner !== userId) throw httpError(403, '只有目标设备连接器账号可以读取控制状态');
-    const state: TaskCenterData = { syncVersion: data.syncVersion || 0, tasks: [], sessions: [], devices: [device],
-      executions: [], handoffs: [], directoryRequests: [], gitRequests: [] };
-    const append = (center: TaskCenterData) => {
-      state.executions.push(...(center.executions || []).filter(job => job.deviceId === deviceId || job.contextSourceDeviceId === deviceId));
-      state.directoryRequests!.push(...(center.directoryRequests || []).filter(r => r.deviceId === deviceId));
-      state.gitRequests!.push(...(center.gitRequests || []).filter(r => r.deviceId === deviceId).map(r => ({ ...r, id: r.workerId || r.id })));
-    };
-    if (device.sharedFromPersonal) throw httpError(403, '共享设备使用个人空间的连接器领取任务');
-    append(data);
-    if (boundDevice !== undefined && boundDevice !== deviceId) return state;
-    for (const scope of sharedDeviceScopes(database, tenantId, userId, deviceId)) {
-      if (scope.devices.has(deviceId)) append(scope.data);
+  const controlState = (deviceId: string, userId: string, boundDevice: string | undefined, gitOnly: boolean): TaskCenterData => {
+    const readState = (space: string): TaskCenterData => gitOnly
+      ? { ...database.readDeviceGitState(space, deviceId), tasks: [], sessions: [], handoffs: [], executions: [] }
+      : database.readDeviceControlState(space, deviceId);
+    const state = readState(tenantId);
+    assertOwner(state, deviceId, userId);
+    const gitRequests = (state.gitRequests || []).map(workerRequest);
+    const directoryRequests = state.directoryRequests || [];
+    if (boundDevice === undefined || boundDevice === deviceId) {
+      for (const scope of sharedDeviceScopes(database, tenantId, userId, deviceId, readState)) {
+        if (!scope.devices.has(deviceId)) continue;
+        state.executions.push(...scope.data.executions);
+        directoryRequests.push(...(scope.data.directoryRequests || []));
+        gitRequests.push(...(scope.data.gitRequests || []).map(workerRequest));
+      }
     }
-    return state;
+    return { ...state, directoryRequests, gitRequests };
   };
+  const snapshot = (params: URLSearchParams, userId: string, boundDevice?: string) => {
+    const deviceId = requestDeviceId(params);
+    const state = controlState(deviceId, userId, boundDevice, params.get('scope') === 'git');
+    return { ...state, gitRequests: [...(state.gitRequests || []), ...database.remoteGitReads.pending(tenantId, deviceId)] };
+  };
+  function subscribe(params: URLSearchParams, userId: string, send: (version: number, scope?: 'git') => void, onError: (error: unknown) => void,
+    boundDevice?: string | (() => string | undefined)) {
+    const deviceId = requestDeviceId(params);
+    let key: string | undefined, version = 0;
+    let pending = new Set<string>();
+    const newReads = () => {
+      const requests = database.remoteGitReads.pending(tenantId, deviceId);
+      const ids = new Set(requests.filter(item => item.status === 'pending').map(item => item.id));
+      const added = [...ids].some(id => !pending.has(id));
+      pending = ids;
+      return added;
+    };
+    const check = () => {
+      const state = controlState(deviceId, userId, typeof boundDevice === 'function' ? boundDevice() : boundDevice, false);
+      const next = controlKey(state, deviceId), added = newReads();
+      version = state.syncVersion || 0;
+      if (key !== next) { key = next; send(version); }
+      else if (added) send(version, 'git');
+    };
+    const unsubscribe = database.subscribeTaskCenter(tenantId, (updated, changes) => {
+      // Independent server processes can advance the version without calling this listener.
+      if (updated === version + 1 && !changes.executions && !changes.directoryRequests && !changes.gitRequests && !changes.devices?.includes(deviceId)) {
+        version = updated; return;
+      }
+      try { check(); } catch (error) { onError(error); }
+    });
+    const unsubscribeGit = database.remoteGitReads.subscribe(tenantId, deviceId, () => {
+      try {
+        if (database.readDeviceOwner(tenantId, deviceId) !== userId) throw httpError(403, '只有目标设备连接器账号可以读取控制状态');
+        if (newReads()) send(version, 'git');
+      } catch (error) { onError(error); }
+    });
+    const close = () => { unsubscribe(); unsubscribeGit(); };
+    try { check(); } catch (error) { close(); throw error; }
+    return { check, close };
+  }
   return {
-    snapshot,
+    snapshot, subscribe,
     syncSnapshot(userId: string, boundDevice?: string): TaskCenterData {
       const data = database.readTaskCenter(tenantId);
       const devices = data.devices.filter(device => device.owner === userId && !device.sharedFromPersonal)
@@ -64,50 +116,41 @@ export function createDeviceControl(database: ReturnType<typeof openDatabase>, t
       return { syncVersion: data.syncVersion, tasks: [], devices, sessions, handoffs,
         executions: (data.executions || []).filter(job => !job.collaborationId && (owned.has(job.deviceId) || owned.has(job.contextSourceDeviceId || ''))),
         directoryRequests: data.directoryRequests?.filter(item => owned.has(item.deviceId)),
-        gitRequests: data.gitRequests?.filter(item => owned.has(item.deviceId)) };
-    },
-    subscribe(params: URLSearchParams, userId: string, send: (version: number) => void, onError: (error: unknown) => void, boundDevice?: string) {
-      let key: string | undefined;
-      const check = () => {
-        const data = snapshot(params, userId, boundDevice), next = controlKey(data, data.devices[0].id);
-        if (key !== next) { key = next; send(data.syncVersion || 0); }
-      };
-      const unsubscribe = database.subscribeTaskCenter(tenantId, () => { try { check(); } catch (error) { onError(error); } });
-      try { check(); } catch (error) { unsubscribe(); throw error; }
-      return { check, close: unsubscribe };
+        gitRequests: [...(data.gitRequests || []).filter(item => owned.has(item.deviceId)), ...devices.flatMap(device => database.remoteGitReads.pending(tenantId, device.id))] };
     },
     close() { for (const response of connections) response.end(); },
     async serve(req: IncomingMessage, res: ServerResponse, params: URLSearchParams, userId: string) {
-      const initial = snapshot(params, userId), deviceId = initial.devices[0].id;
       const token = /^Bearer ([^\s]+)$/.exec(req.headers.authorization || '')?.[1];
-      let key: string | undefined;
-      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform',
-        Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-      res.flushHeaders(); connections.add(res);
-      const publish = () => {
-        if (res.destroyed || res.writableEnded) return;
-        try {
-          const principal = database.authenticateSession(token);
-          if (!principal || principal.tenant.id !== tenantId || principal.user.id !== userId || !permissionsFor(principal.user.role).includes('work.execute')) { res.end(); return; }
-          const data = snapshot(params, userId, principal.connectorDeviceId), next = controlKey(data, deviceId);
-          if (next === key) return;
-          key = next;
-          if (!res.write(`event: device-control\ndata: ${JSON.stringify({ version: data.syncVersion })}\n\n`)) res.end();
-        } catch { res.end(); }
+      const authorize = () => {
+        const principal = database.authenticateSession(token);
+        if (!principal || principal.tenant.id !== tenantId || principal.user.id !== userId || !permissionsFor(principal.user.role).includes('work.execute')) throw httpError(403, '设备控制权限已失效');
+        return principal;
       };
-      const unsubscribe = database.subscribeTaskCenter(tenantId, publish);
+      const subscription = subscribe(params, userId, (version, scope) => {
+        if (res.destroyed || res.writableEnded) return;
+        authorize();
+        if (!res.headersSent) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+          connections.add(res);
+        }
+        if (!res.write(`event: device-control\ndata: ${JSON.stringify({ version, scope })}\n\n`)) res.end();
+      }, () => res.end(), () => authorize().connectorDeviceId);
       const timer = setInterval(() => {
-        publish(); // Includes changes committed by another server process.
-        if (!res.destroyed && !res.writableEnded && !res.write(': keep-alive\n\n')) res.end();
+        try {
+          authorize();
+          subscription.check(); // Includes changes committed by another server process.
+          if (!res.destroyed && !res.writableEnded && !res.write(': keep-alive\n\n')) res.end();
+        } catch { res.end(); }
       }, 15_000);
       timer.unref();
       await new Promise<void>(resolve => {
         const close = () => {
-          clearInterval(timer); unsubscribe(); connections.delete(res);
+          clearInterval(timer); subscription.close(); connections.delete(res);
           req.off('aborted', close); res.off('close', close); resolve();
         };
         req.once('aborted', close); res.once('close', close);
-        if (res.destroyed) close(); else publish();
+        if (res.destroyed || res.writableEnded) close();
       });
     }
   };

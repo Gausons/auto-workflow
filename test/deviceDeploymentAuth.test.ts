@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -16,7 +17,8 @@ interface Result { token?: string; deploymentToken?: string; renewable?: boolean
 
 test('a deployed server can restart while its connector retains authorization and restores presence', { timeout: 30_000 }, async t => {
   const rootDir = await mkdtemp(path.join(tmpdir(), 'workflow-device-restart-'));
-  const environment = { LOCAL_EXECUTION_ENABLED: 'false', ACP_ENABLED: 'false', CODEX_EXECUTABLE: path.join(rootDir, 'missing-codex') };
+  const environment = { LOCAL_EXECUTION_ENABLED: 'false', ACP_ENABLED: 'false', CODEX_EXECUTABLE: path.join(rootDir, 'missing-codex'),
+    IDE_HISTORY_CODEX_DIR: path.join(rootDir, 'codex-history'), IDE_HISTORY_CLAUDE_DIR: path.join(rootDir, 'claude-history') };
   let app: ReturnType<typeof createApp> | undefined = createApp({ rootDir, environment });
   const stop = new AbortController();
   let running: Promise<void> | undefined;
@@ -30,39 +32,51 @@ test('a deployed server can restart while its connector retains authorization an
   const tenantId = db.authenticateSession(connector.token)!.tenant.id;
   db.close();
   const headers = { Authorization: `Bearer ${connector.token}`, 'Content-Type': 'application/json' };
-  let heartbeats = 0, ready = 0;
+  let heartbeats = 0, ready = 0, rejectedUpgrades = 0, lastError = '';
   const heartbeat = async () => {
     const response = await fetch(base + '/api/task-center', { method: 'POST', headers,
       body: JSON.stringify({ action: 'heartbeat', deviceId: 'restart-device', name: '重启测试设备', agents: [], sessions: [] }) });
     await response.json();
-    if (!response.ok) throw Object.assign(new Error('heartbeat rejected'), { status: response.status });
+    if (!response.ok) throw Object.assign(new Error(`heartbeat HTTP ${response.status}`), { status: response.status });
     heartbeats++;
   };
   await heartbeat();
   running = runDeviceControl({ signal: stop.signal, heartbeatMs: 60_000, pollMs: 60_000,
     async work() {}, async controls() {}, heartbeat,
-    onError(error) { if (error instanceof Error && 'status' in error && [401, 403].includes(Number(error.status))) throw error; },
+    onError(error) {
+      lastError = String(error);
+      if (error instanceof Error && 'status' in error && [401, 403].includes(Number(error.status))) throw error;
+    },
     subscribe: (wake, signal) => watchDeviceUpdates({ url: new URL('/api/realtime', base), token: connector.token,
-      deviceId: 'restart-device', signal, wake, onReady() { ready++; }, onError() {} })
+      deviceId: 'restart-device', signal, wake, onReady() { ready++; }, onError(error) { lastError = String(error); } })
   });
-  const waitFor = async (condition: () => boolean) => {
+  const waitFor = async (stage: string, condition: () => boolean) => {
     const deadline = Date.now() + 10_000;
-    while (!condition()) { assert.ok(Date.now() < deadline, 'connector did not recover'); await delay(20); }
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, `${stage}: ready=${ready}, heartbeats=${heartbeats}, rejectedUpgrades=${rejectedUpgrades}, lastError=${lastError}`);
+      await delay(20);
+    }
   };
-  await waitFor(() => ready === 1 && heartbeats >= 2);
+  await waitFor('initial connection', () => ready === 1 && heartbeats >= 2);
   await app.close(); app = undefined;
-  // Ensure a reconnect attempt encounters an unavailable server.
-  await delay(1200);
-  app = createApp({ rootDir, environment });
-  // Simulate a deployment long enough for the old presence timestamp to expire.
-  const reopened = openDatabase(app.databaseKey);
+  const outage = createServer((_req, res) => res.writeHead(503).end());
+  outage.on('upgrade', (_req, socket) => {
+    socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    rejectedUpgrades++;
+  });
+  outage.listen(address.port, '127.0.0.1'); await once(outage, 'listening');
   try {
-    assert.equal(reopened.authenticateSession(connector.token)?.scope, 'connector');
-    reopened.mutateTaskCenter(tenantId, data => { data.devices[0].lastSeen = new Date(0).toISOString(); });
-  } finally { reopened.close(); }
+    app = createApp({ rootDir, environment });
+    const reopened = openDatabase(app.databaseKey);
+    try {
+      assert.equal(reopened.authenticateSession(connector.token)?.scope, 'connector');
+      reopened.mutateTaskCenter(tenantId, data => { data.devices[0].lastSeen = new Date(0).toISOString(); });
+    } finally { reopened.close(); }
+    await waitFor('reconnect while unavailable', () => rejectedUpgrades > 0);
+  } finally { await new Promise<void>(resolve => outage.close(() => resolve())); }
   const before = heartbeats;
   app.server.listen(address.port, '127.0.0.1'); await once(app.server, 'listening');
-  await waitFor(() => ready >= 2 && heartbeats > before);
+  await waitFor('presence after restart', () => ready >= 2 && heartbeats > before);
   const response = await fetch(base + '/api/task-center', { headers });
   assert.equal(response.status, 200);
   const snapshot = await response.json() as { devices: Array<{ id: string; online: boolean }> };
@@ -229,7 +243,8 @@ test('migration 10 leaves existing device sessions on their original expiry', as
   const oldSession = db.exchangeDeviceDeployment(db.issueDeviceDeployment(browser.token).deploymentToken);
   db.close();
   const raw = rawDatabase(key);
-  raw.prepare('ALTER TABLE device_connector_sessions DROP COLUMN renewable').run();
+  raw.prepare('ALTER TABLE device_connector_sessions DROP COLUMN renewable, DROP COLUMN device_id').run();
+  raw.prepare('DROP TABLE workspace_device_shares, remote_git_reads').run();
   raw.prepare('DELETE FROM schema_migrations WHERE version >= 10').run();
   raw.close();
   const upgraded = openDatabase(key);

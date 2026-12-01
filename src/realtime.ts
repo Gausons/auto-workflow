@@ -43,7 +43,7 @@ export function createRealtime(server: Server, database: Database, runtimeFor: (
         if (!principal || current.tenant.id !== principal.tenant.id || current.user.id !== principal.user.id ||
           !permissionsFor(current.user.role).includes(permissionForRealtimeChannel(subscription?.channel) || '')) throw httpError(403, '实时连接权限已失效');
         const deviceId = subscription?.channel === 'device-control' ? subscription.deviceId : undefined;
-        if (deviceId && database.readTaskCenter(current.tenant.id).devices.find(item => item.id === deviceId)?.owner !== current.user.id) throw httpError(403, '设备不属于此账号');
+        if (deviceId && database.readDeviceOwner(current.tenant.id, deviceId) !== current.user.id) throw httpError(403, '设备不属于此账号');
         return current;
       };
       const authTimeout = setTimeout(() => fail(httpError(401, '实时连接认证超时')), 5000);

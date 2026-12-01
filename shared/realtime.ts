@@ -3,7 +3,7 @@ import type { TaskCenterUpdate } from './taskCenterSync.js';
 export const realtimeProtocol = 'workbench.v1';
 export const realtimeMaxPayload = 8_000_000;
 export type RealtimeSubscription = { channel: 'task-center'; since: number } | { channel: 'device-control'; deviceId: string };
-export type RealtimeEvent = ({ type: 'task-center' } & TaskCenterUpdate) | { type: 'device-control'; version: number };
+export type RealtimeEvent = ({ type: 'task-center' } & TaskCenterUpdate) | { type: 'device-control'; version: number; scope?: 'git' };
 export interface ExecutionFeedback {
   executionId: string; report: unknown; controlAck?: string; controlError?: unknown;
 }

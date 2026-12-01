@@ -10,7 +10,7 @@ import { taskContent } from '../shared/taskContent.js';
 import { assignmentModelError, assignmentResponseText, requestAssignmentModel } from './assignmentModelConnection.js';
 import { assignmentConnectionFor, assignmentConnectionKey, assignmentModelDeployment, assignmentModelProbe, loadAssignmentModelSettings, publicAssignmentModelSettings, storedAssignmentModelSettings, updateAssignmentModelSettings } from './assignmentModelSettings.js';
 import { createHash } from 'node:crypto';
-import { collaborationRoute, connectorActionAllowed, httpError, publicIdentity } from './rbac.js';
+import { collaborationRoute, connectorActionAllowed, httpError, permissionsFor, publicIdentity } from './rbac.js';
 import type { ExecutionFeedback, RealtimeEvent, RealtimeSubscription } from '../shared/realtime.js';
 import { createSessionDelivery } from './sessionDelivery/index.ts';
 import { createAgentHistory } from './agentHistory/index.js';
@@ -86,6 +86,7 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
   database: Database; tenant: Tenant; environment: Environment; rootDir: string; deviceServicesFor?: (id: string) => DeviceServices; validateWorkspace?: (workspace: unknown) => void;
 }) {
   const requestIdentity = new AsyncLocalStorage<Principal>();
+  const gitWaits = new Set<() => void>();
   const mode = issueSourceId(environment);
   const storedSettings = database.readSettings(tenant.id);
   const { openaiApiKey: _legacyKey, openaiModelConnections: _connections, ...persistedConfig } = storedSettings.config;
@@ -243,7 +244,37 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
     }
     if (url.pathname === '/api/task-center/git') {
       const actor = requestIdentity.getStore()!.user;
-      if (req.method === 'GET') { sendJson(res, 200, remoteGit.status(url.searchParams.get('requestId') || '', actor)); return; }
+      if (req.method === 'GET') {
+        const id = url.searchParams.get('requestId') || '';
+        const rawWait = url.searchParams.get('waitMs') ?? '0', waitMs = Number(rawWait);
+        if (!/^\d+$/.test(rawWait) || waitMs > 3000 || url.searchParams.getAll('waitMs').length > 1) throw httpError(400, '分支等待时间须为 0–3000 毫秒');
+        let request = remoteGit.status(id, actor);
+        if (waitMs && request.action === 'list' && (request.status === 'pending' || request.status === 'running')) {
+          await new Promise<void>(resolve => {
+            const done = () => { clearTimeout(timer); unsubscribe(); unsubscribeCenter(); gitWaits.delete(done); res.off('close', done); resolve(); };
+            const unsubscribe = database.remoteGitReads.subscribeResult(tenant.id, id, done);
+            const unsubscribeCenter = database.subscribeTaskCenter(tenant.id, (_version, changes) => {
+              if (!changes.gitRequests?.includes(id)) return;
+              try {
+                const status = remoteGit.status(id, actor).status;
+                if (status === 'running' || status === 'pending') return;
+              } catch { /* The response below rechecks access and reports the current error. */ }
+              done();
+            });
+            const timer = setTimeout(done, waitMs);
+            gitWaits.add(done);
+            res.once('close', done);
+            if (res.destroyed) done();
+          });
+          if (res.destroyed) return;
+          const token = /^Bearer ([^\s]+)$/i.exec(req.headers.authorization || '')?.[1];
+          const principal = database.authenticateSession(token);
+          if (!principal) throw httpError(401, '请登录个人账号');
+          if (principal.tenant.id !== tenant.id || principal.user.id !== actor.id || !permissionsFor(principal.user.role).includes('work.execute')) throw httpError(403, '无权读取分支请求');
+          request = remoteGit.status(id, actor);
+        }
+        sendJson(res, 200, request); return;
+      }
       const input = await readJson(req);
       sendJson(res, 200, input.deviceId && input.deviceId !== 'local' ? remoteGit.submit(input, actor) : await codexExecution.git(input)); return;
     }
@@ -786,7 +817,7 @@ async function ensureBugAttachmentsLoaded(bug: RuntimeIssue) {
     workspace: () => state.config.codexWorkspaceDir,
     subscribeRealtime(input: RealtimeSubscription, userId: string, send: (event: RealtimeEvent) => void, onError: (error: unknown) => void, boundDevice?: string) {
       if (input.channel === 'task-center') return taskCenterStream.subscribe(input.since, update => send({ type: 'task-center', ...update }));
-      return deviceControl.subscribe(new URLSearchParams({ deviceId: input.deviceId }), userId, version => send({ type: 'device-control', version }), onError, boundDevice);
+      return deviceControl.subscribe(new URLSearchParams({ deviceId: input.deviceId }), userId, (version, scope) => send({ type: 'device-control', version, scope }), onError, boundDevice);
     },
     async reportRealtime(deviceId: string, input: ExecutionFeedback, principal: Principal) {
       let status = 200;
@@ -802,7 +833,7 @@ async function ensureBugAttachmentsLoaded(bug: RuntimeIssue) {
         database.audit(target.tenantId, target.actor, 'api.request', '/api/task-center/execution-action', { method: 'WEBSOCKET', status });
       }
     },
-    closeStreams: () => { taskCenterStream.close(); deviceControl.close(); modelConnectionProbe?.abort(); },
+    closeStreams: () => { taskCenterStream.close(); deviceControl.close(); for (const done of gitWaits) done(); modelConnectionProbe?.abort(); },
     async handleApi(req: IncomingMessage, res: ServerResponse, url: URL, principal: Principal) {
       const { pathname } = url;
       const independent = req.method === 'POST' && (independentWrites.has(pathname) || newConversationPath.test(pathname) ||
@@ -819,6 +850,7 @@ async function ensureBugAttachmentsLoaded(bug: RuntimeIssue) {
       await groupChatPending;
       taskCenterStream.close();
       deviceControl.close();
+      for (const done of gitWaits) done();
       await vectorSearch.close();
       clearInterval(conversationTimer); conversations.close(); codexExecution.close(); configureScheduler(false); assignmentJobSeq++; await persistIssueState(); closing = true;
     }

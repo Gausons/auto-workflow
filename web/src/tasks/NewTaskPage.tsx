@@ -14,7 +14,7 @@ import type { AgentProject, TaskCenterData } from '../../../shared/taskTypes.js'
 import { ModelEffortMenu } from './ModelEffortMenu.js';
 import { ExecutionTargetPicker } from './ExecutionTargetPicker.js';
 import { DismissibleDetails } from '../components/DismissibleDetails.js';
-import { requestGitBranches } from './gitBranches.js';
+import { useGitBranchQuery, requestGitBranches } from './gitBranches.js';
 import { useTaskCenterUpdates } from './taskCenterUpdates.js';
 import { waitForRemoteRequest } from './remoteRequest.js';
 
@@ -113,14 +113,8 @@ export function NewTaskPage() {
   const project = targets.data?.projects[projectIndex];
   const canEdit = identity.data?.permissions.includes('work.execute') === true;
   const branchDirectoryPending = cwd.trim() !== branchCwd;
-  const branchKey = ['task-center', 'git', project?.deviceId || '', project?.id || '', project?.cwd || '', branchCwd] as const;
   function selectDirectory(value: string) { setCwd(value); setBranchCwd(value.trim()); }
-  const branchQuery = useQuery({
-    queryKey: branchKey,
-    staleTime: 15_000,
-    queryFn: ({ signal }) => requestGitBranches(queryClient, project!, branchCwd, 'list', undefined, signal),
-    enabled: active && canEdit && Boolean(project) && project?.online !== false && !branchDirectoryPending, retry: false
-  });
+  const { branchKey, branchQuery } = useGitBranchQuery(project, branchCwd, active && canEdit && project?.online !== false && !branchDirectoryPending);
   const branch = branchDirectoryPending ? undefined : branchQuery.data;
   const branchBusy = branchDirectoryPending || (!branch && branchQuery.isFetching) || branchMutating;
   const branchError = branchDirectoryPending ? '' : branchActionError || (branchQuery.error ? errorMessage(branchQuery.error) : '');

@@ -1,16 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import type { Device, GitBranchState, GitRequest, TaskCenterData } from '../shared/taskTypes.js';
+import type { GitReadOrder, RemoteGitReadStore } from './storage/remoteGitReads.js';
 import { httpError } from './rbac.js';
 import { insideRemoteDirectory, selectedRemoteDirectory } from './remoteDirectory.js';
 
 export type DeviceActivity = Pick<TaskCenterData, 'gitRequests' | 'executions'>;
 interface Database {
-  otherDeviceActivity?(tenantId: string, device: Device): DeviceActivity[];
-  readTaskCenter(tenantId: string): TaskCenterData;
+  isTeamWorkspace(tenantId: string): boolean;
+  otherDeviceActivity(tenantId: string, device: Device): DeviceActivity[];
+  remoteGitReads: RemoteGitReadStore;
+  readDeviceGitState(tenantId: string, deviceId: string): Pick<TaskCenterData, 'devices' | 'directoryRequests' | 'gitRequests'>;
+  readDeviceOwner(tenantId: string, deviceId: string): string | undefined;
+  readLegacyGitRequest(tenantId: string, id: string): GitRequest | undefined;
   mutateTaskCenter<T>(tenantId: string, update: (data: TaskCenterData) => T): T;
 }
 type Actor = { id?: string; sharedDeviceId?: string };
-export interface RemoteGitInput { requestId?: string; deviceId?: string; projectId?: string; cwd?: string; action?: string; branch?: unknown }
+export interface RemoteGitInput { requestId?: string; deviceId?: string; projectId?: string; cwd?: string; action?: string; branch?: unknown; readScope?: unknown; readSequence?: unknown }
+const validId = (id: unknown): id is string => typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id);
 const live = (request: GitRequest) => ['pending', 'running'].includes(request.status);
 export function assertNoRemoteGitMutation(data: DeviceActivity, deviceId: string) {
   for (const r of data.gitRequests || []) expire(r);
@@ -27,72 +33,128 @@ function branchResult(value: unknown): GitBranchState {
   if (typeof r.repository !== 'boolean' || typeof r.current !== 'string' || r.current.length > 200 || !Number.isSafeInteger(r.changes) || r.changes! < 0 || !Array.isArray(r.branches) || r.branches.length > 10000 || r.branches.some(b => typeof b !== 'string' || b.length > 200)) throw httpError(400, '分支回报无效');
   return { repository: r.repository, current: r.current, changes: r.changes!, branches: r.branches };
 }
+type Action = { requestId?: string; action?: string; status?: string; result?: unknown; message?: string };
+
+function checkDuplicate(request: GitRequest, input: RemoteGitInput, requester: string) {
+  if (request.requestedBy !== requester) throw httpError(403, '无权访问该分支请求');
+  if (request.deviceId !== input.deviceId || request.projectId !== input.projectId || request.action !== input.action ||
+      (input.cwd?.trim() && request.cwd !== input.cwd.trim()) || request.branch !== (input.action === 'list' ? undefined : input.branch)) {
+    throw httpError(409, '请求标识已用于其他分支操作');
+  }
+  expire(request);
+  return structuredClone(request);
+}
+
+function prepareRequest(data: Pick<TaskCenterData, 'devices' | 'directoryRequests'>, input: RemoteGitInput, requester: string): { device: Device; request: GitRequest } {
+  const device = data.devices.find(d => d.id === input.deviceId);
+  const project = device?.codexProjects?.find(p => p.id === input.projectId);
+  if (!device || !project) throw httpError(404, '远端执行目标不存在');
+  if (!device.capabilities?.gitBranches) throw httpError(422, '请升级并重启目标设备连接器以启用分支管理');
+  if (Date.now() - Date.parse(device.lastSeen) > 90_000) throw httpError(409, '目标设备离线，请连接后再操作分支');
+  const cwd = input.cwd?.trim() || project.cwd;
+  if (!insideRemoteDirectory(project.cwd, cwd) && !selectedRemoteDirectory(data.directoryRequests, device.id, requester, cwd)) throw httpError(403, '请先在目标设备使用“选择目录”授权此工作目录');
+  const now = new Date().toISOString();
+  const request: GitRequest = { id: input.requestId!, ...(device.sharedFromPersonal ? { workerId: randomUUID() } : {}), requestedBy: requester, deviceId: device.id, projectId: project.id, cwd, action: input.action as GitRequest['action'],
+    branch: input.action === 'list' ? undefined : input.branch as string, status: 'pending', createdAt: now, updatedAt: now };
+  return { device, request };
+}
+
+function applyAction(r: GitRequest, input: Action, activity: () => DeviceActivity[]) {
+  expire(r);
+  if (input.action === 'claim') {
+    if (r.status !== 'pending') throw httpError(409, '分支请求已被领取或过期');
+    if (r.action !== 'list' && activity().some(data => data.executions?.some(j => j.deviceId === r.deviceId && (['launching', 'running', 'waiting', 'unknown'].includes(j.status) || j.releaseStatus === 'releasing')))) throw httpError(409, '目标设备有任务正在执行');
+    r.status = 'running'; r.updatedAt = new Date().toISOString(); return;
+  }
+  if (input.action === 'verify') {
+    if (r.status !== 'running') throw httpError(409, '分支请求已过期，未执行操作');
+    r.updatedAt = new Date().toISOString(); return;
+  }
+  if (input.action !== 'report' || !['completed', 'failed', 'unknown'].includes(input.status || '')) throw httpError(400, '分支回报无效');
+  if (r.status !== 'running') return;
+  if (input.status === 'completed') r.result = branchResult(input.result);
+  r.status = input.status as GitRequest['status']; r.message = String(input.message || '').slice(0, 2000); r.updatedAt = new Date().toISOString();
+}
+
+function readOrder(input: RemoteGitInput): GitReadOrder | undefined {
+  if (input.readScope === undefined && input.readSequence === undefined) return undefined;
+  if (input.action !== 'list' || typeof input.readScope !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(input.readScope) ||
+      typeof input.readSequence !== 'number' || !Number.isSafeInteger(input.readSequence) || input.readSequence < 1) throw httpError(400, '分支读取顺序无效');
+  return { scope: input.readScope, sequence: input.readSequence };
+}
+
 export function createRemoteGit(database: Database, tenantId: string) {
+  const reads = database.remoteGitReads;
   return {
     submit(input: RemoteGitInput, actor: Actor): GitRequest {
-      if (!actor.id) throw httpError(403, '需要登录账号');
-      if (typeof input.requestId !== 'string' || !/^[a-f0-9-]{36}$/.test(input.requestId) || !['list', 'switch', 'create'].includes(input.action || '') || typeof input.projectId !== 'string' || typeof input.deviceId !== 'string') throw httpError(400, '分支请求参数无效');
+      const requester = actor.id;
+      if (!requester) throw httpError(403, '需要登录账号');
+      if (!validId(input.requestId) || !['list', 'switch', 'create'].includes(input.action || '') || typeof input.projectId !== 'string' || typeof input.deviceId !== 'string') throw httpError(400, '分支请求参数无效');
       if (input.cwd !== undefined && (typeof input.cwd !== 'string' || input.cwd.length > 2000)) throw httpError(400, '工作目录无效');
       if (input.action !== 'list' && (typeof input.branch !== 'string' || !input.branch || input.branch.length > 200 || input.branch.startsWith('-') || /[\x00-\x20]/.test(input.branch))) throw httpError(400, '分支名称无效');
+      const order = readOrder(input);
+      const { requestId, deviceId } = input;
+      // The team queue participates in share revocation and uses a separate connector receipt ID.
+      if (input.action === 'list' && !database.isTeamWorkspace(tenantId)) {
+        return reads.submit(tenantId, requestId, order, stored => {
+          const existing = stored || database.readLegacyGitRequest(tenantId, requestId);
+          return existing && checkDuplicate(existing, input, requester);
+        }, () => prepareRequest(database.readDeviceGitState(tenantId, deviceId), input, requester).request);
+      }
       return database.mutateTaskCenter(tenantId, data => {
-        const existing = data.gitRequests?.find(r => r.id === input.requestId);
-        if (existing) {
-          if (existing.requestedBy !== actor.id) throw httpError(403, '无权访问该分支请求');
-          if (existing.deviceId !== input.deviceId || existing.projectId !== input.projectId || existing.action !== input.action || (input.cwd?.trim() && existing.cwd !== input.cwd.trim()) || existing.branch !== (input.action === 'list' ? undefined : input.branch)) throw httpError(409, '请求标识已用于其他分支操作');
-          expire(existing); return structuredClone(existing);
-        }
-        const device = data.devices.find(d => d.id === input.deviceId);
-        const project = device?.codexProjects?.find(p => p.id === input.projectId);
-        if (!device || !project) throw httpError(404, '远端执行目标不存在');
-        if (!device.capabilities?.gitBranches) throw httpError(422, '请升级并重启目标设备连接器以启用分支管理');
-        if (Date.now() - Date.parse(device.lastSeen) > 90_000) throw httpError(409, '目标设备离线，请连接后再操作分支');
-        const cwd = input.cwd?.trim() || project.cwd;
-        if (!insideRemoteDirectory(project.cwd, cwd) && !selectedRemoteDirectory(data.directoryRequests, device.id, actor.id, cwd)) throw httpError(403, '请先在目标设备使用“选择目录”授权此工作目录');
+        const existing = data.gitRequests?.find(r => r.id === requestId) || reads.get(tenantId, requestId);
+        if (existing) return checkDuplicate(existing, input, requester);
+        const { device, request } = prepareRequest(data, input, requester);
         for (const r of data.gitRequests || []) expire(r);
         if (input.action !== 'list') {
-          for (const activity of [data, ...(database.otherDeviceActivity?.(tenantId, device) || [])]) {
-            assertNoRemoteGitMutation(activity, device.id);
-            if (activity.executions?.some(j => j.deviceId === device.id && (['queued', 'launching', 'running', 'waiting', 'unknown'].includes(j.status) || j.releaseStatus === 'releasing'))) throw httpError(409, '目标设备有任务正在执行或结果待核对，请结束后再切换分支');
+          for (const activity of [data, ...database.otherDeviceActivity(tenantId, device)]) {
+            assertNoRemoteGitMutation(activity, deviceId);
+            if (activity.executions?.some(j => j.deviceId === deviceId && (['queued', 'launching', 'running', 'waiting', 'unknown'].includes(j.status) || j.releaseStatus === 'releasing'))) throw httpError(409, '目标设备有任务正在执行或结果待核对，请结束后再切换分支');
           }
         }
-        const now = new Date().toISOString();
-        const request: GitRequest = { id: input.requestId!, ...(device.sharedFromPersonal ? { workerId: randomUUID() } : {}), requestedBy: actor.id!, deviceId: device.id, projectId: project.id, cwd, action: input.action as GitRequest['action'], branch: input.action === 'list' ? undefined : input.branch as string, status: 'pending', createdAt: now, updatedAt: now };
-        // Read requests may be frequent; retain mutation receipts for idempotency.
+        // Retain mutation receipts for idempotency and age out old list reads.
         data.gitRequests = (data.gitRequests || []).filter(r => r.action !== 'list' || live(r) || Date.now() - Date.parse(r.updatedAt) < 300_000);
         data.gitRequests.push(request);
         return structuredClone(request);
       });
     },
     status(id: string, actor: Actor): GitRequest {
-      const current = database.readTaskCenter(tenantId).gitRequests?.find(r => r.id === id);
+      if (!validId(id)) throw httpError(404, '分支请求不存在');
+      const read = reads.get(tenantId, id);
+      const current = read || database.readLegacyGitRequest(tenantId, id);
       if (!current) throw httpError(404, '分支请求不存在');
       if (!actor.id || current.requestedBy !== actor.id) throw httpError(403, '无权查看该分支请求');
       const result = structuredClone(current); expire(result);
-      if (result.status !== current.status) return database.mutateTaskCenter(tenantId, data => { const r = data.gitRequests!.find(r => r.id === id)!; expire(r); return structuredClone(r); });
-      return result;
+      if (result.status === current.status) return result;
+      if (read) {
+        const expired = reads.update(tenantId, id, request => {
+          if (request.requestedBy !== actor.id) throw httpError(403, '无权查看该分支请求');
+          expire(request);
+        });
+        if (!expired) throw httpError(404, '分支请求不存在');
+        return expired;
+      }
+      return database.mutateTaskCenter(tenantId, data => {
+        const r = data.gitRequests?.find(r => r.id === id);
+        if (!r) throw httpError(404, '分支请求不存在');
+        if (r.requestedBy !== actor.id) throw httpError(403, '无权查看该分支请求');
+        expire(r); return structuredClone(r);
+      });
     },
-    action(input: { requestId?: string; action?: string; status?: string; result?: unknown; message?: string }, actor: Actor) {
+    action(input: Action, actor: Actor): GitRequest {
+      if (!validId(input.requestId)) throw httpError(404, '分支请求不存在');
+      const read = !actor.sharedDeviceId && reads.update(tenantId, input.requestId, request => {
+        if (!actor.id || database.readDeviceOwner(tenantId, request.deviceId) !== actor.id) throw httpError(403, '只有目标设备连接器账号可以处理分支请求');
+        applyAction(request, input, () => []);
+      });
+      if (read) return read;
       return database.mutateTaskCenter(tenantId, data => {
         const r = data.gitRequests?.find(r => (r.workerId || r.id) === input.requestId);
         if (!r) throw httpError(404, '分支请求不存在');
         const device = data.devices.find(d => d.id === r.deviceId);
-        if (!actor.id || device?.owner !== actor.id || (device.sharedFromPersonal && actor.sharedDeviceId !== device.id)) throw httpError(403, '只有目标设备连接器账号可以处理分支请求');
-        expire(r);
-        if (input.action === 'claim') {
-          if (r.status !== 'pending') throw httpError(409, '分支请求已被领取或过期');
-          if (r.action !== 'list' && [data, ...(database.otherDeviceActivity?.(tenantId, device) || [])].some(activity =>
-            activity.executions?.some(j => j.deviceId === r.deviceId && (['launching', 'running', 'waiting', 'unknown'].includes(j.status) || j.releaseStatus === 'releasing')))) throw httpError(409, '目标设备有任务正在执行');
-          r.status = 'running'; r.updatedAt = new Date().toISOString(); return { ...r, id: r.workerId || r.id };
-        }
-        if (input.action === 'verify') {
-          if (r.status !== 'running') throw httpError(409, '分支请求已过期，未执行操作');
-          r.updatedAt = new Date().toISOString(); return structuredClone(r);
-        }
-        if (input.action !== 'report' || !['completed', 'failed', 'unknown'].includes(input.status || '')) throw httpError(400, '分支回报无效');
-        if (r.status !== 'running') return structuredClone(r);
-        if (input.status === 'completed') r.result = branchResult(input.result);
-        r.status = input.status as GitRequest['status']; r.message = String(input.message || '').slice(0, 2000); r.updatedAt = new Date().toISOString();
-        return structuredClone(r);
+        if (!actor.id || !device || device.owner !== actor.id || (device.sharedFromPersonal && actor.sharedDeviceId !== device.id)) throw httpError(403, '只有目标设备连接器账号可以处理分支请求');
+        applyAction(r, input, () => [data, ...database.otherDeviceActivity(tenantId, device)]);
+        return input.action === 'claim' ? { ...r, id: r.workerId || r.id } : structuredClone(r);
       });
     }
   };

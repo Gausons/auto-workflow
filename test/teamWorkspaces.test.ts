@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import { WebSocket } from 'ws';
 import { realtimeProtocol } from '../shared/realtime.js';
-import type { TaskCenterData, AgentProject } from '../shared/taskTypes.js';
+import type { TaskCenterData, AgentProject, GitRequest } from '../shared/taskTypes.js';
 import path from 'node:path';
 import { createApp, openDatabase, rawDatabase } from '../scripts/testing/database.js';
 
@@ -196,6 +196,29 @@ test('members share personal connectors without enrolling again and team work us
   await checked(secondConnector, center, 'POST', { ...heartbeat, deviceId: 'second-laptop', sessions: [] });
   assert.equal((await api(secondConnector, center, 'POST', heartbeat)).status, 403);
   assert.ok(!(await checked<TaskCenterData>(secondConnector, stateUrl)).executions.length);
+  const requestId = randomUUID(), git = center + '/git', gitAction = center + '/git-action';
+  const list = { deviceId: id, projectId: 'codex', action: 'list', requestId };
+  const teamRead = await checked<GitRequest>(founder.token, git, 'POST', list);
+  await checked(member.token, git, 'POST', list);
+  assert.ok(teamRead.workerId && teamRead.workerId !== requestId);
+  for (const suffix of ['', '&scope=git']) {
+    const state = await checked<TaskCenterData>(personalConnector, stateUrl + suffix);
+    assert.deepEqual(new Set(state.gitRequests?.map(r => r.id)), new Set([requestId, teamRead.workerId]));
+    const otherDevice = await checked<TaskCenterData>(secondConnector, stateUrl + suffix);
+    assert.ok(!otherDevice.gitRequests?.some(r => r.id === teamRead.workerId));
+    assert.equal((await api(directConnector, stateUrl + suffix)).status, 403);
+    if (suffix) assert.deepEqual(state.executions, []);
+  }
+  assert.equal((await api(secondConnector, gitAction, 'POST', { action: 'claim', requestId: teamRead.workerId })).status, 404);
+  for (const [workerId, current] of [[teamRead.workerId, 'team'], [requestId, 'personal']]) {
+    const claimed = await checked<GitRequest>(personalConnector, gitAction, 'POST', { action: 'claim', requestId: workerId });
+    assert.equal(claimed.id, workerId);
+    await checked(personalConnector, gitAction, 'POST', { action: 'verify', requestId: workerId });
+    await checked(personalConnector, gitAction, 'POST', { action: 'report', requestId: workerId, status: 'completed',
+      result: { repository: true, current, changes: 0, branches: [current] } });
+  }
+  assert.equal((await checked<GitRequest>(founder.token, git + '?requestId=' + requestId)).result?.current, 'team');
+  assert.equal((await checked<GitRequest>(member.token, git + '?requestId=' + requestId)).result?.current, 'personal');
   const action = center + '/execution-action', claim = { action: 'claim', executionId };
   assert.equal((await api(outsider.token, action, 'POST', claim)).status, 404);
   assert.equal((await api(secondConnector, action, 'POST', claim)).status, 404);

@@ -16,7 +16,14 @@ export async function syncRemoteGit(options: { request: Request; deviceId: strin
     if (receipt && (receipt.id !== candidate.id || receipt.deviceId !== candidate.deviceId || receipt.projectId !== candidate.projectId || receipt.cwd !== candidate.cwd || receipt.action !== candidate.action || receipt.branch !== candidate.branch)) throw new Error('分支操作日志与请求不匹配');
     if (candidate.status === 'pending' && !receipt) {
       if (Date.now() - Date.parse(candidate.createdAt) > 90_000) continue;
-      const claimed = await options.request('POST', { requestId: candidate.id, action: 'claim' }, '/api/task-center/git-action') as GitRequest;
+      let claimed: GitRequest;
+      try {
+        claimed = await options.request('POST', { requestId: candidate.id, action: 'claim' }, '/api/task-center/git-action') as GitRequest;
+      } catch (error) {
+        // A newer directory selection or another connector may have won since this snapshot.
+        if (candidate.action === 'list' && error instanceof Error && 'status' in error && error.status === 409) continue;
+        throw error;
+      }
       if (claimed.id !== candidate.id || claimed.deviceId !== options.deviceId || claimed.status !== 'running') throw new Error('分支领取响应无效');
       receipt = { ...claimed, status: 'unknown', message: '连接器在分支操作期间中断，结果待核对；不会自动重试' };
       await mkdir(root, { recursive: true, mode: 0o700 });

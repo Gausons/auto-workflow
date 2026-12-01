@@ -42,21 +42,54 @@ test('PostgreSQL initializes new schemas, upgrades version 1, preserves data and
   raw.prepare('CREATE TABLE import_receipts (digest TEXT PRIMARY KEY)').run();
   raw.prepare('DROP TABLE remote_session_history').run();
   raw.prepare('DROP TABLE remote_session_images').run();
+  raw.prepare('DROP TABLE remote_git_reads').run();
+  raw.prepare('DROP TABLE workspace_device_shares').run();
   raw.prepare('DELETE FROM schema_migrations WHERE version >= 2').run();
   raw.close();
   const upgraded = openDatabase(key);
   assert.equal(upgraded.getTenant('default')?.id, 'default');
   upgraded.close();
   const check = rawDatabase(key);
-  assert.equal(Number(check.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()?.version), 11);
+  assert.equal(Number(check.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()?.version), 12);
   assert.equal(check.prepare("SELECT to_regclass(current_schema() || '.import_receipts') AS table_name").get()?.table_name, null);
   assert.equal(Number(check.prepare('SELECT count(*) AS count FROM remote_session_history').get()?.count), 0);
   assert.equal(Number(check.prepare('SELECT count(*) AS count FROM remote_session_images').get()?.count), 0);
   assert.equal(Number(check.prepare('SELECT count(*) AS count FROM remote_history_uploads').get()?.count), 0);
+  assert.equal(Number(check.prepare('SELECT count(*) AS count FROM remote_git_reads').get()?.count), 0);
+  assert.equal(Number(check.prepare('SELECT count(*) AS count FROM workspace_device_shares').get()?.count), 0);
   check.prepare('INSERT INTO schema_migrations VALUES (999)').run();
   assert.throws(() => openDatabase(key), /PostgreSQL/);
   check.prepare('DELETE FROM schema_migrations WHERE version = 999').run();
   check.close();
+});
+
+test('version 12 adds Git list storage while preserving version 11 device shares and connector bindings', t => {
+  const key = randomUUID(), db = openDatabase(key);
+  t.after(() => db.close());
+  db.createTenant({ id: 'default', token: 'a'.repeat(43) });
+  const login = db.loginWithGoogle({ subject: 'v11-owner', email: 'v11@example.com', displayName: 'Owner' });
+  const owner = db.authenticateSession(login.token)!;
+  const team = db.createWorkspace(owner, { name: '升级前的团队', requestId: randomUUID() });
+  const member = db.authenticateSession(db.switchWorkspace(owner, { tenantId: team.id }).token)!;
+  const deviceId = 'existing-device';
+  const connector = db.exchangeDeviceDeployment(db.issueDeviceDeployment(login.token).deploymentToken);
+  db.bindConnectorDevice(connector.token, deviceId);
+  db.mutateTaskCenter(owner.tenant.id, state => {
+    state.devices.push({ id: deviceId, name: 'Fixture', agents: ['codex'], transport: 'connector', owner: owner.user.id, lastSeen: new Date().toISOString() });
+  });
+  db.workspaceDevices.setShared(member, { deviceId }, true);
+  const shares = db.workspaceDevices.destinations(owner.tenant.id, owner.user.id, deviceId);
+  assert.equal(shares.length, 1);
+  const raw = rawDatabase(key);
+  try {
+    raw.prepare('DROP TABLE remote_git_reads').run();
+    raw.prepare('DELETE FROM schema_migrations WHERE version = 12').run();
+  } finally { raw.close(); }
+  const upgraded = openDatabase(key);
+  t.after(() => upgraded.close());
+  assert.deepEqual(upgraded.workspaceDevices.destinations(owner.tenant.id, owner.user.id, deviceId), shares);
+  assert.equal(upgraded.authenticateSession(connector.token)?.connectorDeviceId, deviceId);
+  assert.deepEqual(upgraded.remoteGitReads.pending(owner.tenant.id, deviceId), []);
 });
 
 test('version 3 extracts inline previews once while preserving legacy excerpts, tenant scope and message order', () => {

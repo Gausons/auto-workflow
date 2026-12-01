@@ -3,8 +3,10 @@ import { realtimeEvent, realtimeMaxPayload, realtimeProtocol, realtimeUrl, type 
 import { createDeviceReconnectBackoff } from './deviceReconnect.js';
 import { openDeviceSocket } from './deviceTransport.js';
 
+type WakeDevice = (scope?: 'control' | 'git') => void;
+
 export async function connectDeviceUpdates(options: {
-  url: URL; token: string; deviceId: string; signal: AbortSignal; wake: () => void;
+  url: URL; token: string; deviceId: string; signal: AbortSignal; wake: WakeDevice;
   onFeedback?: (send: SendExecutionFeedback | undefined) => void; onReady?: () => void;
 }) {
   if (options.signal.aborted) return;
@@ -63,8 +65,9 @@ export async function connectDeviceUpdates(options: {
           }
           return;
         }
-        if (realtimeEvent(input).type !== 'device-control') throw new Error('设备实时订阅不匹配');
-        options.wake();
+        const notification = realtimeEvent(input);
+        if (notification.type !== 'device-control') throw new Error('设备实时订阅不匹配');
+        options.wake(notification.scope === 'git' ? 'git' : 'control');
       } catch (error) { finish(error instanceof Error ? error : new Error('设备实时消息无效')); }
     };
     const failed = () => finish(new Error('设备 WebSocket 连接失败'));
@@ -119,7 +122,7 @@ function createWake(signal: AbortSignal, interval: number) {
 // their own serialized loop, so those waits cannot hold up stop/approval calls.
 export async function runDeviceControl(options: {
   signal: AbortSignal; work: () => Promise<void>; controls: () => Promise<void>; heartbeat: () => Promise<void>;
-  subscribe: (wake: () => void, signal: AbortSignal) => Promise<void>; onError: (error: unknown) => void;
+  subscribe: (wake: WakeDevice, signal: AbortSignal) => Promise<void>; onError: (error: unknown) => void;
   git?: () => Promise<void>;
   pollMs?: number; heartbeatMs?: number; onControlsWake?: (wake: () => void) => void;
 }) {
@@ -139,7 +142,12 @@ export async function runDeviceControl(options: {
   };
   const loops = [loop(work, options.work), loop(controls, options.controls), loop(heartbeat, options.heartbeat),
     ...(options.git ? [loop(git, options.git)] : []),
-    options.subscribe(() => { work.wake(); controls.wake(); git.wake(); heartbeat.wake(); }, signal)];
+    options.subscribe(scope => {
+      git.wake();
+      if (scope === 'git') return;
+      work.wake(); controls.wake();
+      if (scope === undefined) heartbeat.wake(); // Reconnect immediately restores presence.
+    }, signal)];
   try { await Promise.all(loops); }
   catch (error) { options.onError(error); throw error; }
   finally { options.onControlsWake?.(() => {}); stop.abort(); options.signal.removeEventListener('abort', abort); await Promise.allSettled(loops); }

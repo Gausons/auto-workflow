@@ -233,3 +233,24 @@ test('Git notifications bypass blocked execution and controls and serialize repe
   } finally { releaseWork.resolve(); releaseGit.resolve(); stop.abort(); await running; }
   const finished = calls; await delay(10); assert.equal(calls, finished);
 });
+
+test('Git-only notifications leave the work, controls and heartbeat loops asleep', { timeout: 5000 }, async t => {
+  const stop = new AbortController(), ready = deferred(), gitHandled = deferred();
+  let work = 0, controls = 0, heartbeat = 0, git = 0;
+  let socket!: ServerSocket;
+  const url = await socketServer(t, connected => {
+    socket = connected;
+    socket.once('message', () => socket.send(JSON.stringify({ type: 'ready', channel: 'device-control' })));
+  });
+  const running = runDeviceControl({ signal: stop.signal, pollMs: 60_000, heartbeatMs: 60_000,
+    async work() { work++; }, async controls() { controls++; }, async heartbeat() { heartbeat++; },
+    async git() { git++; if (git === 2) ready.resolve(); if (git === 3) gitHandled.resolve(); },
+    subscribe: (wake, signal) => connectDeviceUpdates({ url, token: 'fixture-token', deviceId: 'remote', signal, wake }),
+    onError(error) { throw error; } });
+  try {
+    await ready.promise;
+    socket.send(JSON.stringify({ type: 'device-control', version: 1, scope: 'git' }));
+    await gitHandled.promise;
+    assert.deepEqual({ work, controls, heartbeat, git }, { work: 2, controls: 2, heartbeat: 2, git: 3 });
+  } finally { stop.abort(); await running; }
+});
