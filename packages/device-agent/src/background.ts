@@ -4,7 +4,7 @@ import { lstat, mkdir, open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { runDeviceConnector } from '../../../src/deviceConnector.js';
-import { connectorDirectory, connectorId, openConnectorControl, serviceProfilePath, type ConnectorStatus } from './control.js';
+import { connectorControlCommand, connectorDirectory, connectorId, openConnectorControl, serviceProfilePath, stopConnectorInstructions, type ConnectorStatus } from './control.js';
 
 export async function runManagedConnector(environment: NodeJS.ProcessEnv, options: {
   logFile?: string; signal?: AbortSignal; once?: boolean; serviceId?: string; ready?: (info: ConnectorStatus) => void;
@@ -23,7 +23,7 @@ export async function runManagedConnector(environment: NodeJS.ProcessEnv, option
           const enrolled = await lstat(serviceProfilePath(homedir(), id)).catch((error: NodeJS.ErrnoException) => {
             if (error.code !== 'ENOENT') throw error;
           });
-          if (enrolled) throw new Error(`该设备已配置常驻连接，请先使用 --stop ${id}`);
+          if (enrolled) throw new Error(`该设备已配置常驻连接。${stopConnectorInstructions(id)}`);
         }
         control = await openConnectorControl({ root: homedir(), stateDir, identity, logFile: options.logFile, stop: cancel });
         return () => control!.close();
@@ -53,7 +53,7 @@ export async function startBackgroundConnector(environment: NodeJS.ProcessEnv, e
         finished = true; cleanup(); cancel();
         if (child.connected) child.disconnect();
         child.unref();
-        reject(new Error(`${message}；未自动重试。日志：${logFile}；请使用 --status 核对后再重新生成命令`));
+        reject(new Error(`${message}\n后台接入未完成，未自动重试。日志位于 ${logFile}\n请运行下面的命令核对状态，再到「设备与 Agent → 连接设备」重新生成部署命令。\n${connectorControlCommand} --status`));
       };
       const timer = setTimeout(() => fail('后台连接器启动超时'), 90_000);
       process.once('SIGINT', cancel); process.once('SIGTERM', cancel);

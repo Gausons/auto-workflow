@@ -10,7 +10,7 @@ import { deviceFetch } from '../../../src/deviceTransport.js';
 import { resolveDeviceStateDirectory } from '../../../src/deviceConnector.js';
 import { bindDeviceConnection } from '../../../src/deviceConnectionIdentity.js';
 import { runManagedConnector } from './background.js';
-import { connectorDirectory, connectorId, listConnectors, serviceProfilePath } from './control.js';
+import { connectorDirectory, connectorId, listConnectors, serviceProfilePath, stopConnectorInstructions } from './control.js';
 
 type Launchctl = (args: string[]) => Promise<void>;
 type Authorization = { origin: string; token: string; tenantId: string; userId: string };
@@ -29,6 +29,7 @@ const domain = () => `gui/${process.getuid?.()}`;
 const plistPath = (root: string, id: string) => path.join(root, 'Library', 'LaunchAgents', label(id) + '.plist');
 const serviceLog = (root: string, id: string) => path.join(connectorDirectory(root), id + '.service.log');
 const errorCode = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
+const reconnectInstructions = (id: string) => `${stopConnectorInstructions(id)}\n然后在「设备与 Agent → 连接设备」重新生成部署命令并运行。`;
 
 // Serialize installation and removal separately from the running worker's
 // control lease. The OS releases this lease even if the CLI crashes.
@@ -146,13 +147,13 @@ export async function installDeviceService({ root, entry, authorization, environ
     const id = connectorId(stateDir);
     return await withServiceMutation(id, async () => {
       const active = (await listConnectors(root)).find(item => item.id === id && item.status !== 'stopped');
-      if (active) throw new Error(`该连接器已在运行，请先使用 --stop ${id}`);
+      if (active) throw new Error(`该连接器已在运行。${reconnectInstructions(id)}`);
       const profileFile = serviceProfilePath(root, id);
       const plist = plistPath(root, id);
       await mkdir(connectorDirectory(root), { recursive: true, mode: 0o700 });
       await mkdir(path.dirname(plist), { recursive: true, mode: 0o700 });
       const file = await open(profileFile, 'wx', 0o600).catch(error => {
-        if (errorCode(error) === 'EEXIST') throw new Error(`该设备已配置常驻连接，请先使用 --stop ${id}`);
+        if (errorCode(error) === 'EEXIST') throw new Error(`该设备已配置常驻连接。${reconnectInstructions(id)}`);
         throw error;
       });
       let wrotePlist = false;
@@ -235,7 +236,7 @@ export async function runServiceConnector(id: string) {
   try { await runManagedConnector(environment, { serviceId: id, logFile: serviceLog(root, id) }); }
   catch (error) {
     if (error instanceof Error && 'status' in error && [401, 403].includes(Number(error.status))) {
-      console.error('常驻设备授权已失效，请停止旧连接器并在网页重新生成接入命令');
+      console.error(`常驻设备授权已失效。${reconnectInstructions(id)}`);
       return;
     }
     if (error instanceof Error && error.name === 'AbortError') return;

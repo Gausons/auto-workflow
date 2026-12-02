@@ -10,6 +10,9 @@ export interface ConnectorStatus {
 }
 interface ControlRecord extends ConnectorStatus { secret: string }
 const protocol = 'agent-workbench-connector';
+export const connectorControlCommand = 'npx --yes --registry=https://registry.npmjs.org agent-workbench-connector@latest';
+export const stopConnectorCommand = (id: string) => `${connectorControlCommand} --stop ${id}`;
+export const stopConnectorInstructions = (id: string) => `请先运行下面的命令停止旧连接。\n${stopConnectorCommand(id)}`;
 export const connectorDirectory = (root: string) => path.join(root, '.workflow-data', 'connectors');
 export const connectorId = (stateDir: string) => createHash('sha256').update(stateDir).digest('hex').slice(0, 24);
 export function serviceProfilePath(root: string, id: string) {
@@ -118,7 +121,8 @@ export async function openConnectorControl(options: {
     if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error;
     let existing: ConnectorStatus | undefined;
     try { existing = await command(await readRecord(options.root, id), 'status'); } catch { /* An unrelated local service may own the port. */ }
-    throw new Error(existing ? `该连接器已在运行（${id}，PID ${existing.pid}）；请先使用 --stop ${id} 正常停止` : `本机连接器控制端口 ${port} 已被占用；请先检查并释放该端口`);
+    if (existing) throw new Error(`该连接器已在运行（${id}，PID ${existing.pid}）。${stopConnectorInstructions(id)}`);
+    throw new Error(`本机连接器控制端口 ${port} 已被占用；请先检查并释放该端口`);
   });
   const filename = path.join(connectorDirectory(options.root), `${id}.json`);
   const save = async () => {

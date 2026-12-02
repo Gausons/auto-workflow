@@ -102,8 +102,10 @@ test('packed device agent installs and runs outside the repository without TypeS
   const historyDir = path.join(directory, 'empty-history'); await mkdir(historyDir);
   const heartbeats: Array<Record<string, unknown>> = [];
   let allowExecution = true, tenantId = 'tenant-one', exchanges = 0, failHeartbeat = false;
-  let renewalAttempts = 0, revocations = 0, rejectRenewal = false;
+  let renewalAttempts = 0, rejectRenewal = false;
   const deployments = new Set<string>(), sessionToken = 's'.repeat(43), serviceToken = 'r'.repeat(43);
+  const duplicateServiceToken = 'x'.repeat(43);
+  const revokedTokens: string[] = [];
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk));
     const input = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown> : {};
@@ -120,6 +122,13 @@ test('packed device agent installs and runs outside the repository without TypeS
       assert.equal(input.username, 'fixture-user'); assert.equal(input.password, 'fixture-password');
       res.end(JSON.stringify({ token: 'fixture-token' })); return;
     }
+    if (req.url === '/api/auth/logout') {
+      const token = req.headers.authorization?.slice('Bearer '.length);
+      assert.ok(token === serviceToken || token === duplicateServiceToken);
+      revokedTokens.push(token);
+      res.end('{}');
+      return;
+    }
     assert.ok(['Bearer fixture-token', `Bearer ${sessionToken}`, `Bearer ${serviceToken}`].includes(req.headers.authorization || ''));
     if (req.url === '/api/auth/device-session/renew') {
       assert.equal(req.headers.authorization, `Bearer ${serviceToken}`);
@@ -128,12 +137,6 @@ test('packed device agent installs and runs outside the repository without TypeS
       if (rejectRenewal) { res.writeHead(401); res.end('{}'); return; }
       if (renewalAttempts === 1) { res.writeHead(503); res.end('{}'); return; }
       res.end(JSON.stringify({ expiresAt: Date.now() + 86_400_000 }));
-      return;
-    }
-    if (req.url === '/api/auth/logout') {
-      assert.equal(req.headers.authorization, `Bearer ${serviceToken}`);
-      revocations++;
-      res.end('{}');
       return;
     }
     if (req.url === '/api/auth/session') {
@@ -197,6 +200,7 @@ test('packed device agent installs and runs outside the repository without TypeS
   const launch = (encoded = deployment()) => exec(command, ['--connect', encoded], { cwd, env: backgroundEnv, timeout: 15_000 });
   const status = () => exec(command, ['--status'], { cwd, env: baseEnv, timeout: 10_000 });
   const stop = (id: string) => exec(command, ['--stop', id], { cwd, env: baseEnv, timeout: 15_000 });
+  const controlCommand = 'npx --yes --registry=https://registry.npmjs.org agent-workbench-connector@latest';
   const untilStopped = async (id: string) => {
     for (let attempt = 0; attempt < 50; attempt++) {
       if ((await listConnectors(directory)).find(item => item.id === id)?.status === 'stopped') return;
@@ -213,7 +217,13 @@ test('packed device agent installs and runs outside the repository without TypeS
     assert.ok(heartbeats.length > 2, 'success is reported only after the initial heartbeat');
     assert.match((await status()).stdout, new RegExp(`${id}  运行中`));
     await assert.rejects(launch(encoded), /临时令牌已使用或失效/);
-    await assert.rejects(launch(), /已在运行/);
+    await assert.rejects(launch(), (error: Error & { stderr: string }) => {
+      assert.match(error.stderr, /已在运行/);
+      const lines = error.stderr.trimEnd().split('\n');
+      assert.ok(lines.includes(`${controlCommand} --stop ${id}`));
+      assert.ok(lines.includes(`${controlCommand} --status`));
+      return true;
+    });
     assert.equal(exchanges, before + 3, 'each user invocation exchanges once; no implicit retry');
     assert.match((await status()).stdout, new RegExp(`${id}  运行中`));
     const record = await readFile(path.join(connectorDirectory(directory), `${id}.json`), 'utf8');
@@ -322,7 +332,19 @@ test('packed device agent installs and runs outside the repository without TypeS
     assert.doesNotMatch(await readFile(profile, 'utf8'), /fixture-service-password|ignored-token/);
     if (process.platform !== 'win32') assert.equal((await stat(profile)).mode & 0o777, 0o600);
     if (process.platform === 'darwin') await exec('/usr/bin/plutil', ['-lint', plistFile]);
-    await assert.rejects(launch(), /已配置常驻连接/);
+    const expectedStop = `${controlCommand} --stop ${id}`;
+    const reconnect = '然后在「设备与 Agent → 连接设备」重新生成部署命令并运行。';
+    await assert.rejects(installDeviceService({
+      root: directory, entry, authorization: { ...authorization, token: duplicateServiceToken }, environment: backgroundEnv, control
+    }), {
+      message: `该设备已配置常驻连接。请先运行下面的命令停止旧连接。\n${expectedStop}\n${reconnect}`
+    });
+    assert.deepEqual(revokedTokens, [duplicateServiceToken], 'duplicate enrollment revokes only its own credential');
+    await assert.rejects(launch(), (error: Error & { stderr: string }) => {
+      assert.match(error.stderr, /已配置常驻连接/);
+      assert.ok(error.stderr.split('\n').includes(expectedStop));
+      return true;
+    });
     for (let restart = 0; restart < 2; restart++) {
       const expectedRenewals = renewalAttempts + (restart === 0 ? 2 : 1);
       const child = spawn(command, ['--service-worker', service.id], { cwd, env: baseEnv, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -351,13 +373,14 @@ test('packed device agent installs and runs outside the repository without TypeS
     rejectRenewal = true;
     const revoked = await exec(command, ['--service-worker', service.id], { cwd, env: baseEnv, timeout: 10_000 });
     assert.match(revoked.stderr, /授权已失效/);
+    assert.deepEqual(revoked.stderr.trimEnd().split('\n').slice(-2), [expectedStop, reconnect]);
     assert.equal(exchanges, before + 2, 'restarting the service does not exchange a new deployment token');
     const stopped = await stopDeviceService(directory, service.id, control);
     assert.deepEqual(stopped, { revoked: true });
     assert.deepEqual(calls.map(args => args[0]), ['bootstrap', 'print', 'bootout']);
     await assert.rejects(stat(profile), { code: 'ENOENT' });
     await assert.rejects(stat(plistFile), { code: 'ENOENT' });
-    assert.equal(revocations, 1);
+    assert.deepEqual(revokedTokens, [duplicateServiceToken, serviceToken]);
     const failedAuthorization = await renewableDeployment(deployment());
     await assert.rejects(installDeviceService({
       root: directory, entry, authorization: failedAuthorization, environment: backgroundEnv,
@@ -365,6 +388,6 @@ test('packed device agent installs and runs outside the repository without TypeS
     }), /macOS 无法加载/);
     await assert.rejects(stat(profile), { code: 'ENOENT' });
     await assert.rejects(stat(plistFile), { code: 'ENOENT' });
-    assert.equal(revocations, 2, 'an unsuccessful service registration revokes its credential');
+    assert.deepEqual(revokedTokens, [duplicateServiceToken, serviceToken, serviceToken], 'an unsuccessful service registration revokes its credential');
   });
 });

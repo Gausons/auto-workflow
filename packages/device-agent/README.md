@@ -61,6 +61,8 @@ npm install --global --prefix "$HOME/.workflow-data/connector-install" --registr
 
 `npx --yes agent-workbench-connector@latest --stop <连接标识>` 停止常驻连接、移除登录启动项和本机凭据，并请求服务端撤销授权。若网络故障导致撤销未确认，命令会明确提示。授权失效后可用同一命令清理旧常驻配置，再生成新的部署命令。
 
+遇到重复接入或常驻授权失效时，提示中会单独列出含连接标识的完整停止命令。执行后回到「设备与 Agent → 连接设备」，重新生成部署命令并运行。
+
 ## 状态与迁移
 
 包名与命令名统一为 `agent-workbench-connector`。为兼容已有安装，默认配置目录仍保留 `~/.bugflow/agent.env`，设备状态目录也不变；无需迁移凭据或重建设备。若安装过旧命令，先停止旧进程，再使用新命令启动，避免两个连接器同时工作。
