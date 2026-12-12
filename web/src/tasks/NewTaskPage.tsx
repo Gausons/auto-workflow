@@ -5,22 +5,20 @@ import { taskDraftContent } from './taskDraft.js';
 import speechStyles from '../components/SpeechInput.module.css';
 import { SpeechInput } from '../components/SpeechInput.js';
 import { PageHeading } from '../components/PageHeading.js';
-import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { apiRequest, hasSessionToken } from '../api/client.js';
 import { useBrowserPreference } from '../api/browserPreference.js';
 import { defaultNewTaskPreference, parseNewTaskPreference } from './newTaskPreference.js';
-import { runDirectoryName } from './agentRunConfig.js';
+import { TaskDirectoryMenu, useTaskDirectoryPicker } from './TaskDirectoryMenu.js';
 import type { AgentProject, TaskCenterData } from '../../../shared/taskTypes.js';
 import { ModelEffortMenu } from './ModelEffortMenu.js';
 import { ExecutionTargetPicker } from './ExecutionTargetPicker.js';
 import { DismissibleDetails } from '../components/DismissibleDetails.js';
 import { useGitBranchQuery, requestGitBranches } from './gitBranches.js';
 import { useTaskCenterUpdates } from './taskCenterUpdates.js';
-import { waitForRemoteRequest } from './remoteRequest.js';
 
 interface Targets { projects: AgentProject[]; localError?: string | null; localExecutionEnabled?: boolean }
-interface DirectoryResult { status: 'pending' | 'selecting' | 'completed' | 'cancelled' | 'failed'; requestId: string; cwd?: string; message?: string }
 interface Created { taskId: string; revision?: number }
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 const route = () => location.pathname === '/tasks/new' || location.hash === '#new-task';
@@ -34,17 +32,6 @@ async function encodeFile(file: File) {
     reader.onload = () => resolve({ name: file.name, data: String(reader.result).split(',')[1] || '' });
     reader.readAsDataURL(file);
   });
-}
-
-async function pickDirectory(client: QueryClient, project: AgentProject, signal: AbortSignal) {
-  const response = await apiRequest<DirectoryResult>('/api/task-center/directory-picker', {
-    method: 'POST', body: JSON.stringify({ deviceId: project.deviceId, projectId: project.id }), signal
-  });
-  const result = await waitForRemoteRequest(client, 'directoryRequests', response.requestId, response,
-    () => apiRequest<DirectoryResult>(`/api/task-center/directory-picker?requestId=${encodeURIComponent(response.requestId)}`, { signal }), 300_000, signal);
-  if (result.status === 'completed') return result.cwd || '';
-  if (result.status === 'cancelled') throw new Error('已取消选择目录');
-  throw new Error(result.message || '无法选择目录');
 }
 
 export function NewTaskPage() {
@@ -66,7 +53,6 @@ export function NewTaskPage() {
   const [branchMutating, setBranchMutating] = useState(false);
   const [branchSearch, setBranchSearch] = useState('');
   const [newBranch, setNewBranch] = useState('');
-  const [picking, setPicking] = useState(false);
   const [error, setError] = useState('');
   const [created, setCreated] = useState<{ taskId: string; content: string; executed: boolean }[]>([]);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -119,6 +105,7 @@ export function NewTaskPage() {
   const branch = branchDirectoryPending ? undefined : branchQuery.data;
   const branchBusy = branchDirectoryPending || (!branch && branchQuery.isFetching) || branchMutating;
   const branchError = branchDirectoryPending ? '' : branchActionError || (branchQuery.error ? errorMessage(branchQuery.error) : '');
+  const { picking, chooseDirectory } = useTaskDirectoryPicker(project, selectDirectory, setError);
   const busy = branchMutating || picking;
   const create = useMutation({
     retry: false,
@@ -170,13 +157,6 @@ export function NewTaskPage() {
     } catch (failure) { setBranchActionError(errorMessage(failure)); }
     finally { setBranchMutating(false); }
   }
-  async function chooseDirectory() {
-    if (!project || picking) return;
-    setPicking(true); setError('');
-    try { selectDirectory(await pickDirectory(queryClient, project, actions.current.signal)); }
-    catch (failure) { setError(errorMessage(failure)); }
-    finally { setPicking(false); }
-  }
   function submit(event: FormEvent) {
     event.preventDefault();
     if (!create.isPending && !busy && !(projects.length && !project) && identity.data?.permissions.includes('work.execute')) { setError(''); create.mutate(); }
@@ -192,11 +172,7 @@ export function NewTaskPage() {
     </div><form className="tc-create-shell" aria-busy={blocked} onSubmit={submit}>
       <div className="tc-create-context" aria-label="任务运行环境">
         {targets.isPending ? <p className="tc-create-hint" role="status">正在读取运行配置…</p> : targets.isError ? <p role="alert">{errorMessage(targets.error)}</p> : project ? <>
-          <DismissibleDetails className="tc-config-menu tc-directory-menu" name="create-config"><summary aria-label={`工作目录：${cwd || project.cwd || '默认目录'}`}>▱ <span>{runDirectoryName(cwd || project.cwd || '')}</span><span className="tc-config-chevron" aria-hidden="true">⌄</span></summary><div className="tc-config-panel">
-            <label className="tc-create-setting">工作目录<input aria-label="工作目录" value={cwd} onChange={event => setCwd(event.target.value)} placeholder={project.cwd || '输入工作目录'} maxLength={2000} disabled={blocked} /></label>
-            <div className="tc-actions"><button className="button secondary" type="button" disabled={blocked} onClick={() => void chooseDirectory()}>选择目录</button><button className="button ghost" type="button" disabled={blocked} onClick={() => selectDirectory('')}>使用默认目录</button></div>
-            {!!project.commonDirectories?.length && <><p className="tc-create-hint">常用目录</p><div className="tc-directory-options">{project.commonDirectories.slice(0, 4).map(path => <button key={path} type="button" title={path} aria-label={path} aria-pressed={path === cwd} disabled={blocked} onClick={() => selectDirectory(path)}>▱ <span>{runDirectoryName(path)}<small>{path}</small></span></button>)}</div></>}
-          </div></DismissibleDetails>
+          <TaskDirectoryMenu project={project} cwd={cwd} disabled={blocked} onChange={setCwd} onSelect={selectDirectory} onPick={chooseDirectory} />
           <ExecutionTargetPicker projects={projects} project={project} disabled={blocked} onSelect={selectProject} />
           {<DismissibleDetails className="tc-config-menu tc-branch-menu" name="create-config" onToggle={event => { if (event.currentTarget.open && !branchBusy && !branchQuery.isFetching && project.online !== false) void branchQuery.refetch(); }}><summary aria-label="Git 分支">⑂ <span>{project.online === false ? '设备离线' : branch?.repository ? branch.current || '分离 HEAD' : branchBusy ? '读取分支…' : branchError ? '分支读取失败' : branch ? '非 Git 目录' : 'Git 分支'}</span><span aria-hidden="true">⌄</span></summary><div className="tc-config-panel">
             {project.online === false ? <p className="tc-create-hint">设备连接后可读取和管理分支。</p> : <>{branchError && <p role="alert">{branchActionError || !branch ? branchError : `分支刷新失败：${branchError}；当前显示上次读取结果。`}</p>}{!branchBusy && branch && branchQuery.isFetching && <p className="tc-create-hint" role="status">正在刷新分支…</p>}{branchBusy ? <p role="status">{branchMutating ? '正在切换分支…' : '正在读取分支…'}</p> : branchActionError ? null : branch?.repository ? <><input aria-label="搜索分支" value={branchSearch} onChange={event => setBranchSearch(event.target.value)} placeholder="搜索分支" /><p className="tc-create-hint">当前：{branch.current || '分离 HEAD'} · 未提交：{branch.changes} 项</p><div className="tc-branch-options">{branch.branches.filter(name => name.toLowerCase().includes(branchSearch.toLowerCase())).map(name => <button key={name} type="button" disabled={blocked} aria-pressed={name === branch.current} onClick={() => void loadBranches('switch', name)}>{name}{name === branch.current ? ' ✓' : ''}</button>)}</div><label className="tc-create-setting">新分支<input aria-label="新分支名称" value={newBranch} onChange={event => setNewBranch(event.target.value)} maxLength={200} /></label><button type="button" className="button secondary" disabled={blocked || !newBranch.trim()} onClick={() => void loadBranches('create', newBranch.trim())}>创建并切换</button></> : branch && !branchError ? <p className="tc-create-hint">当前目录不是 Git 仓库。</p> : null}</>}

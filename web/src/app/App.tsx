@@ -40,9 +40,11 @@ function pathForHash(hash: string) {
 const initialPath = pathForHash(location.hash);
 if (initialPath) history.replaceState(history.state, '', initialPath);
 
-function RouteRefresh({ children }: { children: React.ReactNode }) {
+function HistoryRoute() {
   const location = useLocation();
-  return <div key={location.pathname}>{children}</div>;
+  const taskId = new URLSearchParams(location.search).get('taskId');
+  return <section className="page history-page"><HistoryPage key={location.pathname + location.search}
+    taskId={taskId} fromTask={location.state?.fromTask === true || Boolean(taskId)} /></section>;
 }
 
 function SettingsPage() {
@@ -150,8 +152,8 @@ function createRouter() {
     { path: 'inbox', element: <section className="page task-center"><TaskAuxPage /></section> },
     { path: 'devices', element: <section className="page" aria-label="设备与 Agent"><DevicesPage /></section> },
     { path: 'workbench', element: <section className="page"><WorkbenchPage /></section> },
-    { path: 'history', element: <section className="page history-page"><RouteRefresh><HistoryPage /></RouteRefresh></section> },
-    { path: 'history/:id', element: <section className="page history-page"><RouteRefresh><HistoryPage /></RouteRefresh></section> },
+    { path: 'history', element: <HistoryRoute /> },
+    { path: 'history/:id', element: <HistoryRoute /> },
     { path: 'settings', element: <Navigate to="/settings/assignment" replace /> },
     { path: 'settings/:section', element: <SettingsPage /> },
     { path: '*', element: <Navigate to="/tasks" replace /> }

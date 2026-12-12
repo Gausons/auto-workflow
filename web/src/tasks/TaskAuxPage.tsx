@@ -5,7 +5,9 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tansta
 import { useLayoutEffect, useRef, useState } from 'react';
 import { apiRequest, hasSessionToken } from '../api/client.js';
 import { renderMessages } from '../components/historyView.js';
+import { isWorkbenchExecutionHistory } from '../history/historyCapabilities.js';
 import { useTaskCenterUpdates } from './taskCenterUpdates.js';
+import { agentDisplayName } from '../../../shared/agentLabels.js';
 import type { HistoryMessage, Session, Task, TaskCenterData } from '../../../shared/taskTypes.js';
 
 interface SessionPage { messages: HistoryMessage[]; total: number; session?: { partial?: boolean } }
@@ -26,7 +28,8 @@ function Transcript({ messages }: { messages: HistoryMessage[] }) {
 
 export function SessionRecords({ session }: { session: Session }) {
   const local = session.deviceId === 'local' && (!['codexExecution', 'agentExecution'].includes(session.source || '') || Boolean(session.historyId));
-  const readable = local || session.recordMode === 'synced';
+  const workbench = isWorkbenchExecutionHistory(session);
+  const readable = local || workbench || session.recordMode === 'synced';
   const records = useInfiniteQuery({
     queryKey: ['task-center', 'session', session.id],
     initialPageParam: 0,
@@ -45,7 +48,7 @@ export function SessionRecords({ session }: { session: Session }) {
   if (records.isError) return <p role="alert">{errorMessage(records.error)} <button className="button secondary" type="button" onClick={() => void records.refetch()}>重试读取</button></p>;
   const messages = records.data.pages.flatMap(page => page.messages);
   const latest = records.data.pages.at(-1)!;
-  return <><Transcript messages={messages} /><p className="tc-meta">已显示 {messages.length} / {latest.total} 条{local ? '' : '已同步'}记录{latest.session?.partial ? ' · 部分记录' : ''}</p>
+  return <><Transcript messages={messages} /><p className="tc-meta">已显示 {messages.length} / {latest.total} 条{workbench ? '工作台执行' : local ? '' : '已同步'}记录{latest.session?.partial ? ' · 部分记录' : ''}</p>
     {records.hasNextPage && <button className="button secondary" type="button" disabled={records.isFetchingNextPage} onClick={() => void records.fetchNextPage()}>加载更多记录</button>}
   </>;
 }
@@ -56,7 +59,7 @@ function InboxSession({ session, data, canEdit, refresh }: { session: Session; d
   const [taskId, setTaskId] = useState('');
   const [error, setError] = useState('');
   const device = data.devices.find(item => item.id === session.deviceId);
-  const position = `${device?.name || '未知设备'} / ${session.agentLabel || session.agent || '未知 Agent'}`;
+  const position = `${device?.name || '未知设备'} / ${agentDisplayName(session.agent, session.agentLabel)}`;
   const link = useMutation({
     retry: false,
     mutationFn: (task: Task) => apiRequest<{ taskId: string }>('/api/task-center', { method: 'POST', body: JSON.stringify({ action: 'link', taskId: task.id, revision: task.revision, sessionId: session.id }) }),
@@ -103,7 +106,7 @@ export function TaskAuxPage() {
   const data = snapshot.data;
   const unassigned = data?.sessions.filter(session => !data.tasks.some(task => task.sessionIds.includes(session.id))) || [];
   const needle = search.trim().toLowerCase();
-  const visible = unassigned.filter(session => !needle || [session.title, session.agent, session.cwd, data?.devices.find(device => device.id === session.deviceId)?.name].join(' ').toLowerCase().includes(needle));
+  const visible = unassigned.filter(session => !needle || [session.title, session.agent, agentDisplayName(session.agent, session.agentLabel), session.cwd, data?.devices.find(device => device.id === session.deviceId)?.name].join(' ').toLowerCase().includes(needle));
   const refresh = () => { void client.invalidateQueries({ queryKey: snapshotKey }); };
   return <>
     <PageHeading title="未归属会话" description="将历史会话关联到任务"><div className="tc-actions"><button className="button secondary" type="button" disabled={snapshot.isFetching} onClick={() => void snapshot.refetch()}>刷新</button></div></PageHeading>

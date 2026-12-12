@@ -90,7 +90,7 @@ function executionCapabilities(enabled: boolean) {
 
 export async function syncDeviceOnce({ request, history, deviceId, name, outputDir, includeExcerpts = false, codexProjects, resumeCodex = false, sessionIndex }: SyncOptions) {
   const catalog = await history.catalog();
-  const agents = catalog.providers.map(provider => provider.id);
+  const agents = [...new Set([...catalog.providers.map(provider => provider.id), ...(codexProjects || []).map(project => project.agent || 'codex')])];
   const sessions: Array<{ value: DeviceSession; key: string; fingerprint: string; historyId: string; upload?: string; historyTotal?: number; source: HistorySession; prepared?: boolean }> = [];
   const currentKeys = new Set<string>();
   // A native session can have multiple rollout files. Use the newest source

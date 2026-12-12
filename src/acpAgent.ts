@@ -11,10 +11,13 @@ import { resolveCodexExecutable } from './codexExecutable.js';
 import { agentAuthenticationMessage } from '../shared/agentAuthentication.js';
 import { codexProviderError } from './agentExecutionError.js';
 import { boundedOutput } from './executionOutput.js';
-import { acpEnvironmentKey } from './localExecution.js';
+import { agentDisplayName } from '../shared/agentLabels.js';
+import { isAdditionalAcpAgent } from '../shared/acpAgents.js';
+import { resolveAcpLaunch } from './acpConfig.js';
 import type { AgentProject, Execution, ExecutionStatus, PromptImageReference } from '../shared/taskTypes.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import type { Environment } from './issueSources/types.js';
+export { configuredAcpAgents, resolveAcpLaunch } from './acpConfig.js';
 
 type Launch = { command: string; args: string[] };
 type ErrorLike = Error & { code?: string };
@@ -58,36 +61,7 @@ interface ConnectionLike extends EventEmitter {
 
 const asError = (error: unknown): ErrorLike => error instanceof Error ? error as ErrorLike : new Error(String(error));
 const authenticationRequired = (error: unknown) => error instanceof acp.RequestError && error.code === -32000 || error instanceof Error && /^Authentication required(?:\s*[:：].*)?$/is.test(error.message.trim());
-
-const executableNames: Record<string, string> = {
-  codex: 'codex-acp',
-  claude: 'claude-agent-acp'
-};
-
-function parseArgs(value: unknown) {
-  if (!value) return [];
-  try {
-    const parsed = JSON.parse(String(value));
-    if (!Array.isArray(parsed) || parsed.some(v => typeof v !== 'string')) throw new Error();
-    return parsed;
-  } catch {
-    throw new Error('ACP Agent 参数必须是 JSON 字符串数组');
-  }
-}
-
-/** Resolve an ACP stdio server without involving a shell. Every registered Agent
- * gets the same ACP-first policy; unknown Agents opt in with ACP_<AGENT>_EXECUTABLE. */
-export function resolveAcpLaunch(agent: string, environment: Environment = process.env): Launch | null {
-  if (environment.ACP_ENABLED === 'false' || environment[acpEnvironmentKey(agent, 'ENABLED')] === 'false') return null;
-  const command = String(environment[acpEnvironmentKey(agent, 'EXECUTABLE')] || executableNames[agent] || '').trim();
-  if (!command) return null;
-  return { command, args: parseArgs(environment[acpEnvironmentKey(agent, 'ARGS')]) };
-}
-
-export function configuredAcpAgents(environment: Environment = process.env) {
-  const configured = String(environment.ACP_AGENTS || '').split(',').map(value => value.trim()).filter(Boolean);
-  return [...new Set(['codex', 'claude', ...configured])];
-}
+const canRestore = (capabilities?: acp.AgentCapabilities) => Boolean(capabilities?.loadSession || capabilities?.sessionCapabilities?.resume);
 
 function childEnvironment(agent: string, environment: Environment): Environment {
   const result = { ...environment };
@@ -137,11 +111,15 @@ export class AcpAgentConnection extends EventEmitter {
   sessionId: string | null = null; closed = false; promptStarted = false;
   pendingPermission: PendingPermission | null = null; processFailure: Error | null = null;
 
-  constructor({ agent, launch, environment = process.env, spawnProcess = spawn }: { agent: string; launch: Launch; environment?: Environment; spawnProcess?: typeof spawn }) {
+  constructor({ agent, launch, cwd, environment = process.env, spawnProcess = spawn }: { agent: string; launch: Launch; cwd?: string; environment?: Environment; spawnProcess?: typeof spawn }) {
     super();
     this.agent = agent; this.launch = launch; this.environment = environment;
-    this.child = spawnProcess(launch.command, launch.args, {
-      env: childEnvironment(agent, environment), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true
+    // Some CLIs read .env before session/new. Start them in the authorized
+    // workspace, keeping relative executable paths anchored to the launcher.
+    const workspace = isAdditionalAcpAgent(agent) ? cwd : undefined;
+    const command = workspace && path.basename(launch.command) !== launch.command ? path.resolve(launch.command) : launch.command;
+    this.child = spawnProcess(command, launch.args, {
+      cwd: workspace, env: childEnvironment(agent, environment), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true
     }) as ChildProcessWithoutNullStreams;
     this.child.stderr.on('data', (chunk: Buffer) => this.emit('diagnostic', chunk.toString()));
     this.child.on('error', (error) => { this.processFailure = error; this.emit('processFailure', error); });
@@ -182,8 +160,10 @@ export class AcpAgentConnection extends EventEmitter {
   }
 
   async loadSession(sessionId: string, cwd: string) {
-    if (!this.capabilities.loadSession) throw httpError(409, "当前 Agent 不支持恢复已关闭的会话，请用其他 Agent 新开会话继续");
-    const result = await this.context!.request(acp.methods.agent.session.load, { sessionId, cwd: await realpath(cwd), mcpServers: [] });
+    if (!canRestore(this.capabilities)) throw httpError(409, '当前 Agent 不支持恢复已关闭的会话，请用其他 Agent 新开会话继续');
+    // Choose once, before sending. A failed restoration must never start a new session.
+    const method = this.capabilities.loadSession ? acp.methods.agent.session.load : acp.methods.agent.session.resume;
+    const result = await this.context!.request(method, { sessionId, cwd: await realpath(cwd), mcpServers: [] });
     this.sessionId = sessionId;
     return { ...result, sessionId };
   }
@@ -215,6 +195,9 @@ export class AcpAgentConnection extends EventEmitter {
 
   async catalog(session: acp.NewSessionResponse): Promise<Catalog> {
     const base = configurationCatalog(session.configOptions || []), models: Catalog['models'] = [];
+    // A multi-provider CLI may offer hundreds of models and persist changes.
+    // Use its announced options and validate the chosen pair in configure().
+    if (isAdditionalAcpAgent(this.agent)) return base;
     const modelOption = (session.configOptions || []).find((item) => item.type === 'select' && (item.category === 'model' || item.id === 'model'));
     for (const model of base.models) {
       let options = session.configOptions || [];
@@ -230,7 +213,9 @@ export class AcpAgentConnection extends EventEmitter {
   }
 
   async closeSession() {
-    if (this.sessionId) await this.context!.request(acp.methods.agent.session.close, { sessionId: this.sessionId });
+    if (this.sessionId && this.capabilities.sessionCapabilities?.close) {
+      await withTimeout(this.context!.request(acp.methods.agent.session.close, { sessionId: this.sessionId }), 5000, 'ACP session/close 响应超时');
+    }
   }
 
   supportsImages() { return this.capabilities.promptCapabilities?.image === true; }
@@ -306,8 +291,7 @@ export async function probeAcpAgent(agent: string, environment: Environment = pr
 }
 
 export function acpProject(root: string, agent = 'codex', configuration: Partial<AgentProject> = {}): AgentProject {
-  const labels: Record<string, string> = { codex: 'Codex', claude: 'Claude Code' };
-  return { id: `acp:${agent}`, name: labels[agent] || agent, cwd: path.resolve(root), protocol: 'acp', agent, ...configuration };
+  return { id: `acp:${agent}`, name: agentDisplayName(agent), cwd: path.resolve(root), protocol: 'acp', agent, ...configuration };
 }
 
 const activeStatuses = new Set(['launching', 'running', 'waiting']);
@@ -367,12 +351,12 @@ export class AcpTaskRunner {
     });
     connection.once('disconnected', () => { if (this.retained.get(id) === session) this.takeSession(id); });
     this.retained.set(id, session);
-    if (!connection.capabilities?.loadSession) return;
+    if (!canRestore(connection.capabilities)) return;
     session.idleTimer = setTimeout(() => {
       if (this.retained.get(id) === session) this.takeSession(id)?.connection.close();
     }, idleReloadableMs);
     session.idleTimer.unref();
-    const idle = [...this.retained].filter(([, item]) => item.connection.capabilities?.loadSession);
+    const idle = [...this.retained].filter(([, item]) => canRestore(item.connection.capabilities));
     if (idle.length > maxIdleReloadable) this.takeSession(idle[0][0])?.connection.close();
   }
   async projects(root: string) {
@@ -381,7 +365,7 @@ export class AcpTaskRunner {
       const launch = resolveAcpLaunch(this.agent, this.environment);
       if (!launch) this.available = false;
       else {
-        const connection = (this.connectionFactory ? this.connectionFactory({ agent: this.agent, launch, environment: this.environment }) : new AcpAgentConnection({ agent: this.agent, launch, environment: this.environment })) as ConnectionLike;
+        const connection = (this.connectionFactory ? this.connectionFactory({ agent: this.agent, launch, environment: this.environment }) : new AcpAgentConnection({ agent: this.agent, launch, cwd, environment: this.environment })) as ConnectionLike;
         try {
           await connection.initialize(5000);
           const session = await connection.newSession(cwd);
@@ -395,7 +379,7 @@ export class AcpTaskRunner {
         finally { connection.close(); }
       }
     }
-    if (!this.available) throw Object.assign(new Error(`${this.agent} 未提供可用的 ACP 服务`), { code: 'ACP_UNAVAILABLE' });
+    if (!this.available) throw Object.assign(new Error(`${agentDisplayName(this.agent)} 未提供可用的 ACP 服务`), { code: 'ACP_UNAVAILABLE' });
     return [acpProject(cwd, this.agent, this.configuration)];
   }
   async start(input: RunnerJob) {
@@ -415,7 +399,7 @@ export class AcpTaskRunner {
     const retained = job.resumeSessionId ? this.takeSession(job.resumeSessionId) : undefined;
     const connection = retained?.connection ?? (this.connectionFactory
       ? this.connectionFactory({ agent: job.agent!, launch, environment: this.environment })
-      : new AcpAgentConnection({ agent: job.agent!, launch, environment: this.environment })) as ConnectionLike;
+      : new AcpAgentConnection({ agent: job.agent!, launch, cwd: job.cwd, environment: this.environment })) as ConnectionLike;
     const live: LiveSession = retained || { connection };
     this.connections.set(job.id, connection);
     connection.removeAllListeners("update"); connection.removeAllListeners("permission"); connection.removeAllListeners("disconnected");

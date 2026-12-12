@@ -12,13 +12,13 @@ const snapshot = {
   handoffs: [], executions: []
 };
 
-function setup(permissions: string[], postStatus = 200) {
+function setup(permissions: string[], postStatus = 200, data = snapshot) {
   sessionStorage.setItem('bugflow.sessionToken', 'test-token');
   const fetchMock = vi.fn().mockImplementation((_path: string, init?: RequestInit) => Promise.resolve(new Response(JSON.stringify(init?.method === 'POST'
     ? postStatus === 200 ? { taskId: 'task-1' } : { message: '任务版本已变化' }
     : _path === '/api/bootstrap' ? { permissions }
       : _path.startsWith('/api/agent-sessions/') ? { messages: [{ role: 'user', text: '<img src=x onerror=alert(1)>' }], total: 1, session: {} }
-        : snapshot), { status: init?.method === 'POST' ? postStatus : 200 })));
+        : data), { status: init?.method === 'POST' ? postStatus : 200 })));
   vi.stubGlobal('fetch', fetchMock);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   render(<QueryClientProvider client={client}><TaskAuxPage /></QueryClientProvider>);
@@ -27,6 +27,20 @@ function setup(permissions: string[], postStatus = 200) {
 
 describe('TaskAuxPage', () => {
   afterEach(() => { cleanup(); sessionStorage.clear(); location.hash = ''; vi.unstubAllGlobals(); });
+
+  it('matches a saved session using the agent name shown in the inbox', async () => {
+    setup(['read'], 200, { ...snapshot, sessions: [{ ...snapshot.sessions[0], agent: 'deepseekharness', agentLabel: 'deepseekharness' }] });
+    await userEvent.setup().type(await screen.findByLabelText('搜索会话'), 'DeepSeek Harness');
+    expect(screen.getByText(/测试设备 \/ DeepSeek Harness/)).toBeTruthy();
+  });
+
+  it.each(['local', 'remote'])('loads the workbench records of a %s ACP execution without a native history file', async deviceId => {
+    const session = { ...snapshot.sessions[0], deviceId, agent: 'pi', agentLabel: 'Pi', source: 'agentExecution' };
+    const fetchMock = setup(['read'], 200, { ...snapshot, sessions: [session] });
+    await userEvent.setup().click(await screen.findByText(session.title));
+    expect(await screen.findByText('已显示 1 / 1 条工作台执行记录')).toBeTruthy();
+    expect(fetchMock.mock.calls.some(([path]) => path === `/api/agent-sessions/${session.id}?limit=100&offset=0`)).toBe(true);
+  });
 
   it('renders untrusted session text literally and hides mutation actions from viewers', async () => {
     setup(['read']);

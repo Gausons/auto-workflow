@@ -4,6 +4,7 @@ import { Link } from 'react-router';
 import { agentDisplayName } from '../../../shared/agentLabels.js';
 import type { AgentProject } from '../../../shared/taskTypes.js';
 import { apiRequest } from '../api/client.js';
+import { runProjectName } from '../tasks/agentRunConfig.js';
 import { collaborationsPath, useCollaborationWrite } from './collaborationApi.js';
 import styles from './CollaborationPanel.module.css';
 
@@ -55,7 +56,7 @@ export function CreateCollaboration({ workspaceId, onCreated, onCancel }: { work
         <label>分工名称<input required maxLength={40} value={item.name} onChange={event => edit(item.key, { name: event.target.value })} placeholder={index === 0 ? '例如，服务端' : '例如，客户端'} /></label>
         <label>执行目标<select required value={item.target} onChange={event => edit(item.key, { target: event.target.value })}>
           <option value="">选择设备、Agent 与项目</option>
-          {projects.map(project => <option key={targetKey(project)} value={targetKey(project)} disabled={!available(project)}>{project.deviceName || project.deviceId || '工作台所在设备'} · {agentDisplayName(project.agent || 'codex')} · {project.name || project.cwd}{project.online === false ? '（离线）' : ''}{needsUpgrade(project) ? '（需升级连接器）' : ''}</option>)}
+          {projects.map(project => <option key={targetKey(project)} value={targetKey(project)} disabled={!available(project)}>{project.deviceName || project.deviceId || '工作台所在设备'} · {agentDisplayName(project.agent || 'codex')} · {runProjectName(project)}{project.online === false ? '（离线）' : ''}{needsUpgrade(project) ? '（需升级连接器）' : ''}</option>)}
         </select></label>
         {projectFor(item) && <p className={styles.cwd}>工作目录 <code>{projectFor(item)?.cwd}</code></p>}
         <label className={styles.wide}>职责<textarea required maxLength={2000} rows={2} value={item.responsibility} onChange={event => edit(item.key, { responsibility: event.target.value })} placeholder="写明工作范围及需要交付给其他分工的内容" /></label>

@@ -35,7 +35,7 @@ export function DeviceConnectionGuide({ username = '' }: { username?: string }) 
   const remaining = Math.max(0, Math.ceil((expiresAt - now) / 1000));
   return <article className={styles.guide}>
     <div className={styles.heading}><span className={styles.badge}>一键部署</span><h2>连接本机 Agent</h2></div>
-    <p>生成命令，在开发机终端粘贴运行。自动安装连接器并连接当前账号，无需输入密码或创建配置文件。</p>
+    <p>生成命令，在开发机终端粘贴运行。自动安装连接器并连接当前账号，无需输入密码或创建配置文件。<a href="/docs/devices#agents" target="_blank" rel="noreferrer">如何接入 Pi、DeepSeek Harness 等 Agent ↗</a></p>
     <div className={styles.steps}><span>① 生成并复制命令</span><span>② 终端粘贴运行</span><span>③ 设备上线</span></div>
     <label className={styles.mode}>部署模式
       <select value={mode} disabled={deployment.isPending} onChange={event => {
@@ -65,7 +65,7 @@ export function DeviceConnectionGuide({ username = '' }: { username?: string }) 
         ? <p>常驻凭据仅当前用户可读，连续 30 天未续期后需要重新接入。工作台、空间、账号和状态目录都相同时，重新部署会保留设备标识和执行记录。从普通后台切换时，请先手动停止旧连接。</p>
         : <p>普通后台设备会话有效 24 小时，保存在进程内存中。电脑重启、会话过期或兑换失败后，请重新生成命令。</p>}
       <p>默认使用用户主目录，允许远程执行并同步历史摘要。终端会显示日志路径和停止命令；使用 <code>npx --yes agent-workbench-connector@latest --status</code> 查看状态，使用 <code>--stop 连接标识</code> 正常停止。旧版前台连接器请先按 Ctrl+C 退出。</p>
-      <a href="/docs/devices" target="_blank" rel="noreferrer">查看高级配置与 Agent 安装说明 ↗</a>
+      <a href="/docs/devices" target="_blank" rel="noreferrer">查看连接器高级配置 ↗</a>
     </details>
     {['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) && <p className="tc-callout">当前地址仅适用于本机。跨设备使用时，请先通过开发机能够访问的工作台 HTTPS 地址打开本页，再生成命令。</p>}
   </article>;

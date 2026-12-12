@@ -1,17 +1,29 @@
 import { realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { acpEnvironmentKey } from './acpConfig.js';
 import { httpError } from './rbac.js';
+export { acpEnvironmentKey } from './acpConfig.js';
 
 export const systemEnvironmentKeys = ['PATH', 'HOME', 'USER', 'USERPROFILE', 'SHELL', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'SYSTEMROOT'];
 
-export function acpEnvironmentKey(agent: string, suffix: string) {
-  return `ACP_${agent.replace(/[^a-zA-Z0-9]/g, '_').toUpperCase()}_${suffix}`;
-}
+// Multi-provider clients use their own login stores. Do not pass the workbench's
+// OpenAI, Anthropic or source-control credentials to every installed adapter.
+const agentSettings = new Map<string, string[]>([
+  ['pi', ['PI_CODING_AGENT_DIR', 'PI_OFFLINE', 'PI_SKIP_VERSION_CHECK']],
+  ['deepseekharness', ['DSH_HOME', 'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL']],
+  ['gemini', ['GEMINI_API_KEY']],
+  ['opencode', ['OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'OPENCODE_API_KEY']],
+  ['qwen', ['DASHSCOPE_API_KEY', 'QWEN_API_KEY']],
+  ['kimi', ['KIMI_API_KEY', 'KIMI_BASE_URL']],
+  ['copilot', ['COPILOT_GITHUB_TOKEN']]
+]);
+export const agentEnvironmentKeys = new Set([...agentSettings.values()].flat());
 
 // Input is already tenant-scoped. Do not restore the HTTP server's process.env.
 export function localAgentEnvironment(environment: NodeJS.ProcessEnv, agent: string): NodeJS.ProcessEnv {
   const result: NodeJS.ProcessEnv = {};
   const allowed = new Set([...systemEnvironmentKeys, 'LOCAL_EXECUTION_ENABLED', 'ACP_ENABLED', 'ACP_AGENTS',
+    ...(agentSettings.get(agent) || []),
     ...['ENABLED', 'EXECUTABLE', 'ARGS'].map(suffix => acpEnvironmentKey(agent, suffix))]);
   for (const [key, value] of Object.entries(environment)) {
     if (allowed.has(key) ||

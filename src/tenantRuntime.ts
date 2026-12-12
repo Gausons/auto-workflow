@@ -791,10 +791,12 @@ async function ensureBugAttachmentsLoaded(bug: RuntimeIssue) {
   const vectorSearch = createVectorSearch({ store: database.searchVectors, tenantId: tenant.id, environment });
   const agentHistory = createAgentHistory({ environment, tenantId: tenant.id, rootDir, workspace: () => state.config.codexWorkspaceDir });
   const sessionDelivery = createSessionDelivery({ history: agentHistory, environment });
-  const taskCenter = createTaskCenter({ database, tenantId: tenant.id, history: agentHistory, environment });
   const taskCenterStream = createTaskCenterStream(database, tenant.id);
   const deviceControl = createDeviceControl(database, tenant.id);
   const codexExecution = createCodexExecution({ database, attachmentRoot: path.join(rootDir, '.workflow-data', 'attachments', createHash('sha256').update(tenant.id).digest('hex')), tenantId: tenant.id, workspace: () => state.config.codexWorkspaceDir, history: agentHistory, environment });
+  const taskCenter = createTaskCenter({ database, tenantId: tenant.id, history: agentHistory, environment,
+    localHandoffAgents: async () => (await codexExecution.targets()).projects.filter(project => project.deviceId === 'local').map(project => project.agent || 'codex')
+  });
   const remoteGit = createRemoteGit(database, tenant.id);
   const historyImages = createHistoryImages(database, tenant.id);
   const summaryConnection = modelSettings.connections.find(connection => connection.baseUrl === modelDeployment.baseUrl);

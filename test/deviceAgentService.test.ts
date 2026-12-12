@@ -77,6 +77,35 @@ test('a different tenant or account cannot replace an existing service in the sa
   assert.deepEqual(await configuration(), registrations[0]);
 });
 
+test('service profiles retain configured ACP launch settings without unrelated credentials or unregistered commands', async t => {
+  const { install, configuration } = await fixture(t);
+  const settings = {
+    ACP_ENABLED: 'true', ACP_AGENTS: 'pi,deepseekharness,my-agent',
+    ACP_PI_EXECUTABLE: './tools/pi adapter', ACP_PI_ARGS: '[]',
+    ACP_DEEPSEEKHARNESS_ENABLED: 'false',
+    ACP_MY_AGENT_EXECUTABLE: 'example-adapter', ACP_MY_AGENT_ARGS: '["--stdio","two words"]'
+  };
+  await install(oldToken, { environment: {
+    ...settings, ACP_OTHER_EXECUTABLE: 'ignored', ACP_OTHER_ARGS: '["unused"]',
+    ACP_PI_TOKEN: 'ignored', ACP_MY_AGENT_API_KEY: 'ignored', DEEPSEEK_API_KEY: 'ignored',
+    WORKBENCH_PASSWORD: 'ignored', WORKBENCH_TOKEN: 'ignored'
+  } });
+  const original = await configuration();
+  assert.deepEqual(JSON.parse(original.profile).environment, { ...settings, ACP_PI_EXECUTABLE: path.resolve(settings.ACP_PI_EXECUTABLE) });
+  assert.doesNotMatch(original.plist, /ACP_|example-adapter|ignored/);
+  await assert.rejects(install(newToken, { failOnce: 'bootstrap', environment: { ACP_ENABLED: 'false' } }), /已重新加载原配置/);
+  assert.deepEqual(await configuration(), original);
+});
+
+test('service enrollment honors individual preset opt-ins and removes them on redeployment', async t => {
+  const { install, configuration } = await fixture(t);
+  const environment = { ACP_PI_ENABLED: 'true', ACP_DEEPSEEKHARNESS_EXECUTABLE: 'dsh', ACP_DEEPSEEKHARNESS_ARGS: '["--profile","acp"]' };
+  await install(oldToken, { environment });
+  assert.deepEqual(JSON.parse((await configuration()).profile).environment, environment);
+  await install(newToken, { environment: { ACP_CLAUDE_ENABLED: 'false' } });
+  assert.deepEqual(JSON.parse((await configuration()).profile).environment, { ACP_CLAUDE_ENABLED: 'false' });
+});
+
 test('missing device identity cannot be recreated to replace another account’s service', async t => {
   const { stateDir, install, calls, logouts } = await fixture(t);
   await install(oldToken);

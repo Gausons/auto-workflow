@@ -1,12 +1,14 @@
 import * as acp from '@agentclientprotocol/sdk';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { EventEmitter } from 'node:events';
 import { AcpAgentConnection, AcpPreferredRunner, AcpTaskRunner, AgentRunnerSet, configuredAcpAgents, resolveAcpLaunch } from '../src/acpAgent.js';
+import { agentDisplayName } from '../shared/agentLabels.js';
+import { agentAuthenticationMessage } from '../shared/agentAuthentication.js';
 import type { Execution } from '../shared/taskTypes.js';
 
 interface TestJob {
@@ -22,6 +24,32 @@ test('resolves ACP for built-in and custom agents and supports explicit opt-out'
   assert.deepEqual(resolveAcpLaunch('gemini', { ACP_GEMINI_EXECUTABLE: 'gemini', ACP_GEMINI_ARGS: '["--acp"]' }), { command: 'gemini', args: ['--acp'] });
   assert.equal(resolveAcpLaunch('codex', { ACP_ENABLED: 'false' }), null);
   assert.throws(() => resolveAcpLaunch('custom', { ACP_CUSTOM_EXECUTABLE: 'agent', ACP_CUSTOM_ARGS: 'bad' }), /JSON/);
+});
+
+test('additional ACP presets require opt-in and never run a shell or replace explicit arguments', () => {
+  assert.deepEqual(configuredAcpAgents({}), ['codex', 'claude']);
+  assert.deepEqual(configuredAcpAgents({ ACP_AGENTS: 'pi, deepseekharness,pi,my-agent', ACP_PI_ENABLED: 'true', ACP_GEMINI_EXECUTABLE: '/opt/gemini' }),
+    ['codex', 'claude', 'pi', 'deepseekharness', 'my-agent', 'gemini']);
+  assert.deepEqual(configuredAcpAgents({ ACP_PI_ENABLED: 'true', ACP_KIMI_EXECUTABLE: '' }), ['codex', 'claude', 'pi']);
+  const commands = {
+    pi: ['pi-acp'], deepseekharness: ['dsh', '--profile', 'acp'], gemini: ['gemini', '--acp'],
+    opencode: ['opencode', 'acp'], qwen: ['qwen', '--acp'], kimi: ['kimi', 'acp'], copilot: ['copilot', '--acp', '--stdio']
+  };
+  for (const [id, [command, ...args]] of Object.entries(commands)) {
+    assert.deepEqual(resolveAcpLaunch(id, {}), { command, args });
+    assert.equal(resolveAcpLaunch(id, { ACP_ENABLED: 'false' }), null);
+    assert.equal(resolveAcpLaunch(id, { [`ACP_${id.toUpperCase()}_ENABLED`]: 'false' }), null);
+  }
+  assert.deepEqual(resolveAcpLaunch('deepseekharness', { ACP_DEEPSEEKHARNESS_EXECUTABLE: '/tools/DeepSeek Harness/dsh' }),
+    { command: '/tools/DeepSeek Harness/dsh', args: ['--profile', 'acp'] });
+  assert.deepEqual(resolveAcpLaunch('deepseekharness', { ACP_DEEPSEEKHARNESS_ARGS: '[]' }), { command: 'dsh', args: [] });
+  assert.deepEqual(resolveAcpLaunch('pi', { ACP_PI_ARGS: '["one argument","$HOME"]' }), { command: 'pi-acp', args: ['one argument', '$HOME'] });
+  assert.throws(() => resolveAcpLaunch('pi', { ACP_PI_ARGS: '[3]' }), /JSON/);
+  assert.equal(resolveAcpLaunch('constructor', {}), null);
+  assert.equal(agentDisplayName('pi', '开发'), '开发（Pi）');
+  assert.equal(agentDisplayName('deepseekharness', 'DeepSeek Harness'), 'DeepSeek Harness');
+  assert.equal(agentDisplayName('custom-agent'), 'custom-agent');
+  assert.match(agentAuthenticationMessage('Authentication required', 'deepseekharness'), /DeepSeek Harness 需要认证/);
 });
 
 test('enumerates built-in and configured ACP Agents without duplicate targets', async () => {
@@ -262,6 +290,47 @@ test('managed ACP conversations reuse live sessions and load after reconnect wit
   runner.close();
   const third = await run({ ...base, id: 'three', resumeSessionId: first.sessionId });
   assert.equal(third.sessionId, first.sessionId); assert.doesNotMatch(third.output || '', /REPLAY_SHOULD_NOT_APPEAR/);
+});
+
+test('resume-only ACP adapters restore the original session and reject a lost session without resubmission', async t => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'acp-resume-')));
+  const fixture = path.join(root, 'resume.mjs');
+  const sdk = pathToFileURL(path.resolve('node_modules/@agentclientprotocol/sdk/dist/acp.js')).href;
+  await writeFile(fixture, `
+    import { Readable, Writable } from 'node:stream';
+    import { appendFileSync } from 'node:fs';
+    import * as acp from ${JSON.stringify(sdk)};
+    const record = event => appendFileSync('requests.log', event + '\\n');
+    const configOptions = [{ id: 'model', name: 'Model', type: 'select', currentValue: 'm1',
+      options: [{ value: 'm1', name: 'First' }, { value: 'm2', name: 'Second' }] }];
+    acp.agent({ name: 'resume-only' })
+      .onRequest(acp.methods.agent.initialize, () => ({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } }, authMethods: [] }))
+      .onRequest(acp.methods.agent.session.new, () => { record('new'); return { sessionId: 'probe', configOptions }; })
+      .onRequest(acp.methods.agent.session.setConfigOption, () => { record('set'); return { configOptions }; })
+      .onRequest(acp.methods.agent.session.resume, ({ params }) => {
+        record('resume ' + params.sessionId);
+        if (params.cwd !== process.cwd() || params.sessionId !== 'native') throw new Error('session unavailable');
+        return { configOptions };
+      })
+      .onRequest(acp.methods.agent.session.prompt, ({ params }) => { record('prompt ' + params.sessionId); return { stopReason: 'end_turn' }; })
+      .connect(acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));
+  `);
+  const agent = 'deepseekharness';
+  const environment = { ACP_DEEPSEEKHARNESS_EXECUTABLE: process.execPath, ACP_DEEPSEEKHARNESS_ARGS: JSON.stringify([fixture]) };
+  const runner = new AcpTaskRunner({ agent, environment });
+  t.after(async () => { runner.close(); await rm(root, { recursive: true, force: true }); });
+  const [project] = await runner.projects(root);
+  assert.deepEqual(project.models?.map(item => item.id), ['m1', 'm2']);
+  const job = { id: 'one', agent, cwd: root, prompt: 'continue', conversationId: 'managed', resumeSessionId: 'native', model: 'm1' };
+  const result = await runner.start(job);
+  for (let i = 0; i < 100 && result.status === 'running'; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(result.status, 'completed', String(result.message));
+  assert.equal(result.sessionId, 'native');
+  assert.ok(runner.retained.get('native')?.idleTimer);
+  const lost = { ...job, id: 'two', resumeSessionId: 'missing' };
+  assert.equal((await runner.start(lost)).status, 'failed');
+  assert.equal((await runner.start(lost)).status, 'failed');
+  assert.equal(await readFile(path.join(root, 'requests.log'), 'utf8'), 'new\nresume native\nprompt native\nresume missing\n');
 });
 
 test('managed ACP sessions keep confirmed model and effort options, including live changes and reloads', async t => {

@@ -6,6 +6,7 @@ import { apiRequest } from '../api/client.js';
 import type { AgentProject } from '../../../shared/taskTypes.js';
 import type { GroupChatMessage, GroupChatRoom } from '../../../shared/groupChatTypes.js';
 import { waitForRemoteRequest } from '../tasks/remoteRequest.js';
+import { runProjectName } from '../tasks/agentRunConfig.js';
 import styles from './GroupChatPanel.module.css';
 
 interface RoomSummary { id: string; name: string; status: string; participants: GroupChatRoom['participants'] }
@@ -113,7 +114,7 @@ export function GroupChatPanel({ workspaceId, canExecute }: { workspaceId: strin
         {!targets.data?.projects.some(project => project.online !== false) && <p>还没有可用 Agent，请先在设备页面连接团队设备并配置 Agent。</p>}
         {selections.map((selection, index) => <fieldset key={index} disabled={busy} className={styles.participant}><legend>Agent {index + 1}</legend>
           <label>显示名称<input required maxLength={40} value={selection.name} onChange={event => editSelection(index, { name: event.target.value })} /></label>
-          <label>执行目标<select required value={selection.target} onChange={event => editSelection(index, { target: event.target.value, cwd: targets.data?.projects.find(item => targetKey(item) === event.target.value)?.cwd || '', directoryRequestId: '' })}><option value="">选择设备与 Agent</option>{targets.data?.projects.map(project => <option key={targetKey(project)} value={targetKey(project)} disabled={project.online === false}>{project.deviceName || '工作台所在设备'} · {agentDisplayName(project.agent || 'codex')} · {project.name || project.cwd}{project.online === false ? '（离线）' : ''}</option>)}</select></label>
+          <label>执行目标<select required value={selection.target} onChange={event => editSelection(index, { target: event.target.value, cwd: targets.data?.projects.find(item => targetKey(item) === event.target.value)?.cwd || '', directoryRequestId: '' })}><option value="">选择设备与 Agent</option>{targets.data?.projects.map(project => <option key={targetKey(project)} value={targetKey(project)} disabled={project.online === false}>{project.deviceName || '工作台所在设备'} · {agentDisplayName(project.agent || 'codex')} · {runProjectName(project)}{project.online === false ? '（离线）' : ''}</option>)}</select></label>
           <div className={styles.directory}><label>工作目录<input required maxLength={2000} value={selection.cwd} disabled={!selection.target} onChange={event => editSelection(index, { cwd: event.target.value, directoryRequestId: '' })} placeholder="选择此 Agent 的工作目录" /></label><div className={styles.actions}><button type="button" disabled={!selection.target} onClick={() => void chooseDirectory(index)}>选择目录</button><button type="button" disabled={!selection.target} onClick={() => editSelection(index, { cwd: targets.data?.projects.find(item => targetKey(item) === selection.target)?.cwd || '', directoryRequestId: '' })}>使用默认目录</button></div></div>
           <label>讨论职责（可选）<input maxLength={1000} value={selection.responsibility} onChange={event => editSelection(index, { responsibility: event.target.value })} placeholder="例如：评估安全风险" /></label>
           {selections.length > 2 && <button type="button" onClick={() => { setSelections(items => items.filter((_, itemIndex) => itemIndex !== index)); createKey.current = ''; }}>移除 Agent {index + 1}</button>}

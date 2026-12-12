@@ -1,16 +1,13 @@
 import { agentDisplayName } from '../../../shared/agentLabels.js';
 import type { AgentProject } from '../../../shared/taskTypes.js';
 import { CascadeMenu, type CascadeOption } from '../components/CascadeMenu.js';
-import { runDirectoryName } from './agentRunConfig.js';
+import { runDirectoryName, runProjectName } from './agentRunConfig.js';
 import styles from './ExecutionTargetPicker.module.css';
 
 const deviceId = (project: AgentProject) => project.deviceId || 'local';
 const deviceName = (project: AgentProject) => project.deviceName || '工作台所在设备';
 const agentId = (project: AgentProject) => project.agent || 'codex';
-function projectName(project: AgentProject) {
-  const agent = agentId(project);
-  return project.name && project.name !== agentDisplayName(agent) && project.name !== agent ? project.name : runDirectoryName(project.cwd);
-}
+const projectName = (project: AgentProject) => runProjectName(project, runDirectoryName(project.cwd));
 
 const levels = ['设备', 'Agent', '项目'];
 

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DevicesPage } from './DevicesPage.js';
@@ -40,6 +40,7 @@ describe('DevicesPage', () => {
     const fetchMock = setup(['read', 'work.execute']);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: '连接设备' }));
+    expect(screen.getByRole('link', { name: /如何接入 Pi、DeepSeek Harness/ }).getAttribute('href')).toBe('/docs/devices#agents');
     expect(screen.getByRole('combobox', { name: '部署模式' })).toHaveProperty('value', 'service');
     expect(screen.getByText(/启用登录后自动上线和设备授权续期/)).toBeTruthy();
     expect(screen.getByText(/自动停用同一设备的旧常驻连接/).textContent).toContain('请先确认没有任务正在执行');
@@ -157,6 +158,30 @@ describe('DevicesPage', () => {
     expect(await screen.findByText('可执行 Agent：Codex')).toBeTruthy();
     expect(screen.getByText('当前账号可见会话：0 个')).toBeTruthy();
     expect(screen.getByRole('link', { name: '新建本地任务' }).getAttribute('href')).toBe('/tasks/new?deviceId=local');
+  });
+
+  it('combines history and execution agents once per device, retaining custom names', async () => {
+    setup(['work.execute'], false, { projects: [
+      { id: 'acp:pi', agent: 'pi', deviceId: 'local', cwd: '/repo' },
+      { id: 'acp:deepseekharness', agent: 'deepseekharness', name: 'deepseekharness', deviceId: 'local', cwd: '/repo' },
+      { id: 'acp:gemini', agent: 'gemini', deviceId: 'remote device', cwd: '/remote' }
+    ] }, { ...snapshot, devices: [
+      snapshot.devices[0],
+      { ...snapshot.devices[1], agents: ['gemini', 'custom-agent'], codexProjects: [
+        { id: 'acp:gemini', agent: 'gemini', name: 'Gemini CLI', cwd: '/remote' },
+        { id: 'acp:opencode', agent: 'opencode', name: 'OpenCode', cwd: '/remote' }
+      ] }
+    ] });
+    const local = within(await screen.findByRole('article', { name: '测试设备' }));
+    expect(await local.findByText('Pi')).toBeTruthy();
+    expect(local.getByText('DeepSeek Harness')).toBeTruthy();
+    expect(local.getByText('可执行 Agent：Pi · DeepSeek Harness')).toBeTruthy();
+    expect(local.queryByText('未发现 Agent')).toBeNull();
+    expect(local.queryByText('Gemini CLI')).toBeNull();
+    const remote = within(screen.getByRole('article', { name: '远端开发机' }));
+    expect(remote.getByText('Gemini CLI')).toBeTruthy();
+    expect(remote.getByText('OpenCode')).toBeTruthy();
+    expect(remote.getByText('custom-agent')).toBeTruthy();
   });
 
   it('preserves visible history when there is no executable Agent', async () => {

@@ -11,4 +11,4 @@
 .details label { display: grid; gap: 6px; margin-top: 14px; }
 .details input { width: 100%; min-width: 0; box-sizing: border-box; }
 .details p { padding: 10px 0; }
-.details a { color: #54723f; }
+.guide a { color: #54723f; }

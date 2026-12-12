@@ -864,7 +864,45 @@ test('Agent request reply and unknown-result reconciliation never resubmit execu
   expect(executeWrites).toHaveLength(0);
 });
 
-for (const synced of [false, true]) test(`Codex history in a nested repository can continue the original session (${synced ? 'synced messages' : 'excerpt'})`, async ({ page, request }) => {
+function trackTaskSubmissions(page: import('@playwright/test').Page) {
+  const writes: string[] = [];
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === 'POST' && (path === '/api/task-center' || path === '/api/task-center/execute' || path.endsWith('/continue') || path.endsWith('/continue-as-new'))) writes.push(path);
+  });
+  return writes;
+}
+
+test('a task without a session opens its context and runs only after an explicit send', async ({ page }) => {
+  const task = { id: '46371eea-27ee-4dbb-9ea0-75c9f5b90424', title: '检查订单列表', status: 'ready', revision: 7, contextVersion: 3,
+    content: '为订单列表补充空状态测试。', sessionIds: [], events: [], createdAt: '2026-09-27T00:00:00Z', updatedAt: '2026-09-27T00:00:00Z' };
+  const other = { ...task, id: 'another-task', title: '其他任务', content: '核对项目配置。', updatedAt: '2026-09-28T00:00:00Z' };
+  const project = { id: 'order-project', deviceId: 'local', deviceName: '本机', name: 'Codex', agent: 'codex', cwd: '/repo', online: true };
+  await page.route('**/api/task-center', route => route.fulfill({ json: { tasks: [other, task], sessions: [], devices: [], handoffs: [], executions: [] } }));
+  await page.route('**/api/task-center/codex', route => route.fulfill({ json: { projects: [project] } }));
+  await page.route('**/api/task-center/execute', route => route.fulfill({ status: 202, json: { executionId: 'order-job' } }));
+  await login(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const writes = trackTaskSubmissions(page);
+  await page.getByRole('button', { name: /^检查订单列表/ }).click();
+  await page.getByRole('button', { name: '继续任务', exact: true }).click();
+  await expect(page).toHaveURL(`/history?taskId=${task.id}`);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.getByText(task.content, { exact: true })).toBeInViewport();
+  await expect(page.getByRole('button', { name: '发送消息', exact: true })).toBeInViewport();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  const instruction = '先运行现有用例';
+  await page.getByRole('textbox', { name: '补充指令' }).fill(instruction);
+  expect(writes).toEqual([]);
+  const submitted = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/api/task-center/execute'));
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
+  expect((await submitted).postDataJSON()).toMatchObject({ taskId: task.id, revision: task.revision, projectId: project.id, deviceId: project.deviceId, instruction });
+  await expect(page).toHaveURL('/tasks');
+  await expect(page.getByRole('heading', { name: task.title, exact: true })).toBeVisible();
+  expect(writes).toEqual(['/api/task-center/execute']);
+});
+
+for (const synced of [false, true]) test(`Codex history in a nested repository can continue the original session from a task (${synced ? 'synced messages' : 'excerpt'})`, async ({ page, request }) => {
   const loginResult = await request.post('/api/auth/login', { data: { username: 'owner', password } });
   const { token } = await loginResult.json() as { token: string };
   const headers = { Authorization: `Bearer ${token}` };
@@ -882,17 +920,31 @@ for (const synced of [false, true]) test(`Codex history in a nested repository c
   const list = await request.get('/api/agent-sessions', { headers });
   const { sessions } = await list.json() as { sessions: Array<{ id: string; deviceId: string }> };
   const session = sessions.find(item => item.deviceId === deviceId)!;
+  const title = synced ? '继续已同步的远端对话' : '继续只有摘要的远端对话';
+  const created = await request.post('/api/task-center', { headers, data: { action: 'create', title, sessionId: session.id } });
+  expect(created.ok()).toBeTruthy();
+  const { taskId } = await created.json() as { taskId: string };
+  if (synced) await page.setViewportSize({ width: 390, height: 844 });
   await login(page);
-  await page.goto(`/history/${session.id}`);
+  const writes = trackTaskSubmissions(page);
+  await page.getByRole('button', { name: new RegExp(`^${title}`) }).click();
+  await page.getByRole('button', { name: '继续任务', exact: true }).click();
+  await expect(page).toHaveURL(`/history/${session.id}`);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(page.getByText('可续聊', { exact: true })).toBeVisible();
-  if (synced) await expect(page.locator('.history-message.assistant')).toContainText('已完成本轮检查');
-  else await expect(page.getByText(/此会话当前只有文本摘要/)).toBeVisible();
+  await expect(page.locator('.history-message').filter({ hasText: '检查历史问题' })).toBeVisible();
+  if (synced) {
+    await expect(page.locator('.history-message.assistant').filter({ hasText: '已完成本轮检查' })).toBeInViewport();
+    await expect(page.getByRole('textbox', { name: '发送消息' })).toBeInViewport();
+  } else await expect(page.getByText(/此会话当前只有文本摘要/)).toBeVisible();
+  expect(writes).toEqual([]);
   await page.getByRole('textbox', { name: '发送消息' }).fill('继续检查历史问题');
   await page.getByRole('button', { name: '发送消息', exact: true }).click();
   await expect(page.getByText(/已排队，准备继续原会话/)).toBeVisible();
+  expect(writes).toEqual([`/api/agent-sessions/${session.id}/continue`]);
   const status = await request.get(`/api/agent-sessions/${session.id}/continue`, { headers });
-  const { execution } = await status.json() as { execution: { resumeThreadId: string; deviceId: string; prompt: string; cwd: string } };
-  expect(execution).toMatchObject({ resumeThreadId: nativeId, deviceId, cwd, prompt: '继续检查历史问题' });
+  const { execution } = await status.json() as { execution: { taskId: string; resumeThreadId: string; deviceId: string; prompt: string; cwd: string } };
+  expect(execution).toMatchObject({ taskId, resumeThreadId: nativeId, deviceId, cwd, prompt: '继续检查历史问题' });
 });
 
 test('device setup selects remote target and browser controls a remote original session', async ({ page, request, context }) => {

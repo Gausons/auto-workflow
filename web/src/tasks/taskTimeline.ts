@@ -11,6 +11,33 @@ type TimelineData = {
 };
 
 export const stamp = (value?: string) => value && Number.isFinite(Date.parse(value)) ? Date.parse(value) : 0;
+export const activeExecution = (job: Execution) => ['queued', 'launching', 'running', 'waiting', 'unknown'].includes(job.status);
+
+export function latestTaskSession(task: Task, data: TaskCenterData) {
+  // The snapshot folds imported history into its execution session. Either ID may be linked.
+  const byId = new Map<string, Session>();
+  for (const session of data.sessions) {
+    byId.set(session.id, session);
+    if (session.historyId) byId.set(session.historyId, session);
+  }
+  const activity = new Map<string, number>();
+  for (const job of data.executions) {
+    const id = job.conversationId || job.historySessionId;
+    if (job.taskId !== task.id || !id) continue;
+    const session = byId.get(id);
+    if (session) activity.set(session.id, Math.max(activity.get(session.id) || 0, stamp(job.updatedAt)));
+  }
+  let latest: Session | undefined;
+  let lastUpdate = 0;
+  for (const id of task.sessionIds) {
+    const session = byId.get(id);
+    if (!session || session.missing) continue;
+    const update = Math.max(stamp(session.updatedAt), activity.get(session.id) || 0);
+    if (update >= lastUpdate) { latest = session; lastUpdate = update; }
+  }
+  return latest;
+}
+
 export function taskActivity(task: TimelineTask, data: TimelineData) {
   return Math.max(stamp(task.updatedAt), ...data.sessions.filter(s => task.sessionIds.includes(s.id)).map(s => stamp(s.updatedAt)), ...data.executions.filter(j => j.taskId === task.id).map(j => stamp(j.updatedAt)));
 }

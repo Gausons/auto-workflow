@@ -30,7 +30,7 @@ async function linkedContext(markdownPath: string, exported = false) {
   assert.ok(filename, 'reading guide links to complete evidence');
   return readFile(path.join(path.dirname(markdownPath), exported ? filename.replace(/^full-/, 'export-') : filename), 'utf8');
 }
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, agents = ['codex', 'claude']) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'conversation-'));
   const records = path.join(root, 'records'); await mkdir(records);
   const file = path.join(records, 'session.jsonl');
@@ -43,7 +43,7 @@ async function fixture(t: TestContext) {
   let update: Update = () => {}; const launched: RunnerJob[] = [];
   const execution = createCodexExecution({ database, tenantId: 'default', workspace: () => root, history, runnerFactory: notify => {
     update = notify;
-    return { projects: async () => ['codex', 'claude'].map(agent => ({ id: agent, agent, protocol: 'acp' as const, cwd: root, models: [{ id: 'test-model', name: 'Test Model', reasoningEfforts: [{ id: 'low', name: '低' }] }] })), start: async job => { launched.push(job); update({ ...job, status: 'running', sessionId: job.resumeSessionId || randomUUID() }); }, close() {} };
+    return { projects: async () => agents.map(agent => ({ id: agent, agent, protocol: 'acp' as const, cwd: root, models: [{ id: 'test-model', name: 'Test Model', reasoningEfforts: [{ id: 'low', name: '低' }] }] })), start: async job => { launched.push(job); update({ ...job, status: 'running', sessionId: job.resumeSessionId || randomUUID() }); }, close() {} };
   } });
   const options = { database, tenantId: 'default', history, delivery, execution, environment, contextRoot: path.join(root, 'context') };
   const service = createConversations(options);
@@ -97,6 +97,75 @@ test('a collaboration session continues through its assignment, while an explici
   assert.deepEqual(ordinary.sessionIds, [fork.sessionId]);
   assert.equal(data.sessions.find(session => session.id === fork.sessionId)?.sourceSessionId, f.source);
   assert.equal(f.launched.length, 0);
+});
+
+test('local Pi history shows only matching workbench messages and forks a redacted partial snapshot', async t => {
+  const f = await fixture(t, ['pi', 'deepseekharness']);
+  const center = createTaskCenter({ database: f.database, tenantId: 'default', history: f.history });
+  const task = await center.command({ action: 'create', content: '检查接口' }, { id: 'owner' });
+  await f.execution.execute({ ...task, projectId: 'pi' });
+  f.finish('结论来自 Pi secret-for-context-test');
+  const session = f.database.readTaskCenter('default').sessions[0]!;
+  f.database.mutateTaskCenter('default', data => {
+    const job = data.executions[0]!;
+    for (const patch of [{ deviceId: 'other' }, { agent: 'claude' }, { sessionId: 'different' }, { conversationId: 'managed' }, { cwd: '/another-project' }]) {
+      data.executions.push({ ...job, ...patch, id: randomUUID(), output: '不可串入' });
+    }
+  });
+  const service = createConversations({ ...f.options, vectorSearch: {
+    search: async () => ({ ids: [session.id], mode: 'hybrid' }), close: async () => {}
+  } });
+  const listed = await service.historyList(new URLSearchParams({ deviceId: 'local', agent: 'pi', q: '接口' }));
+  assert.deepEqual(listed.sessions.map(item => [item.id, 'messageCount' in item && item.messageCount]), [[session.id, 2]]);
+  assert.doesNotMatch(JSON.stringify(listed), /结论来自/);
+  const detail = service.remoteDetail(session.id, new URLSearchParams({ turns: '1' }))!;
+  assert.equal(detail.session.partial, true);
+  assert.equal(detail.session.canContinue, false);
+  assert.equal(detail.session.recordMode, undefined);
+  assert.deepEqual(detail.messages.map(item => item.role), ['user', 'assistant']);
+  assert.equal(detail.messages[0].text, '检查接口');
+  assert.deepEqual(service.remoteDetail(session.id, new URLSearchParams({ offset: '1' }))?.messages, detail.messages.slice(1));
+  const fork = await service.create(session.id, { requestId: randomUUID(), targetAgent: 'deepseekharness' });
+  assert.equal(fork.taskId, task.taskId);
+  assert.equal(service.detail(fork.sessionId).inherited.partial, true);
+  const inherited = JSON.stringify(service.inherited(fork.sessionId));
+  assert.match(inherited, /结论来自 Pi \[redacted\]/);
+  assert.doesNotMatch(inherited, /不可串入|secret-for-context-test/);
+  assert.equal(f.launched.length, 1, 'opening and creating an unsent fork do not run the source again');
+  const foreign = createConversations({ ...f.options, tenantId: 'other' });
+  assert.equal(foreign.remoteDetail(session.id), null);
+  await assert.rejects(foreign.create(session.id, { requestId: randomUUID(), targetAgent: 'pi' }), { statusCode: 404 });
+});
+
+test('remote DeepSeek Harness execution can switch Agents without requesting an unavailable native log', async t => {
+  const f = await fixture(t), owner = { id: 'owner' }, nativeId = randomUUID();
+  const center = createTaskCenter({ database: f.database, tenantId: 'default', history: f.history });
+  await center.command({ action: 'heartbeat', deviceId: 'A', name: '开发机', agents: ['deepseekharness'], sessions: [],
+    codexProjects: [{ id: 'dsh', name: 'DeepSeek Harness', agent: 'deepseekharness', cwd: f.root, protocol: 'acp' }] }, owner);
+  const task = await center.command({ action: 'create', content: '核对实现' }, owner);
+  const { executionId } = await f.execution.execute({ ...task, deviceId: 'A', projectId: 'dsh' }, owner);
+  await f.execution.action({ action: 'claim', executionId }, owner);
+  const report = (status: string) => f.execution.action({ action: 'report', executionId, report: { status, sessionId: nativeId, output: '远端执行回复' } }, owner);
+  await report('unknown');
+  const session = (await f.service.historyList(new URLSearchParams({ deviceId: 'A' }))).sessions[0]!;
+  const request = { requestId: randomUUID(), targetAgent: 'claude', deviceId: 'local', cwd: f.root, message: '复查' };
+  await assert.rejects(f.service.create(session.id, request), /结果待核对/);
+  await report('completed');
+  assert.deepEqual(f.service.remoteDetail(session.id)?.messages.map(item => item.text), ['核对实现', '远端执行回复']);
+  const fork = await f.service.create(session.id, request);
+  assert.deepEqual(await f.service.create(session.id, request), fork);
+  assert.equal(f.launched.length, 1);
+  assert.equal(f.launched[0].remoteContext, undefined);
+  assert.equal(f.launched[0].contextCoverage?.partial, true);
+  assert.match(await linkedContext(f.launched[0].contextMarkdownPath!), /远端执行回复/);
+  f.finish();
+  const sameDevice = await f.service.create(session.id, { requestId: randomUUID(), targetAgent: 'deepseekharness', message: '再看一遍' });
+  const queued = f.database.readTaskCenter('default').executions.at(-1)!;
+  assert.equal(queued.deviceId, 'A');
+  assert.equal(queued.contextSourceDeviceId, 'local');
+  assert.throws(() => f.service.transfer(sameDevice.sessionId, queued.id, 'read', { id: 'other' }, { deviceId: 'A' }), { statusCode: 403 });
+  const packet = f.service.transfer(sameDevice.sessionId, queued.id, 'read', owner, { deviceId: 'A' });
+  assert.match(JSON.stringify(packet), /远端执行回复/);
 });
 
 test('remote history identifies excerpts for existing records without changing transcript completeness or tenant scope', async t => {

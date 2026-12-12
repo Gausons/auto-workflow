@@ -142,6 +142,29 @@ describe('NewTaskPage', () => {
 
   afterEach(() => { cleanup(); sessionStorage.clear(); localStorage.clear(); history.replaceState(null, '', '/'); vi.unstubAllGlobals(); });
 
+  it('selects a different ACP agent in the same repository without reusing the previous model', async () => {
+    const fetchMock = setup(['work.execute'], false, false, null, true, true, false, [
+      { ...targets.projects[0], id: 'acp:pi', agent: 'pi', name: 'Pi' },
+      { id: 'acp:deepseekharness', agent: 'deepseekharness', name: 'DeepSeek Harness', deviceId: 'local', deviceName: '本机', cwd: '/repo' }
+    ]);
+    const user = userEvent.setup();
+    const target = await screen.findByRole('button', { name: '执行位置' });
+    expect(target.textContent).toContain('本机 · Pi · repo');
+    await user.click(screen.getByLabelText('模型与思考强度'));
+    await user.selectOptions(screen.getByLabelText('模型'), 'gpt-6-sol');
+    await user.click(target);
+    await user.hover(screen.getByRole('button', { name: '本机' }));
+    await user.hover(screen.getByRole('button', { name: 'DeepSeek Harness' }));
+    await user.click(screen.getByRole('button', { name: 'repo' }));
+    expect(target.textContent).toContain('本机 · DeepSeek Harness · repo');
+    await user.type(screen.getByLabelText('任务描述'), '检查项目');
+    await user.click(screen.getByRole('button', { name: '创建并发送任务' }));
+    await screen.findByText('任务已创建并提交 Agent。');
+    const executions = fetchMock.mock.calls.filter(([path]) => path === '/api/task-center/execute');
+    expect(executions).toHaveLength(1);
+    expect(JSON.parse(String(executions[0][1].body))).toMatchObject({ deviceId: 'local', projectId: 'acp:deepseekharness', model: '', reasoningEffort: '' });
+  });
+
   it('restores the target by identity when targets reorder, with directory, model and effort', async () => {
     const other = { ...targets.projects[0], id: 'other', deviceId: 'other-device', deviceName: '另一设备' };
     setup(['work.execute'], false, false, null, true, true, false, [other, ...targets.projects]);

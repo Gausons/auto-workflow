@@ -2,6 +2,7 @@ import type { VectorSearch } from './vectorSearch.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolveLocalDirectory } from './localExecution.js';
 import { hostname } from 'node:os';
+import { isAdditionalAcpAgent } from '../shared/acpAgents.js';
 import { agentDisplayName } from '../shared/agentLabels.js';
 import { taskContent } from '../shared/taskContent.js';
 import { isCollaborationRunUnresolved } from '../shared/collaborationTypes.js';
@@ -16,7 +17,7 @@ import { httpError } from './rbac.js';
 import { remoteContinuationProject } from './remoteSession.js';
 import { paginateHistoryTurns } from './historyPagination.js';
 import { remoteHistorySummary } from './remoteHistory.js';
-import { executionSession, sameNativeSession, sessionExecutionResult } from './sessionIdentity.js';
+import { executionMatchesSession, executionSession, sameNativeSession, sessionExecutionResult } from './sessionIdentity.js';
 import { verifyBundle, verifySnapshot } from '@auto-workflow/context-engine';
 import { detachSnapshot, restoreDetachedSnapshot, verifyDetachedManifest, type DetachedManifest } from '@auto-workflow/context-engine/detached-bundle';
 
@@ -75,6 +76,17 @@ interface ConversationSource {
 const active = new Set(['queued', 'launching', 'running', 'waiting', 'unknown']);
 const now = () => new Date().toISOString();
 const contextSourceDevice = (session: Session) => session.contextTransferred ? 'local' : session.contextSourceDeviceId || session.deviceId || 'local';
+const workbenchHistory = (session: Session) => session.source === 'agentExecution' && isAdditionalAcpAgent(session.agent) && session.recordMode !== 'synced';
+const matchingHistory = (data: TaskCenterData, session: Session) => data.sessions.find(other =>
+  other.source !== 'conversation' && !executionSession(other) && sameNativeSession(session, other));
+const workbenchJobs = (data: TaskCenterData, session: Session) => data.executions.filter(job =>
+  executionMatchesSession(job, session) && job.sessionId === session.nativeId && job.cwd === session.cwd);
+
+function workbenchSummary(data: TaskCenterData, session: Session, jobs: Execution[]): Session {
+  const { excerpt, ...metadata } = sessionExecutionResult(session, { ...data, executions: jobs });
+  return { ...metadata, agentLabel: agentDisplayName(session.agent, session.agentLabel), canContinue: false, partial: true, recordMode: undefined,
+    turnCount: jobs.length, messageCount: jobs.reduce((count, job) => count + (job.output ? 2 : 1), 0) };
+}
 function sourceTask(data: TaskCenterData, origin: ConversationSource) {
   const aliases = new Set([...origin.aliases, ...data.sessions.filter(session => sameNativeSession(session, origin.session)).map(session => session.id)]);
   const owners = data.tasks.filter(candidate => candidate.sessionIds.some(sessionId => aliases.has(sessionId)));
@@ -165,22 +177,32 @@ export function createConversations({ database, tenantId, history, delivery, exe
     return data.executions.some(job => job.taskId === taskId && (active.has(job.status) || job.releaseStatus === 'releasing')) ||
       data.handoffs.some(handoff => handoff.taskId === taskId && handoff.mode === 'continue' && ['pending', 'received'].includes(handoff.status));
   }
-  function currentMessages(data: TaskCenterData, id: string): HistoryMessage[] {
-    return jobsFor(data, id).flatMap(job => [
-      { role: 'user', text: job.userMessage, timestamp: job.createdAt, turnId: job.id },
+  function currentMessages(jobs: Execution[]): HistoryMessage[] {
+    return jobs.flatMap(job => [
+      { role: 'user', text: job.conversationId ? job.userMessage : job.prompt, timestamp: job.createdAt, turnId: job.id },
       ...(job.output ? [{ role: 'assistant', text: job.output, timestamp: job.updatedAt, turnId: job.id }] : [])
     ]);
   }
   async function source(id: string, data = read()): Promise<ConversationSource> {
     const own = managed(id, data);
-    if (own) {
-      if (own.preparationError) throw httpError(409, own.preparationError);
-      const prior = database.readSessionContext(tenantId, own.contextId);
+    const saved = data.sessions.find(session => session.id === id);
+    if (saved && !own && (saved.deviceId !== 'local' || workbenchHistory(saved))) {
+      const owner = data.sessions.find(session => session.source === 'conversation' && sameNativeSession(session, saved));
+      if (owner) return source(owner.id, data);
+    }
+    // Without a native history adapter, only the workbench has the recorded
+    // turns. Keep the execution device for target selection, but freeze here.
+    const recorded = own || (saved && workbenchHistory(saved) && !matchingHistory(data, saved) ? { ...saved, contextSourceDeviceId: 'local' } : undefined);
+    if (recorded) {
+      if (own?.preparationError) throw httpError(409, own.preparationError);
+      const prior = own ? database.readSessionContext(tenantId, own.contextId) : { entries: [], sources: [], partial: true };
       if (!prior) throw httpError(409, '继承上下文不可用');
       const entries: ContextEntry[] = [...prior.entries];
-      for (const job of jobsFor(data, id)) {
+      const jobs = own ? jobsFor(data, id) : workbenchJobs(data, recorded);
+      if (!own && !jobs.length) throw httpError(404, '会话执行记录不可用');
+      for (const job of jobs) {
         if (job.contextEvidenceError) throw httpError(409, job.contextEvidenceError);
-        entries.push({ role: 'user', text: JSON.stringify([{ type: 'text', text: String(clean({ text: job.userMessage })?.text || '') }]), source: id, timestamp: job.createdAt, turnId: job.id });
+        entries.push({ role: 'user', text: JSON.stringify([{ type: 'text', text: String(clean({ text: own ? job.userMessage : job.prompt })?.text || '') }]), source: id, timestamp: job.createdAt, turnId: job.id });
         for (const event of job.contextEvents || []) {
           const value = clean(event);
           const callId = value.toolCallId ?? value.call_id ?? value.id;
@@ -192,12 +214,9 @@ export function createConversations({ database, tenantId, history, delivery, exe
         entries.push({ role: 'reference', source: `execution:${job.id}`, turnId: job.id, timestamp: job.updatedAt,
           text: String(clean({ text: `执行状态：${statuses[job.status] || '执行尚未结束'}（${job.status}）\n执行标识：${job.id}\n状态说明：${job.message || '未提供'}\n连接释放：${job.releaseStatus || 'unknown'}\n上下文版本：${job.contextVersion}\n工作目录：${job.cwd}\n状态更新时间：${job.updatedAt}\n仅记录执行状态，不代表测试通过；代码版本需核对。` }).text || '') });
       }
-      return { session: own, entries, sources: [...prior.sources, id], partial: prior.partial, aliases: [id] };
+      return { session: recorded, entries, sources: [...prior.sources, id], partial: prior.partial, aliases: [id] };
     }
-    const saved = data.sessions.find(session => session.id === id);
     if (saved?.deviceId && saved.deviceId !== 'local') {
-      const owner = data.sessions.find(session => session.source === 'conversation' && sameNativeSession(session, saved));
-      if (owner) return source(owner.id, data);
       return { session: saved, entries: [{ role: 'reference', text: saved.excerpt ? String(clean({ text: saved.excerpt })?.text || '') : '完整原始会话将在来源设备的连接器上读取', source: id }], sources: [id], partial: true, aliases: [id] };
     }
     const catalog = await history.catalog();
@@ -223,13 +242,25 @@ export function createConversations({ database, tenantId, history, delivery, exe
       const catalog = await history.catalog(), data = read();
       const continued = data.sessions.filter(session => session.source === 'conversation');
       const nativeKeys = new Set(continued.filter(session => session.nativeId).map(session => `${session.deviceId}:${session.agent}:${session.nativeId}`));
-      const remote = data.sessions.filter(session => session.deviceId !== 'local' && session.source !== 'conversation' && !nativeKeys.has(`${session.deviceId}:${session.agent}:${session.nativeId}`))
-        .filter(session => !executionSession(session) || !data.sessions.some(other => other.source !== 'conversation' && !executionSession(other) && sameNativeSession(session, other)))
-        .map(session => sessionExecutionResult(session, data));
-      const added = [...continued, ...remote].map(session => ({ ...remoteHistorySummary(session), recordMode: session.source === 'conversation' ? undefined : session.recordMode === 'synced' ? 'synced' as const : 'excerpt' as const, sessionId: session.nativeId, workspaces: session.cwd ? [session.cwd] : [], model: session.model || '', branch: session.branch || '', messageCount: session.source === 'conversation' ? currentMessages(data, session.id).length : session.syncedRange?.total ?? (session.excerpt ? 1 : 0) }));
+      const stored = data.sessions.filter(session => (session.deviceId !== 'local' || workbenchHistory(session)) && session.source !== 'conversation' && !nativeKeys.has(`${session.deviceId}:${session.agent}:${session.nativeId}`))
+        .filter(session => !executionSession(session) || !matchingHistory(data, session));
+      const added = [...continued, ...stored].flatMap(session => {
+        const fields = { sessionId: session.nativeId, workspaces: session.cwd ? [session.cwd] : [], model: session.model || '', branch: session.branch || '' };
+        if (workbenchHistory(session)) {
+          const jobs = workbenchJobs(data, session);
+          return jobs.length ? [{ ...workbenchSummary(data, session, jobs), ...fields }] : [];
+        }
+        const conversation = session.source === 'conversation';
+        return [{ ...remoteHistorySummary(conversation ? session : sessionExecutionResult(session, data)), ...fields,
+          recordMode: conversation ? undefined : session.recordMode === 'synced' ? 'synced' as const : 'excerpt' as const,
+          messageCount: conversation ? currentMessages(jobsFor(data, session.id)).length : session.syncedRange?.total ?? (session.excerpt ? 1 : 0) }];
+      });
       const sessions = [...catalog.sessions.filter(session => !nativeKeys.has(`local:${session.agent}:${session.sessionId}`)).map(session => ({ ...session, deviceId: 'local' })), ...added];
       const providers = [...(catalog.providers || [])];
-      for (const session of added) if (!providers.some(provider => provider.id === session.agent)) providers.push({ id: session.agent, label: session.agentLabel || session.agent, status: 'available' });
+      for (const session of added) if (!providers.some(provider => provider.id === session.agent)) {
+        const label = isAdditionalAcpAgent(session.agent) ? agentDisplayName(session.agent) : session.agentLabel || session.agent;
+        providers.push({ id: session.agent, label, status: 'available' });
+      }
       if (agent && !providers.some(provider => provider.id === agent)) throw httpError(400, '不支持的 Agent');
       const deviceNames = new Map(data.devices.map(device => [device.id, device.name]));
       deviceNames.set('local', hostname());
@@ -252,7 +283,7 @@ export function createConversations({ database, tenantId, history, delivery, exe
       let matches = search ? search.ids.flatMap(id => byId.get(id) || []) : candidates.filter(session => !q || text(session).toLowerCase().includes(q));
       if (search) {
         const current = await history.catalog(), saved = read();
-        const visible = new Map([...current.sessions, ...saved.sessions.filter(session => session.source === 'conversation' || session.deviceId !== 'local')].map(session => [session.id, session]));
+        const visible = new Map([...current.sessions, ...saved.sessions.filter(session => session.source === 'conversation' || session.deviceId !== 'local' || workbenchHistory(session))].map(session => [session.id, session]));
         matches = matches.filter(session => {
           const live = visible.get(session.id);
           return live && live.title === session.title && live.cwd === session.cwd && live.updatedAt === session.updatedAt;
@@ -264,12 +295,20 @@ export function createConversations({ database, tenantId, history, delivery, exe
     },
     remoteDetail(id: string, params = new URLSearchParams()) {
       const data = read();
-      const source = data.sessions.find(session => session.id === id && session.deviceId !== 'local' && session.source !== 'conversation');
+      const source = data.sessions.find(session => session.id === id && (session.deviceId !== 'local' || workbenchHistory(session)) && session.source !== 'conversation');
       if (!source) return null;
-      const body = executionSession(source) ? data.sessions.find(other => !executionSession(other) && other.source !== 'conversation' && sameNativeSession(source, other)) || source : source;
-      const s = sessionExecutionResult(body, data);
+      const body = executionSession(source) ? matchingHistory(data, source) || source : source;
       const offset = Number(params.get('offset') || 0), limit = Number(params.get('limit') || 100);
       if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw httpError(400, '分页参数无效');
+      if (workbenchHistory(body)) {
+        const jobs = workbenchJobs(data, body);
+        if (!jobs.length) throw httpError(404, '会话执行记录不可用');
+        const session = { ...workbenchSummary(data, body, jobs), sessionId: body.nativeId };
+        const messages = currentMessages(jobs);
+        if (params.has('turns')) return { session, ...paginateHistoryTurns(messages, params) };
+        return { session, messages: messages.slice(offset, offset + limit), total: messages.length, offset, limit };
+      }
+      const s = sessionExecutionResult(body, data);
       if (s.recordMode === 'synced') {
         const preview = database.readRemoteSessionHistory(tenantId, s.id, params.has('turns') ? 0 : offset, params.has('turns') ? 10000 : limit);
         if (!preview) throw httpError(503, '远程会话正文暂不可用，请重新同步来源设备历史');
@@ -285,7 +324,7 @@ export function createConversations({ database, tenantId, history, delivery, exe
       if (!session) throw httpError(404, '会话不存在');
       const offset = Number(params.get('offset') || 0), limit = Number(params.get('limit') || 100);
       if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw httpError(400, '分页参数无效');
-      const messages = currentMessages(data, id), context = database.readSessionContext(tenantId, session.contextId);
+      const messages = currentMessages(jobsFor(data, id)), context = database.readSessionContext(tenantId, session.contextId);
       const inheritedCount = context ? cleanContextEntries(context.entries).length : 0;
       const inherited: InheritedContextInfo & { digest?: string } = {
         sourceSessionId: session.sourceSessionId,
@@ -461,7 +500,7 @@ export function createConversations({ database, tenantId, history, delivery, exe
       const originDeviceId = origin.session.deviceId || 'local';
       const allProjects = (await execution.targets()).projects.filter(project => (project.agent || 'codex') === targetAgent && project.deviceId === (targetDeviceId || originDeviceId));
       const project = projectId ? allProjects.find(item => item.id === projectId) : allProjects.find(item => item.cwd === origin.session.cwd) || allProjects[0];
-      if (!project) throw httpError(projectId ? 400 : 422, projectId ? '请选择可用执行目标' : `来源设备上没有可用的 ${targetAgent}，请配置该 Agent 后重试`);
+      if (!project) throw httpError(projectId ? 400 : 422, projectId ? '请选择可用执行目标' : `来源设备上没有可用的 ${agentDisplayName(targetAgent)}，请配置该 Agent 后重试`);
       const deviceId = project.deviceId || 'local';
       const sourceDeviceId = originDeviceId;
       const contextSourceDeviceId = contextSourceDevice(origin.session);
@@ -505,7 +544,7 @@ export function createConversations({ database, tenantId, history, delivery, exe
         database.saveSessionContext(tenantId, snapshot);
         const sessionId = createHash('sha256').update(randomUUID()).digest('hex');
         data.sessions.push({ id: sessionId, source: 'conversation', managed: true, taskId: task.id, sourceSessionId, contextSourceTitle: origin.session.title, contextSourceDeviceId, contextId: snapshot.id, createRequestId: requestId, createFingerprint: fingerprint,
-          agent: targetAgent, agentLabel: targetAgent === 'codex' ? 'Codex' : targetAgent === 'claude' ? 'Claude Code' : targetAgent, model: model || undefined, reasoningEffort: reasoningEffort || undefined,
+          agent: targetAgent, agentLabel: agentDisplayName(targetAgent), model: model || undefined, reasoningEffort: reasoningEffort || undefined,
           deviceId, projectId: project.id, directoryRequestId: directoryRequestId || undefined, appServerProjectId: project.appServerProjectId, protocol: project.protocol || 'legacy', cwd, nativeId: null,
           title: origin.session.title, status: waiting ? 'preparing' : 'ready', pendingMessage: message, pendingRequestId: requestId, partial: snapshot.partial, createdAt: now(), updatedAt: now(), excerpt: '' });
         task.sessionIds.push(sessionId); task.revision++; task.updatedAt = now();

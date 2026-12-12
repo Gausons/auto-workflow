@@ -60,7 +60,9 @@ npm install --global --prefix "$HOME/.workflow-data/connector-install" --registr
 
 服务由当前用户的 launchd 管理。电脑重启后，登录 macOS 桌面即可自动上线。进程异常退出后会由系统重新拉起，继续使用原设备标识和执行记录。状态命令会显示是否已上线及日志路径。服务使用安装时的 Node 和连接器路径，移动安装位置前请先停止常驻连接。
 
-常驻凭据保存在 `~/.workflow-data/connectors/<连接标识>.service.json`，权限为 `0600`。凭据只适用于设备连接，启动时和运行中每 12 小时检查续期，距上次续期满 30 天后过期。服务保留安装时的 `PATH`、设备名称、执行和摘要开关、`CODEX_WORKSPACE_DIR`、`CODEX_EXECUTABLE`、`ACP_ENABLED` 及历史目录配置。
+常驻凭据保存在 `~/.workflow-data/connectors/<连接标识>.service.json`，权限为 `0600`。凭据只适用于设备连接，启动时和运行中每 12 小时检查续期，距上次续期满 30 天后过期。服务保留安装时的 `PATH`、设备名称、执行和摘要开关、`CODEX_WORKSPACE_DIR`、`CODEX_EXECUTABLE` 及历史目录配置。
+
+常驻配置还会保存 `ACP_ENABLED`、`ACP_AGENTS` 和已配置 Agent 的 `ACP_<ID>_ENABLED`、`ACP_<ID>_EXECUTABLE`、`ACP_<ID>_ARGS`。带斜杠的相对可执行文件路径按安装时所在目录解析。其他环境变量中的模型密钥不会随安装保存，请用同一系统用户在 Agent 中完成认证。启动参数会写入配置文件，**不要在参数中填写令牌或密钥**。
 
 **升级、调整配置或授权失效时**，先确认没有任务正在执行，再到「设备与 Agent → 连接设备」生成并运行新的 macOS 常驻命令。工作台地址、空间、账号和状态目录都相同时，`--connect … --service` 会自动停用旧常驻连接，使用新授权和本次终端设置重新接入，保留设备标识和执行记录。无需先运行 `--stop`。
 
@@ -76,7 +78,19 @@ npm install --global --prefix "$HOME/.workflow-data/connector-install" --registr
 
 从源码版连接器迁移时，先正常停止旧进程，在配置中将 `WORKBENCH_DEVICE_DIR` 设置为旧状态目录的**绝对路径**，再启动新命令。保留该目录才能继续核对旧执行，不要同时运行两个连接器处理同一设备。显式相对状态目录仍相对于启动目录解析。
 
-其他配置沿用源码版：`WORKBENCH_DEVICE_NAME` 设置设备名，`WORKBENCH_SYNC_EXCERPTS=false` 关闭摘要、逐条历史记录和图片预览同步，`ACP_*`、`CODEX_EXECUTABLE` 和 `IDE_HISTORY_*` 配置本机 Agent 及历史来源。连接器只负责连接和调度，不包含 Codex / Claude 可执行程序，也不复制用户业务仓库。
+其他配置沿用源码版。`WORKBENCH_DEVICE_NAME` 设置设备名，`WORKBENCH_SYNC_EXCERPTS=false` 关闭摘要、逐条历史记录和图片预览同步，`IDE_HISTORY_*` 配置历史来源。连接器不包含 Agent 可执行程序，也不复制用户业务仓库。
+
+### 接入更多 Agent
+
+默认探测 Codex 和 Claude Code。要额外启用 Pi（`pi-acp`）和 DeepSeek Harness（`dsh --profile acp`），请在开发机安装所需的 Agent 和适配器并完成登录。执行以下命令后，在同一终端中运行网页生成的部署命令。
+
+```bash
+export ACP_AGENTS=pi,deepseekharness
+```
+
+也可以在连接器配置文件中写入 `ACP_AGENTS=pi,deepseekharness`。若适配器不在 `PATH`，请指定可执行文件，如 `ACP_PI_EXECUTABLE=/opt/bin/pi-acp`。参数单独配置为 JSON 字符串数组，如 `ACP_DEEPSEEKHARNESS_ARGS=["--profile","acp"]`。接入后在「设备详情」核对可执行项目。新增执行目标不会自动扫描对应 Agent 的外部历史。
+
+还可按需添加 `gemini`、`opencode`、`qwen`、`kimi` 和 `copilot`，详见 [Agent 配置](https://autoworkflow.top/docs/devices#agents)。共享设备时，团队中有执行权限的成员也能使用这些执行目标。
 
 ### 历史同步范围
 

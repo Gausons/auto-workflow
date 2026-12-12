@@ -14,7 +14,7 @@
 
 ## 从网页接入
 
-1. 在开发机准备 Node.js 22.16+，用运行连接器的系统用户安装并登录所需的 Agent。默认通过 ACP 探测 `codex-acp` 和 `claude-agent-acp`，分支管理还需要 Git。发行包不包含这些程序。
+1. 在开发机准备 Node.js 22.16+，用运行连接器的系统用户安装并登录所需的 Agent。默认通过 ACP 探测 `codex-acp` 和 `claude-agent-acp`。使用 Pi 或 DeepSeek Harness 时，先在同一终端设置 `export ACP_AGENTS=pi,deepseekharness`（PowerShell 使用 `$env:ACP_AGENTS = 'pi,deepseekharness'`）。可只填写需要的 ID，参见[全部预设与安装要求](configuration.md#agent-与历史会话)。分支管理还需要 Git。发行包不包含这些程序。
 2. 用开发机能访问的工作台地址打开「设备与 Agent」。跨机器时使用 HTTPS，回环地址上的 HTTP 仅用于同机调试。确认当前空间和账号有执行权限。Google 登录账号也可以接入。
 3. **在运行命令前确认共享范围。** 连接器默认允许远程执行，工作目录为用户主目录，会扫描所有工作区并同步历史摘要、正文、工具记录和图片预览。只想使用一个仓库时，先切到该仓库根目录，在同一终端设置以下变量。
 
@@ -42,7 +42,7 @@
 
 部署命令含**一次性接入凭据**，最长有效 10 分钟，仅可兑换一次。请勿转发命令、提交到仓库或把它放入日志。重新生成会使同一浏览器登录会话的旧命令失效。复制失败时，可在有效期内再次复制。若提示兑换结果未知，先核对进程状态，再生成新命令。
 
-网页命令使用 `--connect` 参数，不读取默认配置文件，忽略终端里原有的工作台登录凭据，不能与 `--env-file` 或 `--once` 混用。macOS 常驻服务保留安装时的 `PATH`、设备名、工作目录、执行和同步开关、`CODEX_EXECUTABLE`、`ACP_ENABLED` 与历史目录设置。重新部署会采用本次终端的设置，请先核对工作目录和历史同步范围。
+网页命令使用 `--connect` 参数，不读取默认配置文件，忽略终端里原有的工作台登录凭据，不能与 `--env-file` 或 `--once` 混用。macOS 常驻服务保留安装时的 `PATH`、设备名、工作目录、执行和同步开关、`CODEX_EXECUTABLE`、ACP 列表与启动设置、历史目录设置。重新部署会采用本次终端的设置，请先核对工作目录和历史同步范围。
 
 ### 个人设备与团队共享
 
@@ -66,6 +66,9 @@
 | `WORKBENCH_DEVICE_DIR` | 默认自动隔离，迁移旧连接器时可指定原状态目录的绝对路径。 |
 | `CODEX_WORKSPACE_DIR` | 连接器的默认执行目录，默认为当前用户主目录。建议使用仓库绝对路径。 |
 | `WORKBENCH_EXECUTE_CODEX=false` | 关闭远端 Agent 执行，仅同步历史并接收交接包。默认开启执行。 |
+| `ACP_AGENTS` | 用逗号分隔额外的 Agent ID。共享设备上，团队中有执行权限的成员也能使用这些项目。 |
+| `ACP_ENABLED` / `ACP_<ID>_ENABLED` | 设为 `false` 关闭全部或单个 ACP 适配器。Codex 原生通道独立于 ACP 开关。 |
+| `ACP_<ID>_EXECUTABLE` / `ACP_<ID>_ARGS` | 指定可执行文件和 JSON 字符串数组参数。macOS 常驻服务会保存启动参数，请勿写入密钥。认证信息请通过 Agent 自身管理。 |
 | `IDE_HISTORY_SCOPE=workspace` | 只显示执行目录及子目录内的会话。只改工作目录时，历史范围仍默认为全部工作区。 |
 | `IDE_HISTORY_CODEX_DIR` / `IDE_HISTORY_CLAUDE_DIR` | 覆盖历史根目录。默认读取 Codex 的 `sessions` 和 `archived_sessions`，以及 Claude Code 的 `projects`。 |
 | `WORKBENCH_SYNC_EXCERPTS=false` | 关闭历史摘要、结构化正文和图片预览同步。会话标题、工作目录等元数据仍会上传。 |

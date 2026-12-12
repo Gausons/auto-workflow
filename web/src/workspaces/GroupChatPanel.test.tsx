@@ -22,7 +22,10 @@ function setup(options: { viewer?: boolean; empty?: boolean; failure?: boolean; 
       exists = true; data = { id: room.id };
     } else if (input.startsWith('/api/task-center/directory-picker?')) data = { status: options.directoryStatus || 'completed', cwd: '/selected/repo' };
     else if (input === '/api/workspaces/chats') data = { rooms: exists ? [room] : [] };
-    else if (input === '/api/task-center/codex') data = { projects: ['codex', 'claude'].map(agent => ({ id: agent, agent, deviceId: options.local ? 'local' : 'remote', deviceName: '研发设备', cwd: '/repo', online: true })) };
+    else if (input === '/api/task-center/codex') data = { projects: [
+      { id: 'codex', agent: 'codex' }, { id: 'claude', agent: 'claude' },
+      { id: 'acp:deepseekharness', agent: 'deepseekharness', name: 'DeepSeek Harness' }
+    ].map(project => ({ ...project, deviceId: options.local ? 'local' : 'remote', deviceName: '研发设备', cwd: '/repo', online: true })) };
     else data = { room };
     return new Response(JSON.stringify(data), { status: 200 });
   });
@@ -36,6 +39,8 @@ it('creates a room with multiple named agents and their responsibilities', async
   await user.click(screen.getByRole('button', { name: '＋ 新建聊天室' }));
   await user.type(screen.getByLabelText('聊天室名称'), '安全评审');
   const fields = await screen.findAllByRole('group');
+  expect(await within(fields[0]).findByRole('option', { name: '研发设备 · DeepSeek Harness · /repo' }))
+    .toHaveProperty('value', JSON.stringify(['remote', 'acp:deepseekharness']));
   for (let index = 0; index < fields.length; index++) {
     await user.selectOptions(within(fields[index]).getByLabelText('执行目标'), JSON.stringify(['remote', index ? 'claude' : 'codex']));
   }

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { agentDisplayName } from '../shared/agentLabels.js';
 import { taskContent, taskTitle } from '../shared/taskContent.js';
 import { hostname } from 'node:os';
 import { localExecutionEnabled } from './localExecution.js';
@@ -71,7 +72,10 @@ const taskContext = (value: InputRecord | Partial<TaskContext> = {}, title = '')
 };
 const inputRecord = (value: unknown): InputRecord => isRecord(value) ? value : {};
 
-export function createTaskCenter({ database, tenantId, history, environment = {} }: { database: TaskCenterDatabase; tenantId: string; history: TaskCenterHistory; environment?: Record<string, string | undefined> }) {
+export function createTaskCenter({ database, tenantId, history, environment = {}, localHandoffAgents }: {
+  database: TaskCenterDatabase; tenantId: string; history: TaskCenterHistory; environment?: Record<string, string | undefined>;
+  localHandoffAgents?: () => Promise<string[]>;
+}) {
   const canExecuteLocally = localExecutionEnabled(environment);
   async function catalog(): Promise<LocalCatalog> {
     const result = await history.catalog();
@@ -106,6 +110,12 @@ export function createTaskCenter({ database, tenantId, history, environment = {}
     const input = rawInput as TaskCommand;
     if (input.context !== undefined && (!input.context || typeof input.context !== 'object' || Array.isArray(input.context))) throw httpError(400, '上下文格式无效');
     const local = await catalog();
+    // Only an explicit local handoff can require discovery. Read-only snapshots
+    // and connector heartbeats must not start adapters on the server.
+    if (canExecuteLocally && localHandoffAgents && input.action === 'handoff' && input.deviceId === 'local' &&
+        typeof input.agent === 'string' && !local.device.agents.includes(input.agent)) {
+      local.device.agents.push(...await localHandoffAgents());
+    }
     return database.mutateTaskCenter(tenantId, data => {
       const allSessions = [...local.sessions, ...data.sessions];
       const allDevices = [local.device, ...data.devices];
@@ -283,7 +293,7 @@ export function createTaskCenter({ database, tenantId, history, environment = {}
             packet: { title: task.title, contextVersion: task.contextVersion, content: typeof task.content === 'string' ? task.content : taskContent({ ...task, context }), context, instruction,
               sources,
               limitations: '传递任务摘要和已同步片段；不自动复制文件、不恢复 Agent 内部状态、不自动执行指令。请核对工作目录、文件版本及权限。' } };
-          data.handoffs.push(h); task.revision++; event(task, `准备${({ continue: '接续', branch: '分支', reference: '引用' } as Record<string, string>)[h.mode]} → ${device.name} / ${agent}`);
+          data.handoffs.push(h); task.revision++; event(task, `准备${({ continue: '接续', branch: '分支', reference: '引用' } as Record<string, string>)[h.mode]} → ${device.name} / ${agentDisplayName(agent)}`);
           return { taskId: destination.id, handoffId: h.id };
         }
         case 'ack': {

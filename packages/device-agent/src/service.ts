@@ -9,6 +9,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { deviceDeploymentOrigin } from '../../../shared/deviceDeployment.js';
+import { acpEnvironmentKey, configuredAcpAgents } from '../../../src/acpConfig.js';
 import { deviceFetch } from '../../../src/deviceTransport.js';
 import { resolveDeviceStateDirectory } from '../../../src/deviceConnector.js';
 import { bindDeviceConnection, verifyDeviceConnection } from '../../../src/deviceConnectionIdentity.js';
@@ -73,7 +74,7 @@ async function waitForWorkerExit(id: string) {
 
 const serviceSettings = [
   'PATH', 'WORKBENCH_DEVICE_NAME', 'WORKBENCH_EXECUTE_CODEX', 'WORKBENCH_SYNC_EXCERPTS',
-  'CODEX_WORKSPACE_DIR', 'CODEX_EXECUTABLE', 'ACP_ENABLED', 'IDE_HISTORY_SCOPE',
+  'CODEX_WORKSPACE_DIR', 'CODEX_EXECUTABLE', 'ACP_ENABLED', 'ACP_AGENTS', 'IDE_HISTORY_SCOPE',
   'IDE_HISTORY_CODEX_DIR', 'IDE_HISTORY_CLAUDE_DIR'
 ] as const;
 function serviceEnvironment(environment: NodeJS.ProcessEnv) {
@@ -81,6 +82,15 @@ function serviceEnvironment(environment: NodeJS.ProcessEnv) {
   for (const key of serviceSettings) {
     const value = environment[key];
     if (typeof value === 'string') saved[key] = value;
+  }
+  // Persist launch settings only. Provider credentials stay with the Agent.
+  for (const agent of configuredAcpAgents(environment)) {
+    for (const suffix of ['ENABLED', 'EXECUTABLE', 'ARGS']) {
+      const key = acpEnvironmentKey(agent, suffix);
+      const value = environment[key];
+      if (typeof value !== 'string') continue;
+      saved[key] = suffix === 'EXECUTABLE' && value.includes('/') ? path.resolve(value.trim()) : value;
+    }
   }
   for (const key of ['CODEX_WORKSPACE_DIR', 'IDE_HISTORY_CODEX_DIR', 'IDE_HISTORY_CLAUDE_DIR'] as const) {
     if (saved[key]) saved[key] = path.resolve(saved[key]);

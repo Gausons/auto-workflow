@@ -7,6 +7,8 @@ import { CodexRunner, pickNativeDirectory } from './codexExecution.js';
 import { boundedOutput } from './executionOutput.js';
 import { syncRemoteGit } from './remoteGitWorker.js';
 import { resolveRemoteDirectory } from './remoteDirectory.js';
+import { localAgentEnvironment } from './localExecution.js';
+import { isAdditionalAcpAgent } from '../shared/acpAgents.js';
 import { AcpPreferredRunner, AcpTaskRunner, AgentRunnerSet, configuredAcpAgents } from './acpAgent.js';
 import { contextPrompt, freezeContext, readContext, type ContextDelivery, type ContextEntry, type SessionContext } from './contextCompiler.js';
 import { verifyBundle, verifySnapshot } from '@auto-workflow/context-engine';
@@ -92,7 +94,9 @@ export class RemoteCodexWorker {
         threadNamer: async (threadId: string, name: string) => (await fallback.connect()).call('thread/name/set', { threadId, name }) });
       const entries: Array<[string, AcpPreferredRunner | AcpTaskRunner]> = [['codex', new AcpPreferredRunner({ primary: codex, fallback, synchronizeModels: true })]];
       for (const agent of configuredAcpAgents(environment)) {
-        if (agent !== 'codex') entries.push([agent, new AcpTaskRunner({ agent, environment, onUpdate: update })]);
+        if (agent === 'codex') continue;
+        const agentEnv = isAdditionalAcpAgent(agent) ? localAgentEnvironment(environment, agent) : environment;
+        entries.push([agent, new AcpTaskRunner({ agent, environment: agentEnv, onUpdate: update })]);
       }
       return new AgentRunnerSet(entries);
     })()) as RemoteRunner;

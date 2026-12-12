@@ -1,8 +1,9 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { BrowserRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { TaskPage } from './TaskPage.js';
+import { rememberTask, TaskPage } from './TaskPage.js';
 
 const task = { id: 'task-1', title: '<script>任务</script>', status: 'ready', revision: 7, contextVersion: 3, content: '修复登录', sessionIds: [], events: [], createdAt: '2026-09-27T00:00:00.000Z', updatedAt: '2026-09-27T00:00:00.000Z' };
 const snapshot = { tasks: [task], sessions: [], devices: [], handoffs: [], executions: [] };
@@ -15,12 +16,64 @@ function setup(permissions = ['work.execute'], data: unknown = snapshot, postSta
     : path.startsWith('/api/search?') ? searchResult : path === '/api/bootstrap' ? { permissions, search: { vectorEnabled: Boolean(searchResult) } } : data), { status: init?.method === 'POST' ? postStatus : 200 })));
   vi.stubGlobal('fetch', fetchMock);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  render(<QueryClientProvider client={client}><TaskPage /></QueryClientProvider>);
+  render(<QueryClientProvider client={client}><BrowserRouter><TaskPage /></BrowserRouter></QueryClientProvider>);
   return fetchMock;
 }
 
 describe('TaskPage', () => {
-  afterEach(() => { cleanup(); sessionStorage.clear(); location.hash = ''; vi.unstubAllGlobals(); });
+  afterEach(() => { cleanup(); sessionStorage.clear(); history.replaceState(null, '', '/'); rememberTask(''); vi.unstubAllGlobals(); });
+
+  it('offers local ACP handoff targets without a history provider and submits their stable id', async () => {
+    const user = userEvent.setup();
+    const fetchMock = setup(['work.execute'], { ...snapshot,
+      devices: [{ id: 'local', name: '本机', online: true, localExecutionEnabled: true, agents: ['codex'] }],
+      projects: [{ id: 'acp:deepseekharness', deviceId: 'local', agent: 'deepseekharness' }, { id: 'remote', deviceId: 'other', agent: 'pi' }]
+    });
+    await user.click(await screen.findByRole('button', { name: '转交 / 分支' }));
+    await user.selectOptions(screen.getByRole('combobox', { name: '执行位置' }), await screen.findByRole('option', { name: '本机 / DeepSeek Harness · 在线' }));
+    expect(screen.queryByRole('option', { name: /Pi/ })).toBeNull();
+    await user.click(screen.getByRole('button', { name: '保存接续请求' }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST' && JSON.parse(init.body).agent === 'deepseekharness')).toBe(true));
+  });
+
+  it('opens the latest linked history directly, without configuring or starting an execution', async () => {
+    const historyId = 'a'.repeat(64);
+    const latest = { id: 'execution', historyId, source: 'agentExecution', title: '最近更新', updatedAt: task.updatedAt };
+    const fetchMock = setup(['work.execute'], {
+      ...snapshot, tasks: [{ ...task, sessionIds: ['execution', 'older', 'unavailable'] }],
+      sessions: [latest, { id: 'older', title: '后关联的旧记录', updatedAt: '2026-09-26T00:00:00Z' },
+        { id: 'unrelated', title: '其他任务', updatedAt: '2026-09-28T00:00:00Z' }]
+    });
+    await userEvent.setup().click(await screen.findByRole('button', { name: '继续任务' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(location.pathname).toBe(`/history/${historyId}`);
+    expect(fetchMock.mock.calls.some(([path, init]) => path === '/api/task-center/codex' || init?.method === 'POST')).toBe(false);
+  });
+
+  it('prefers the last linked session on equal timestamps and uses its own id without an alias', async () => {
+    const id = 'b'.repeat(64);
+    setup(['work.execute'], {
+      ...snapshot, tasks: [{ ...task, sessionIds: ['previous', id] }],
+      sessions: [{ id, title: '新会话', updatedAt: task.updatedAt }, { id: 'previous', title: '之前的会话', updatedAt: task.updatedAt }]
+    });
+    await userEvent.setup().click(await screen.findByRole('button', { name: '继续任务' }));
+    expect(location.pathname).toBe(`/history/${id}`);
+  });
+
+  it('counts recent replies to a linked history alias, excluding activity in other tasks', async () => {
+    const historyId = 'c'.repeat(64);
+    setup(['work.execute'], {
+      ...snapshot, tasks: [{ ...task, sessionIds: [historyId, 'other'] }],
+      sessions: [{ id: 'execution', historyId, title: '刚续聊的会话', updatedAt: task.updatedAt },
+        { id: 'other', title: '另一个会话', updatedAt: '2026-09-28T00:00:00Z' }],
+      executions: [
+        { id: 'reply', taskId: task.id, historySessionId: historyId, status: 'completed', updatedAt: '2026-09-29T00:00:00Z' },
+        { id: 'unrelated', taskId: 'other-task', conversationId: 'other', status: 'completed', updatedAt: '2026-09-30T00:00:00Z' }
+      ]
+    });
+    await userEvent.setup().click(await screen.findByRole('button', { name: '继续任务' }));
+    expect(location.pathname).toBe(`/history/${historyId}`);
+  });
 
   it('renders untrusted title literally and removes mutation controls for a viewer', async () => {
     setup(['read']);

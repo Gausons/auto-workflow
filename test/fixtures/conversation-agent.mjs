@@ -2,7 +2,7 @@
 import * as acp from '@agentclientprotocol/sdk';
 import { Readable, Writable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { appendFile, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 const sessions = new Map();
 acp.agent({ name: 'conversation-fixture' })
@@ -18,6 +18,7 @@ acp.agent({ name: 'conversation-fixture' })
   })
   .onRequest(acp.methods.agent.session.prompt, async ctx => {
     const text = ctx.params.prompt.filter(p => p.type === 'text').map(p => p.text).join('\n');
+    if (process.argv[2] === '--record-prompts') await appendFile(process.argv[3], JSON.stringify(text) + '\n');
     const handoff = ctx.params.prompt.find(p => p.type === 'resource_link' && p.mimeType === 'text/markdown');
     const context = handoff ? await readFile(fileURLToPath(handoff.uri), 'utf8') : '';
     const count = (sessions.get(ctx.params.sessionId) || 0) + 1;

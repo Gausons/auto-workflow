@@ -1,6 +1,6 @@
 # AgentFlow · Agent 任务工作台
 
-在浏览器里创建任务，让 Codex、Claude Code 等 Agent 在代码所在的开发机上执行。你可以从 Jira 导入缺陷，也可以直接写下目标。任务中心把每轮输出、提问和验收结果放在一起，方便自己接着做，或交给同事和另一台设备。
+在浏览器里创建任务，让 Codex、Claude Code、Pi、DeepSeek Harness 等 Agent 在代码所在的开发机上执行。你可以从 Jira 导入缺陷，也可以直接写下目标。任务中心把每轮输出、提问和验收结果放在一起，方便自己接着做，或交给同事和另一台设备。
 
 [官网](https://autoworkflow.top/) · [打开工作台](https://autoworkflow.top/tasks) · [官方文档](https://autoworkflow.top/docs) · [HTTP API](https://autoworkflow.top/docs/api) · [故障排查](https://autoworkflow.top/docs/troubleshooting)
 
@@ -16,6 +16,8 @@
 ## 快速开始
 
 已有工作台时，只需在开发机上准备 **Node.js 22.16+**、已登录的 Agent 和[对应适配器](https://autoworkflow.top/docs/devices#agents)。使用已有的团队设备可以直接从第 4 步开始。Jira 和 AI 分配均为可选功能。
+
+工作台默认探测 Codex 和 Claude Code。要使用 Pi 或 DeepSeek Harness，请先在开发机安装对应工具，在运行连接器前设置 `ACP_AGENTS=pi,deepseekharness`。也可按需接入 Gemini CLI、OpenCode、Qwen Code、Kimi CLI、GitHub Copilot CLI 和自定义 ACP Agent。详见 [Agent 配置与命令](docs/configuration.md#agent-与历史会话)。
 
 1. 进入[工作台](https://autoworkflow.top/tasks)或团队的自托管地址，注册或登录。先确认要在个人空间还是团队空间工作。
 2. 选择一个含 `README.md` 的测试仓库。连接器默认使用用户主目录，允许远程执行，并同步历史会话正文和图片。建议先按[连接器配置](https://autoworkflow.top/docs/devices#config)限定工作目录与历史范围。

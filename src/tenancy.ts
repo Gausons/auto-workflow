@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import type { Tenant } from './database.js';
 import type { Environment } from './issueSources/types.js';
-import { localExecutionEnabled, systemEnvironmentKeys } from './localExecution.js';
+import { agentEnvironmentKeys, localExecutionEnabled, systemEnvironmentKeys } from './localExecution.js';
 
 interface TenantDatabase {
   getTenant(id: string): Tenant | undefined;
@@ -40,14 +40,15 @@ export function tenantEnvironment(tenant: Pick<Tenant, 'id'>, rootDir: string, e
     if (environment[key] !== undefined) result[key] = environment[key];
   }
   const prefix = /^(ISSUE_|JIRA_|CODEX_|CLAUDE_|ACP_|IDE_|OPENAI_|ANTHROPIC_|AI_|ENABLE_|POLL_|VECTOR_SEARCH_)/;
+  const allowed = (key: string) => prefix.test(key) || agentEnvironmentKeys.has(key) || sourceEnvironmentPrefixes().some(value => key.startsWith(value));
   if (tenant.id === 'default') {
     for (const [key, value] of Object.entries(environment)) {
-      if (prefix.test(key) || sourceEnvironmentPrefixes().some((value) => key.startsWith(value))) result[key] = value;
+      if (allowed(key)) result[key] = value;
     }
   }
   const tenantDir = path.resolve(rootDir, environment.TENANT_ENV_DIR || '.workflow-data/tenants');
   for (const [key, value] of Object.entries(readEnvFile(path.join(tenantDir, `${tenant.id}.env`)))) {
-    if (prefix.test(key) || sourceEnvironmentPrefixes().some((value) => key.startsWith(value))) result[key] = value;
+    if (allowed(key)) result[key] = value;
   }
   if (result.CODEX_WORKSPACE_DIR) result.CODEX_WORKSPACE_DIR = path.resolve(rootDir, result.CODEX_WORKSPACE_DIR);
   // Deployment policy applies to every tenant and cannot be overridden by a tenant file.

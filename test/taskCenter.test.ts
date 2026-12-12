@@ -66,6 +66,27 @@ test('local history diagnostics refresh in deltas and preserve records without c
   assert.deepEqual(device?.historySources?.[0], { id: 'codex', label: 'Codex', status: 'error', sessionCount: 0, skipped: 1 });
 });
 
+test('manual handoff verifies local execution-only agents without probing on reads, remote handoff or disabled servers', async t => {
+  const { database } = fixture(t);
+  let probes = 0;
+  const options = { database, tenantId: 'default', history, localHandoffAgents: async () => { probes++; return ['pi']; } };
+  const center = createTaskCenter(options);
+  await center.command({ action: 'create', title: '交接测试' }, actor);
+  await center.command(heartbeat(), actor);
+  const task = (await center.snapshot()).tasks[0];
+  await assert.rejects(center.command(handoff(task, { agent: 'pi' }), actor), /目标 Agent 不存在/);
+  const input = handoff(task, { deviceId: 'local', agent: 'pi' });
+  const disabled = createTaskCenter({ ...options, environment: { LOCAL_EXECUTION_ENABLED: 'false' } });
+  await assert.rejects(disabled.command(input, actor), /目标 Agent 不存在/);
+  assert.equal(probes, 0);
+  await assert.rejects(center.command({ ...input, agent: 'unknown' }, actor), /目标 Agent 不存在/);
+  await center.command(input, actor);
+  const snapshot = await center.snapshot();
+  assert.equal(snapshot.handoffs[0].agent, 'pi');
+  assert.equal(snapshot.executions.length, 0);
+  assert.equal(probes, 2);
+});
+
 test('device card removal persists across heartbeats and preserves active work with tenant and owner checks', async t => {
   const { database, center, cmd } = fixture(t);
   await cmd(heartbeat([{ nativeId: 'remote-session', agent: 'claude', title: '保留会话' }]));

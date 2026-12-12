@@ -3,6 +3,13 @@
   overflow-anchor: none;
 }
 
+@media (max-width: 760px) {
+  [data-from-task="true"] > :global(.history-detail) {
+    grid-row: 1;
+    height: calc(100dvh - 134px);
+  }
+}
+
 .filter {
   width: 100%;
   border: 1px solid var(--line);

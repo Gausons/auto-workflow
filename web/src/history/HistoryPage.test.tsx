@@ -13,16 +13,112 @@ const deviceFilters = [
 ];
 const list = { offset: 0, limit: 30, total: 1, scope: 'workspace', providers: [{ id: 'codex', label: 'Codex', status: 'available' }], deviceFilters, sessions: [session] };
 
-function renderHistory(route = '#history') {
+function renderHistory(route = '#history', props: { fromTask?: boolean; taskId?: string } = {}) {
   location.hash = route;
   sessionStorage.setItem('bugflow.sessionToken', 'test-token');
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   client.setQueryData(['app', 'bootstrap'], { tenant: { id: 'tenant-1' }, user: { id: 'user-1', username: 'owner' } });
-  render(<QueryClientProvider client={client}><HistoryPage /></QueryClientProvider>);
+  render(<QueryClientProvider client={client}><HistoryPage {...props} /></QueryClientProvider>);
 }
 
 describe('HistoryPage', () => {
   afterEach(() => { cleanup(); sessionStorage.clear(); localStorage.clear(); location.hash = ''; vi.unstubAllGlobals(); vi.clearAllMocks(); });
+
+  it.each([
+    { deviceId: 'local', agent: 'pi', name: 'Pi', canExecute: true },
+    { deviceId: 'remote', agent: 'deepseekharness', name: 'DeepSeek Harness', canExecute: false }
+  ])('opens the workbench execution for $agent without assuming a native transcript', async ({ deviceId, agent, name, canExecute }) => {
+    const execution = { ...session, id: '9'.repeat(64), source: 'agentExecution', deviceId, agent, agentLabel: agent,
+      partial: true, canContinue: false, excerpt: '过时的执行片段', messageCount: 2 };
+    const fetchMock = vi.fn(async (path: string, _init?: RequestInit) => {
+      if (path === '/api/task-center') return Response.json({ sessions: [execution] });
+      if (path.startsWith('/api/agent-sessions?')) return Response.json({ ...list, sessions: [execution] });
+      if (path.startsWith(`/api/agent-sessions/${execution.id}?`)) return Response.json({
+        session: execution, messages: [{ role: 'user', text: '检查项目' }, { role: 'assistant', text: '**检查完成**' }], total: 2
+      });
+      if (path === '/api/task-center/codex') return Response.json({ projects: [
+        { id: 'acp:deepseekharness', deviceId, agent: 'deepseekharness', cwd: execution.cwd }
+      ] });
+      if (path === '/api/task-center/git') return Response.json({ repository: false });
+      if (path.endsWith('/continue-as-new')) return Response.json({ sessionId: 'b'.repeat(64) });
+      return Response.json({ permissions: [canExecute ? 'work.execute' : 'read'] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    renderHistory(`#history/${execution.id}`, { fromTask: true });
+
+    expect(await screen.findByText('检查完成')).toBeTruthy();
+    expect(screen.getByText('检查项目')).toBeTruthy();
+    expect(screen.getByText(`${name} · work`)).toBeTruthy();
+    expect((await screen.findByRole('button', { name: /工作台执行记录/ })).textContent).toContain(name);
+    expect(screen.getByText(/仅展示工作台保存的执行内容/)).toBeTruthy();
+    expect(screen.queryByText(/部分记录损坏|本机原始会话暂不可用|过时的执行片段/)).toBeNull();
+    expect(screen.getByText('只读')).toBeTruthy();
+    expect(fetchMock.mock.calls.some(([path, init]) => path.endsWith('/continue') || init?.method === 'POST')).toBe(false);
+    if (!canExecute) {
+      expect(screen.queryByRole('button', { name: /带上下文新开会话/ })).toBeNull();
+      return;
+    }
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /带上下文新开会话/ }));
+    expect((await screen.findByLabelText('执行位置')).textContent).toContain('DeepSeek Harness');
+    await user.click(screen.getByRole('button', { name: '创建会话' }));
+    const requests = fetchMock.mock.calls.filter(([path]) => path.endsWith('/continue-as-new'));
+    expect(requests).toHaveLength(1);
+    expect(requests[0][0]).toBe(`/api/sessions/${execution.id}/continue-as-new`);
+    expect(JSON.parse(String(requests[0][1]?.body))).toMatchObject({ projectId: 'acp:deepseekharness', targetAgent: 'deepseekharness', message: '' });
+  });
+
+  it.each(['local', 'remote'])('shows a saved task excerpt when the original %s transcript is unavailable', async deviceId => {
+    const execution = { ...session, deviceId, source: 'agentExecution', excerpt: '上轮检查了 **登录状态**',
+      ...(deviceId === 'remote' && { id: 'execution', historyId: id }) };
+    const fetchMock = vi.fn(async (path: string, _init?: RequestInit) => Response.json(
+      path === '/api/task-center' ? { sessions: [execution] }
+        : path.startsWith('/api/agent-sessions?') ? list
+          : path.startsWith(`/api/agent-sessions/${id}?`) ? { session: { ...session, deviceId, recordMode: 'excerpt' }, messages: [], total: 0 }
+            : { permissions: ['read'] }));
+    vi.stubGlobal('fetch', fetchMock);
+    renderHistory(`#history/${id}`, { fromTask: true });
+    expect(await screen.findByText('任务保存的执行片段')).toBeTruthy();
+    expect(screen.getByText('登录状态')).toBeTruthy();
+    expect(screen.getByText(deviceId === 'local' ? /本机原始会话暂不可用/ : /尚未同步远程会话正文/)).toBeTruthy();
+    expect(screen.queryByText('此会话暂无可显示的对话。')).toBeNull();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+  });
+
+  it.each(['viewer', 'foreign', 'unknown', 'missing', 'collaboration', 'completed'])('prevents a first send for a %s task link', async scenario => {
+    const task = { id: 'task', title: '已有任务', content: '核对现有功能', sessionIds: scenario === 'missing' ? [id] : [],
+      status: scenario === 'completed' ? 'completed' : 'ready', collaborationId: scenario === 'collaboration' ? 'team' : undefined };
+    const snapshot = { tasks: [task], sessions: [], executions: scenario === 'unknown' ? [{ taskId: task.id, status: 'unknown' }] : [] };
+    const fetchMock = vi.fn(async (path: string, _init?: RequestInit) => Response.json(path === '/api/task-center' ? snapshot
+      : path.startsWith('/api/agent-sessions?') ? list : { permissions: [scenario === 'viewer' ? 'read' : 'work.execute'] }));
+    vi.stubGlobal('fetch', fetchMock);
+    renderHistory('#history', { taskId: scenario === 'foreign' ? 'other-tenant-task' : task.id });
+    await screen.findByText(scenario === 'foreign' ? /当前空间中未找到该任务/ : task.content);
+    expect(screen.queryByRole('button', { name: '发送消息' })).toBeNull();
+    expect(fetchMock.mock.calls.some(([path, init]) => path === '/api/task-center/codex' || init?.method === 'POST')).toBe(false);
+  });
+
+  it.each([409, 503])('preserves the first message without repeating a failed start (%i)', async status => {
+    const task = { id: 'task', revision: 4, title: '待执行', content: '检查页面', sessionIds: [], status: 'ready' };
+    const fetchMock = vi.fn(async (path: string, _init?: RequestInit) => {
+      if (path === '/api/task-center/execute') return Response.json({ message: status === 409 ? '任务已更新' : '连接中断' }, { status });
+      if (path === '/api/task-center/codex') return Response.json({ projects: [{ id: 'project', cwd: '/repo', deviceId: 'local' }] });
+      if (path === '/api/task-center') return Response.json({ tasks: [task], sessions: [], executions: [] });
+      return Response.json(path.startsWith('/api/agent-sessions?') ? list : { permissions: ['work.execute'] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    renderHistory('#history', { taskId: task.id });
+    const user = userEvent.setup();
+    await screen.findByLabelText('执行位置');
+    const input = screen.getByRole('textbox', { name: '补充指令' });
+    await user.type(input, '先检查登录页');
+    const send = screen.getByRole('button', { name: '发送消息' });
+    await user.click(send);
+    expect((await screen.findByRole('alert')).textContent).toContain(status === 409 ? '任务已更新' : '提交结果待核对');
+    expect(input).toHaveProperty('value', '先检查登录页');
+    expect(send).toHaveProperty('disabled', status === 503);
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+  });
 
   it('restores device, agent and project after remounting without persisting search or pagination', async () => {
     const fetchMock = vi.fn().mockImplementation((path: string) => Promise.resolve(new Response(JSON.stringify(path.startsWith('/api/agent-sessions?') ? list : { permissions: ['read'] }))));

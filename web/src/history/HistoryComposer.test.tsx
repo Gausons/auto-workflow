@@ -63,6 +63,14 @@ function switchableCreation(respond: () => Promise<Response>) {
 }
 
 describe('HistoryComposer', () => {
+  it('identifies the ACP engine even if an older session only saved its id', async () => {
+    const current = { ...session, id: '7'.repeat(64), managed: true, agent: 'deepseekharness', agentLabel: 'deepseekharness' };
+    const writes = setup(undefined, false, [], current);
+    expect(await screen.findByText(/DeepSeek Harness · 工作台所在设备/)).toBeTruthy();
+    expect(screen.queryByRole('link', { name: /在 Codex 中打开/ })).toBeNull();
+    expect(writes).toHaveLength(0);
+  });
+
   it('shows target-device authentication guidance without retrying an unknown continuation', async () => {
     const writes = setup({ execution: { id: 'auth-job', agent: 'codex', status: 'unknown', message: 'Authentication required' }, executions: [] });
     expect(await screen.findByText(/目标设备上的 Codex 需要认证/)).toBeTruthy();
