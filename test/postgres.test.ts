@@ -7,6 +7,8 @@ import pg from 'pg';
 import { databaseEnvironment, openDatabase, rawDatabase } from '../scripts/testing/database.js';
 import { openDatabase as openApplicationDatabase } from '../src/database.js';
 import { openPostgres, postgresConfig } from '../src/storage/postgres.js';
+import { freezeSnapshot } from '@auto-workflow/context-engine';
+import { detachSnapshot } from '@auto-workflow/context-engine/detached-bundle';
 import type { RemoteHistory } from '../shared/taskTypes.js';
 
 test('PostgreSQL waits for the current reply after a stale notification without repeating a write', t => {
@@ -50,7 +52,7 @@ test('PostgreSQL initializes new schemas, upgrades version 1, preserves data and
   assert.equal(upgraded.getTenant('default')?.id, 'default');
   upgraded.close();
   const check = rawDatabase(key);
-  assert.equal(Number(check.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()?.version), 12);
+  assert.equal(Number(check.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()?.version), 13);
   assert.equal(check.prepare("SELECT to_regclass(current_schema() || '.import_receipts') AS table_name").get()?.table_name, null);
   assert.equal(Number(check.prepare('SELECT count(*) AS count FROM remote_session_history').get()?.count), 0);
   assert.equal(Number(check.prepare('SELECT count(*) AS count FROM remote_session_images').get()?.count), 0);
@@ -83,13 +85,44 @@ test('version 12 adds Git list storage while preserving version 11 device shares
   const raw = rawDatabase(key);
   try {
     raw.prepare('DROP TABLE remote_git_reads').run();
-    raw.prepare('DELETE FROM schema_migrations WHERE version = 12').run();
+    raw.prepare('DELETE FROM schema_migrations WHERE version >= 12').run();
   } finally { raw.close(); }
   const upgraded = openDatabase(key);
   t.after(() => upgraded.close());
   assert.deepEqual(upgraded.workspaceDevices.destinations(owner.tenant.id, owner.user.id, deviceId), shares);
   assert.equal(upgraded.authenticateSession(connector.token)?.connectorDeviceId, deviceId);
   assert.deepEqual(upgraded.remoteGitReads.pending(owner.tenant.id, deviceId), []);
+});
+
+test('version 13 keeps v3 manifest bytes from version 12 and permits only one sealed version per execution', t => {
+  const key = randomUUID(), db = openDatabase(key);
+  const snapshot = freezeSnapshot([{ role: 'user', source: 's', text: '升级前已封存' }], ['s']);
+  const { manifest } = detachSnapshot(snapshot);
+  assert.equal(manifest.schemaVersion, 3);
+  try {
+    db.createTenant({ id: 'default', token: randomUUID() });
+    db.recordContextTransfer('default', 'job', 'A', 'B', snapshot, 'job', manifest);
+  } finally { db.close(); }
+  const old = rawDatabase(key);
+  t.after(() => old.close());
+  old.prepare(`ALTER TABLE context_transfer_manifests
+    DROP CONSTRAINT context_transfer_manifests_schema_version_check,
+    DROP CONSTRAINT context_transfer_manifests_pkey,
+    ADD CONSTRAINT context_transfer_manifests_schema_version_check CHECK (schema_version = 3),
+    ADD CONSTRAINT context_transfer_manifests_pkey PRIMARY KEY (tenant_id, execution_id, schema_version)`).run();
+  old.prepare('DELETE FROM schema_migrations WHERE version >= 13').run();
+  const row = () => old.prepare('SELECT * FROM context_transfer_manifests').get();
+  const before = row();
+  const insertSecond = () => old.prepare(`INSERT INTO context_transfer_manifests
+    SELECT tenant_id, execution_id, 4, manifest_digest, payload, created_at FROM context_transfer_manifests`).run();
+  assert.throws(insertSecond, { code: '23514' });
+  const upgraded = openDatabase(key);
+  t.after(() => upgraded.close());
+  assert.deepEqual(row(), before);
+  assert.deepEqual(upgraded.readContextManifest('default', 'job'), manifest);
+  assert.throws(insertSecond, { code: '23505' });
+  assert.throws(() => old.prepare('UPDATE context_transfer_manifests SET schema_version = 5').run(), { code: '23514' });
+  assert.deepEqual(row(), before);
 });
 
 test('version 3 extracts inline previews once while preserving legacy excerpts, tenant scope and message order', () => {

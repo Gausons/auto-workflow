@@ -192,6 +192,7 @@ export interface ContextCoverage {
 }
 
 export interface Execution {
+  manualResolution?: { requestId: string; actorId: string; fingerprint: string; at: string };
   sharedDeviceMemberId?: string;
   sharedDeviceReportDigest?: string;
   id: string;
@@ -203,6 +204,8 @@ export interface Execution {
   conversationId?: string;
   sourceSessionId?: string | null;
   contextSourceDeviceId?: string;
+  /** Highest supported format for a new transfer, pinned to the received format on upload. */
+  contextManifestVersion?: 3 | 4;
   contextTransferError?: string;
   directoryRequestId?: string;
   contextId?: string;

@@ -10,8 +10,14 @@ export function executionResult(job: Execution): Execution {
   return error ? { ...job, status: 'failed', message: error } : job;
 }
 
+export function executionMatchesSession(job: Execution, session: Session): boolean {
+  if (session.source === 'conversation') return job.conversationId === session.id;
+  return !job.conversationId && job.deviceId === session.deviceId && (job.agent || 'codex') === session.agent &&
+    Boolean(session.nativeId) && (job.sessionId || job.threadId) === session.nativeId;
+}
+
 export function sessionExecutionResult(session: Session, data: TaskCenterData): Session {
-  const job = (data.executions || []).filter(item => session.source === 'conversation' ? item.conversationId === session.id : !item.conversationId && item.deviceId === session.deviceId && (item.agent || 'codex') === session.agent && Boolean(session.nativeId) && (item.sessionId || item.threadId) === session.nativeId)
+  const job = (data.executions || []).filter(item => executionMatchesSession(item, session))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
   if (!job) return session;
   const result = executionResult(job);

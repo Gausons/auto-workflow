@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -183,4 +184,42 @@ test('detached objects and manifest survive restart, remain tenant scoped, and r
     assert.throws(() => db.saveContextObject('a', 'job', '0'.repeat(64), 'image/png', image), /摘要无效/);
     assert.equal(db.readContextManifest('a', 'job')?.manifestDigest, detached.manifest.manifestDigest);
   } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('new schemas seal a single manifest per execution, preserve its version and reject conflicting encodings', t => {
+  const key = randomUUID(), db = openDatabase(key);
+  t.after(() => db.close());
+  const image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+  const snapshot = freezeSnapshot([{ role: 'user', source: 's', text: JSON.stringify([
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: image } }
+  ]) }], ['s']);
+  const v3 = detachSnapshot(snapshot), v4 = detachSnapshot(snapshot, 4);
+  assert.equal(v3.manifest.schemaVersion, 3);
+  assert.equal(v4.manifest.schemaVersion, 4);
+  assert.equal(v4.objects.length, 1);
+  const extra = Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00\x00', 'binary');
+  for (const [tenantId, bundle, conflicting] of [['a', v3, v4], ['b', v4, v3]] as const) {
+    db.createTenant({ id: tenantId, token: randomUUID() });
+    for (const object of bundle.objects) db.saveContextObject(tenantId, 'job', object.digest, object.mimeType, object.data);
+    db.recordContextTransfer(tenantId, 'job', 'A', 'B', snapshot, 'job', bundle.manifest);
+    db.saveContextManifest(tenantId, 'job', bundle.manifest);
+    assert.throws(() => db.saveContextManifest(tenantId, 'job', conflicting.manifest), { statusCode: 409 });
+    assert.throws(() => db.recordContextTransfer(tenantId, 'job', 'A', 'B', snapshot, 'job', conflicting.manifest), { statusCode: 409 });
+    assert.throws(() => db.saveContextObject(tenantId, 'job', createHash('sha256').update(extra).digest('hex'), 'image/gif', extra), /已封存/);
+    assert.deepEqual(db.readContextManifest(tenantId, 'job'), bundle.manifest);
+  }
+  db.recordContextTransfer('a', 'download', 'local', 'B', snapshot);
+  const other = detachSnapshot({ ...snapshot, id: randomUUID() }, 4);
+  assert.throws(() => db.saveContextManifest('a', 'download', other.manifest), /来源快照/);
+  for (const object of v4.objects) db.saveContextObject('a', 'download', object.digest, object.mimeType, object.data);
+  db.saveContextManifest('a', 'download', v4.manifest);
+  const reopened = openDatabase(key);
+  t.after(() => reopened.close());
+  assert.deepEqual(reopened.readContextManifest('a', 'download'), v4.manifest);
+  assert.deepEqual(reopened.readContextManifest('a', 'job'), v3.manifest);
+  assert.deepEqual(reopened.readContextManifest('b', 'job'), v4.manifest);
+  const raw = rawDatabase(key);
+  t.after(() => raw.close());
+  raw.prepare('UPDATE context_transfer_manifests SET schema_version = 3 WHERE tenant_id = ? AND execution_id = ?').run('b', 'job');
+  assert.throws(() => reopened.readContextManifest('b', 'job'), /版本或摘要不一致/);
 });

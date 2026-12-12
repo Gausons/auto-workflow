@@ -1,6 +1,6 @@
 import type { VectorSearch } from './vectorSearch.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { realpath, stat } from 'node:fs/promises';
+import { resolveLocalDirectory } from './localExecution.js';
 import { hostname } from 'node:os';
 import { agentDisplayName } from '../shared/agentLabels.js';
 import { taskContent } from '../shared/taskContent.js';
@@ -74,6 +74,21 @@ interface ConversationSource {
 
 const active = new Set(['queued', 'launching', 'running', 'waiting', 'unknown']);
 const now = () => new Date().toISOString();
+const contextSourceDevice = (session: Session) => session.contextTransferred ? 'local' : session.contextSourceDeviceId || session.deviceId || 'local';
+function sourceTask(data: TaskCenterData, origin: ConversationSource) {
+  const aliases = new Set([...origin.aliases, ...data.sessions.filter(session => sameNativeSession(session, origin.session)).map(session => session.id)]);
+  const owners = data.tasks.filter(candidate => candidate.sessionIds.some(sessionId => aliases.has(sessionId)));
+  if (owners.length > 1) throw httpError(409, '来源会话关联了多个任务，请先核对会话归属');
+  return owners[0];
+}
+function checkManualResolution(before: TaskCenterData, current: TaskCenterData, taskId: string) {
+  // A deliberate new action after resolution is allowed. An outstanding action
+  // from before the operator's decision must not resume automatically.
+  const previous = new Set(before.executions.filter(job => job.taskId === taskId && job.manualResolution).map(job => job.id));
+  if (current.executions.some(job => job.taskId === taskId && job.manualResolution && !previous.has(job.id))) {
+    throw httpError(409, '来源执行已人工核对，本次操作未发送，请确认后重新提交');
+  }
+}
 const workspaceCounts = (counts: Map<string, number>) => [...counts].map(([path, count]) => ({ path, count })).sort((a, b) => a.path.localeCompare(b.path));
 
 function historyDeviceFilters(sessions: readonly { deviceId: string; agent: string; workspaces?: string[] }[], devices: { id: string; name: string }[], labels: Map<string, string>): HistoryFilterDevice[] {
@@ -121,14 +136,26 @@ export function createConversations({ database, tenantId, history, delivery, exe
     throw httpError(409, '远端原始会话来源不可核对，无法生成完整交接文件');
   };
   const jobsFor = (data: TaskCenterData, id: string) => data.executions.filter(job => job.conversationId === id);
-  function checkedTransfer(id: string, executionId: string, action: 'read' | 'upload', actor: { id?: string }, selectedDeviceId: unknown) {
-    const data = read(), job = data.executions?.find(item => item.id === executionId && item.conversationId === id);
+  function checkedTransfer(id: string, executionId: string, action: 'read' | 'upload', actor: { id?: string }, selectedDeviceId: unknown, data = read()) {
+    const job = data.executions?.find(item => item.id === executionId && item.conversationId === id);
     if (!job || !job.contextSourceDeviceId || job.contextSourceDeviceId === job.deviceId || !managed(id, data)) throw httpError(404, '跨设备交接不存在');
     const deviceId = action === 'upload' ? job.contextSourceDeviceId : job.deviceId;
     const device = data.devices.find(item => item.id === deviceId);
     if (deviceId === 'local' || !actor.id || !device || device.owner !== actor.id || selectedDeviceId !== deviceId) throw httpError(403, '当前账号无权访问该设备的交接包');
     if (action === 'upload' && (!job.remoteContext || job.remoteContext.sourceDeviceId !== deviceId)) throw httpError(409, '交接来源不在该设备');
     return job as Execution & { contextSourceDeviceId: string };
+  }
+  function bindTransferredContext(data: TaskCenterData, job: Execution, snapshot: SessionContext) {
+    const session = job.conversationId && managed(job.conversationId, data);
+    if (!session || session.taskId !== job.taskId || session.deviceId !== job.deviceId) throw httpError(409, '交接会话归属已变更');
+    if (!session.contextTransferred || session.contextId !== job.id) {
+      if (job.status !== 'queued' || session.contextId !== job.contextId) throw httpError(409, '执行已不再等待交接包');
+      session.contextId = job.id;
+      session.contextTransferred = true;
+      session.partial = snapshot.partial;
+      session.updatedAt = now();
+    }
+    if (job.status === 'queued') delete job.contextTransferError;
   }
   const clean = (value: unknown): Record<string, unknown> => {
     const record = deliverRecord('context', value, environment).record;
@@ -144,8 +171,8 @@ export function createConversations({ database, tenantId, history, delivery, exe
       ...(job.output ? [{ role: 'assistant', text: job.output, timestamp: job.updatedAt, turnId: job.id }] : [])
     ]);
   }
-  async function source(id: string): Promise<ConversationSource> {
-    const data = read(), own = managed(id, data);
+  async function source(id: string, data = read()): Promise<ConversationSource> {
+    const own = managed(id, data);
     if (own) {
       if (own.preparationError) throw httpError(409, own.preparationError);
       const prior = database.readSessionContext(tenantId, own.contextId);
@@ -169,16 +196,18 @@ export function createConversations({ database, tenantId, history, delivery, exe
     }
     const saved = data.sessions.find(session => session.id === id);
     if (saved?.deviceId && saved.deviceId !== 'local') {
+      const owner = data.sessions.find(session => session.source === 'conversation' && sameNativeSession(session, saved));
+      if (owner) return source(owner.id, data);
       return { session: saved, entries: [{ role: 'reference', text: saved.excerpt ? String(clean({ text: saved.excerpt })?.text || '') : '完整原始会话将在来源设备的连接器上读取', source: id }], sources: [id], partial: true, aliases: [id] };
     }
     const catalog = await history.catalog();
     const original = catalog.sessions.find(session => session.id === id || (saved && session.sessionId === saved.nativeId && session.agent === saved.agent));
     if (!original) throw httpError(404, '会话来源不存在或无法读取');
     const owner = data.sessions.find(session => session.source === 'conversation' && session.deviceId === 'local' && session.agent === original.agent && session.nativeId === original.sessionId);
-    if (owner) return source(owner.id);
+    if (owner) return source(owner.id, data);
     const result = await readContext(delivery, original.id);
     const aliases = [id, original.id, ...data.sessions.filter(session => session.deviceId === 'local' && session.agent === original.agent && session.nativeId === original.sessionId).map(session => session.id)];
-    return { session: { ...original, deviceId: 'local' }, ...result, sources: [original.id], aliases };
+    return { session: { ...original, nativeId: original.sessionId, deviceId: 'local' }, ...result, sources: [original.id], aliases };
   }
   let preparing = false, closed = false;
   const service = {
@@ -293,7 +322,8 @@ export function createConversations({ database, tenantId, history, delivery, exe
       return { messages: entries.slice(offset, offset + 100).map(entry => ({ ...entry, role: ['user', 'assistant', 'tool_call', 'tool_result'].includes(entry.role) ? entry.role : 'tool_result' })), total: entries.length, offset, digest: context.digest };
     },
     transfer(id: string, executionId: string, action: 'read' | 'upload', actor: { id?: string }, input?: { deviceId?: unknown; context?: unknown; bundle?: unknown; manifest?: unknown; probe?: unknown; format?: unknown; readyOnly?: unknown; failure?: unknown }) {
-      const job = checkedTransfer(id, executionId, action, actor, input?.deviceId);
+      const data = read();
+      const job = checkedTransfer(id, executionId, action, actor, input?.deviceId, data);
       const contextId = job.contextSourceDeviceId === 'local' ? job.contextId! : job.id;
       if (action === 'upload') {
         if (input?.probe !== undefined) {
@@ -319,12 +349,13 @@ export function createConversations({ database, tenantId, history, delivery, exe
         if (typeof input?.failure === 'string') {
           if (!input.failure || input.failure.length > 2000) throw httpError(400, '交接失败信息无效');
           if (database.readSessionContext(tenantId, contextId)) return { ready: true };
-          database.recordContextTransferFailure(tenantId, executionId, job.contextSourceDeviceId, job.deviceId, contextId, job.contextDigest || '', input.failure);
-          database.mutateTaskCenter(tenantId, current => {
-            const saved = current.executions.find(item => item.id === executionId);
-            if (saved && saved.status === 'queued') saved.contextTransferError = input.failure as string;
+          const failure = input.failure;
+          const failed = database.recordContextTransferFailure(tenantId, executionId, job.contextSourceDeviceId, job.deviceId, contextId, job.contextDigest || '', failure, current => {
+            const saved = checkedTransfer(id, executionId, action, actor, input.deviceId, current);
+            if (saved.status !== 'queued') throw httpError(409, '执行已不再等待交接包');
+            saved.contextTransferError = failure;
           });
-          return { ready: false, failed: true };
+          return failed ? { ready: false, failed: true } : { ready: true };
         }
         let value: SessionContext;
         let manifest: DetachedManifest | null = null;
@@ -340,30 +371,40 @@ export function createConversations({ database, tenantId, history, delivery, exe
         if (!value.sources.includes(job.remoteContext!.sourceSessionId)) throw httpError(400, '交接快照缺少原始来源');
         const existing = database.readSessionContext(tenantId, contextId);
         if (existing && existing.digest !== value.digest) throw httpError(409, '交接快照已冻结，不能覆盖');
-        try {
-          database.recordContextTransfer(tenantId, executionId, job.contextSourceDeviceId, job.deviceId, existing || value, contextId, manifest || undefined);
-        }
-        catch { throw httpError(409, '交接记录已冻结，不能覆盖'); }
-        database.mutateTaskCenter(tenantId, current => {
-          const session = managed(id, current);
-          if (session && session.contextId === job.contextId) { session.contextId = contextId; session.contextTransferred = true; session.partial = value.partial; session.updatedAt = now(); }
-          const saved = current.executions.find(item => item.id === executionId);
-          if (saved && saved.status === 'queued') delete saved.contextTransferError;
+        database.recordContextTransfer(tenantId, executionId, job.contextSourceDeviceId, job.deviceId, existing || value, contextId, manifest || undefined, current => {
+          const saved = checkedTransfer(id, executionId, action, actor, input?.deviceId, current);
+          bindTransferredContext(current, saved, existing || value);
+          if (manifest) saved.contextManifestVersion = manifest.schemaVersion;
         });
         return { ready: true, digest: value.digest };
       }
       const snapshot = database.readSessionContext(tenantId, contextId);
       if (!snapshot) return { ready: false };
-      const bundle = database.recordContextTransfer(tenantId, executionId, job.contextSourceDeviceId, job.deviceId, snapshot);
-      if (input?.format === 'manifest-v3') {
+      // Recover queued uploads left by older servers between receipt and session writes.
+      const session = managed(id, data)!;
+      const unbound = job.contextSourceDeviceId !== 'local' && (!session.contextTransferred || session.contextId !== contextId);
+      const bundle = database.recordContextTransfer(tenantId, executionId, job.contextSourceDeviceId, job.deviceId, snapshot, undefined, undefined, unbound ? current => {
+        const saved = checkedTransfer(id, executionId, action, actor, input?.deviceId, current);
+        bindTransferredContext(current, saved, snapshot);
+      } : undefined);
+      if (input?.format === 'manifest-v3' || input?.format === 'manifest-v4') {
         let manifest = database.readContextManifest(tenantId, executionId);
         if (!manifest) {
-          const detached = detachSnapshot(snapshot);
+          const detached = detachSnapshot(snapshot, input.format === 'manifest-v4' ? 4 : 3);
           for (const item of detached.objects) database.saveContextObject(tenantId, executionId, item.digest, item.mimeType, item.data);
           database.saveContextManifest(tenantId, executionId, detached.manifest);
           manifest = detached.manifest;
         }
-        return { ready: true, ...(input?.readyOnly === '1' ? {} : { manifest }) };
+        if (input.readyOnly === '1') return { ready: true };
+        if (input.format === 'manifest-v3' && manifest.schemaVersion === 4) {
+          // An older reader always prepends a data URI. Re-encode the exact
+          // frozen snapshot for that reader without changing the sealed receipt.
+          const compatible = detachSnapshot(snapshot, 3).manifest;
+          const available = new Set(manifest.objects.map(item => item.digest));
+          if (compatible.objects.some(item => !available.has(item.digest))) return { ready: true, context: snapshot };
+          return { ready: true, manifest: compatible };
+        }
+        return { ready: true, manifest };
       }
       return { ready: true, ...(input?.readyOnly === '1' ? {} : input?.format === 'bundle-v2' ? { bundle } : { context: snapshot }) };
     },
@@ -415,17 +456,16 @@ export function createConversations({ database, tenantId, history, delivery, exe
         return { sessionId: repeated.id, taskId: repeated.taskId };
       }
       // Execution completion can race both source capture and target discovery.
-      const sourceRevisions = new Map(read().tasks.map(task => [task.id, task.revision]));
-      const origin = await source(id);
+      const before = read();
+      const origin = await source(id, before);
       const originDeviceId = origin.session.deviceId || 'local';
       const allProjects = (await execution.targets()).projects.filter(project => (project.agent || 'codex') === targetAgent && project.deviceId === (targetDeviceId || originDeviceId));
       const project = projectId ? allProjects.find(item => item.id === projectId) : allProjects.find(item => item.cwd === origin.session.cwd) || allProjects[0];
       if (!project) throw httpError(projectId ? 400 : 422, projectId ? '请选择可用执行目标' : `来源设备上没有可用的 ${targetAgent}，请配置该 Agent 后重试`);
       const deviceId = project.deviceId || 'local';
       const sourceDeviceId = originDeviceId;
-      const contextSourceDeviceId = origin.session.source === 'conversation'
-        ? origin.session.contextTransferred ? 'local' : origin.session.contextSourceDeviceId || sourceDeviceId
-        : sourceDeviceId;
+      const contextSourceDeviceId = contextSourceDevice(origin.session);
+      const sourceSessionId = origin.session.source === 'conversation' ? origin.session.id : id;
       if (deviceId !== sourceDeviceId && !requestedCwd) throw httpError(400, '跨设备交接请明确选择目标设备的工作目录');
       const selectedModel = (project.models || []).find(item => item.id === (model || project.defaultModel));
       if (model && !selectedModel) throw httpError(400, '所选模型不属于目标 Agent');
@@ -436,10 +476,7 @@ export function createConversations({ database, tenantId, history, delivery, exe
         const selection = read().directoryRequests?.find(item => item.id === directoryRequestId);
         if (!selection || selection.status !== 'completed' || selection.requestedBy !== actor.id || selection.deviceId !== deviceId || selection.projectId !== project.id || selection.cwd !== cwd) throw httpError(409, '请在目标设备重新选择工作目录');
       }
-      if (deviceId === 'local') {
-        try { cwd = await realpath(cwd); if (!(await stat(cwd)).isDirectory()) throw new Error(); }
-        catch { throw httpError(409, '目标工作目录已不可用'); }
-      }
+      if (deviceId === 'local') cwd = resolveLocalDirectory(project.cwd, cwd, 409);
       let snapshot = freezeContext(origin.entries, origin.sources, origin.partial);
       const result = database.mutateTaskCenter(tenantId, data => {
         const duplicate = data.sessions.find(session => session.createRequestId === requestId);
@@ -447,14 +484,14 @@ export function createConversations({ database, tenantId, history, delivery, exe
           if (duplicate.createFingerprint !== fingerprint) throw httpError(409, '发送标识已用于另一请求');
           return { sessionId: duplicate.id, taskId: duplicate.taskId, duplicate: true };
         }
-        const aliases = new Set([...origin.aliases, ...data.sessions.filter(session => sameNativeSession(session, origin.session)).map(session => session.id)]);
-        const assignment = data.tasks.find(candidate => candidate.collaborationId && candidate.sessionIds.some(sessionId => aliases.has(sessionId)));
-        let task = assignment || data.tasks.find(candidate => candidate.sessionIds.some(sessionId => origin.aliases.includes(sessionId)));
+        let task = sourceTask(data, origin);
+        const assignment = task?.collaborationId ? task : undefined;
         if (task) {
           const taskId = task.id;
+          checkManualResolution(before, data, taskId);
           if (data.executions.some(job => job.taskId === taskId && job.status === 'unknown')) throw httpError(409, '来源执行结果待核对，请先核对原会话');
         }
-        const waiting = task && (busy(data, task.id) || sourceRevisions.get(task.id) !== task.revision);
+        const waiting = task && (busy(data, task.id) || before.tasks.find(candidate => candidate.id === task.id)?.revision !== task.revision);
         if (assignment && (waiting || data.executions.some(job => job.taskId === assignment.id && isCollaborationRunUnresolved(job)))) throw httpError(409, '请等待原分工执行结束并核对结果后，再带上下文新开会话');
         if (task) {
           const taskId = task.id;
@@ -467,7 +504,7 @@ export function createConversations({ database, tenantId, history, delivery, exe
         }
         database.saveSessionContext(tenantId, snapshot);
         const sessionId = createHash('sha256').update(randomUUID()).digest('hex');
-        data.sessions.push({ id: sessionId, source: 'conversation', managed: true, taskId: task.id, sourceSessionId: id, contextSourceTitle: origin.session.title, contextSourceDeviceId, contextId: snapshot.id, createRequestId: requestId, createFingerprint: fingerprint,
+        data.sessions.push({ id: sessionId, source: 'conversation', managed: true, taskId: task.id, sourceSessionId, contextSourceTitle: origin.session.title, contextSourceDeviceId, contextId: snapshot.id, createRequestId: requestId, createFingerprint: fingerprint,
           agent: targetAgent, agentLabel: targetAgent === 'codex' ? 'Codex' : targetAgent === 'claude' ? 'Claude Code' : targetAgent, model: model || undefined, reasoningEffort: reasoningEffort || undefined,
           deviceId, projectId: project.id, directoryRequestId: directoryRequestId || undefined, appServerProjectId: project.appServerProjectId, protocol: project.protocol || 'legacy', cwd, nativeId: null,
           title: origin.session.title, status: waiting ? 'preparing' : 'ready', pendingMessage: message, pendingRequestId: requestId, partial: snapshot.partial, createdAt: now(), updatedAt: now(), excerpt: '' });
@@ -494,9 +531,11 @@ export function createConversations({ database, tenantId, history, delivery, exe
       const snapshot = database.readSessionContext(tenantId, session.contextId);
       if (!snapshot) throw httpError(409, '继承上下文不可用');
       const first = !session.nativeId;
-      const crossDevice = first && Boolean(session.contextSourceDeviceId && session.contextSourceDeviceId !== session.deviceId);
+      // A cancelled first turn can already have a sealed snapshot, but no native session yet.
+      const contextSourceDeviceId = contextSourceDevice(session);
+      const crossDevice = first && contextSourceDeviceId !== session.deviceId;
       const compiled = first && session.deviceId === 'local' && !crossDevice ? await contextPrompt(snapshot, message, contextRoot, 120000, true, summarize) : { prompt: message, compacted: false, images: [], markdownPath: '', preparedBrief: undefined };
-      const remote = first && (session.contextSourceDeviceId || session.deviceId) !== 'local' ? remoteSource(session, data) : null;
+      const remote = first && contextSourceDeviceId !== 'local' ? remoteSource(session, data) : null;
       const job = database.mutateTaskCenter(tenantId, current => {
         const duplicate = current.executions.find(candidate => candidate.requestId === requestId);
         if (duplicate) {
@@ -505,11 +544,15 @@ export function createConversations({ database, tenantId, history, delivery, exe
         }
         const s = managed(id, current);
         if (!s) throw httpError(404, '会话不存在');
+        if (s.preparationError) throw httpError(409, s.preparationError);
         const task = current.tasks.find(candidate => candidate.id === s.taskId);
         if (!task) throw httpError(409, '会话关联任务不存在');
+        checkManualResolution(data, current, task.id);
         if (busy(current, task.id)) throw httpError(409, '请等待当前执行完成，结果未知时先核对原会话');
-        if (s.nativeId !== session.nativeId) throw httpError(409, '会话已更新，请重试');
-        const j: Execution = { id: randomUUID(), requestId, conversationId: id, sourceSessionId: s.sourceSessionId, ...(first ? { contextSourceDeviceId: s.contextSourceDeviceId } : {}), contextId: s.contextId, contextDigest: snapshot.digest,
+        if (s.status === 'preparing' || s.taskId !== session.taskId || s.nativeId !== session.nativeId ||
+            s.contextId !== session.contextId || contextSourceDevice(s) !== contextSourceDeviceId) throw httpError(409, '会话已更新，请重试');
+        const j: Execution = { id: randomUUID(), requestId, conversationId: id, sourceSessionId: s.sourceSessionId, ...(first ? { contextSourceDeviceId } : {}), contextId: s.contextId, contextDigest: snapshot.digest,
+          ...(crossDevice ? { contextManifestVersion: 4 } : {}),
           contextCompacted: compiled.compacted, taskId: task.id, contextVersion: task.contextVersion, userMessage: message, prompt: compiled.prompt,
           ...(compiled.preparedBrief ? { contextBrief: compiled.preparedBrief } : {}),
           ...(s.deviceId === 'local' && compiled.markdownPath ? { contextMarkdownPath: compiled.markdownPath } : {}),
@@ -540,9 +583,10 @@ export function createConversations({ database, tenantId, history, delivery, exe
             const ready = database.mutateTaskCenter(tenantId, data => {
               const saved = data.executions.find(item => item.id === job.id);
               if (!saved || saved.status !== 'queued') return null;
+              bindTransferredContext(data, saved, transferred);
               Object.assign(saved, { prompt: compiled.prompt, promptImages: compiled.images, contextMarkdownPath: compiled.markdownPath, contextBrief: compiled.preparedBrief, contextSourcePartial: transferred.partial,
                 contextCoverage: { records: cleanContextEntries(transferred.entries).length, images: compiled.images.length, partial: transferred.partial },
-                status: 'launching', message: '交接包已送达，正在启动本机 Agent', updatedAt: now() });
+                message: '交接包已送达，正在启动本机 Agent', updatedAt: now() });
               return structuredClone(saved);
             });
             if (ready) execution.launch(ready);
@@ -574,9 +618,10 @@ export function createConversations({ database, tenantId, history, delivery, exe
               const session = managed(pending.id, data);
               if (!session) return false;
               if (session.status !== 'preparing' || busy(data, session.taskId) || data.tasks.find(candidate => candidate.id === session.taskId)?.revision !== sourceRevision) return false;
+              if (session.taskId !== pending.taskId || sourceTask(data, origin)?.id !== session.taskId) throw httpError(409, '来源会话归属已变更，请核对后重新创建');
               database.saveSessionContext(tenantId, updated);
               session.contextId = updated.id;
-              if (origin.session.source === 'conversation' && (origin.session.contextTransferred || origin.session.contextSourceDeviceId === 'local')) session.contextSourceDeviceId = 'local';
+              session.contextSourceDeviceId = contextSourceDevice(origin.session);
               session.status = 'ready'; session.updatedAt = now();
               return true;
             });
@@ -584,7 +629,13 @@ export function createConversations({ database, tenantId, history, delivery, exe
           } catch (error: unknown) {
             if (closed) return;
             const message = error instanceof Error ? error.message : String(error);
-            database.mutateTaskCenter(tenantId, data => { const session = managed(pending.id, data); if (session) { session.status = 'error'; session.preparationError = message; } });
+            database.mutateTaskCenter(tenantId, data => {
+              const session = managed(pending.id, data);
+              if (session && !session.preparationError && session.pendingRequestId === pending.pendingRequestId &&
+                  (session.status === 'preparing' || session.status === 'ready')) {
+                session.status = 'error'; session.preparationError = message;
+              }
+            });
           }
         }
       } finally { preparing = false; }

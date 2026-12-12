@@ -1,10 +1,70 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { localExecutionEnabled } from '../src/localExecution.js';
+import { localAgentEnvironment, localExecutionEnabled, resolveLocalDirectory } from '../src/localExecution.js';
 import { tenantEnvironment } from '../src/tenancy.js';
+import { createCodexExecution } from '../src/codexExecution.js';
+import { openDatabase } from '../scripts/testing/database.js';
+import { createTaskCenter } from '../src/taskCenter.js';
+
+test('local adapters only receive tenant tools and the credentials for their own provider', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'local-agent-env-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(path.join(root, 'other.env'), 'OPENAI_API_KEY=other-key\nANTHROPIC_API_KEY=claude-key\nACP_CLAUDE_ENABLED=true\n');
+  const server = { TENANT_ENV_DIR: root, PATH: '/bin', PGPASSWORD: 'db-only', OPENAI_API_KEY: 'default-key',
+    JIRA_TOKEN: 'jira-only', VECTOR_SEARCH_API_KEY: 'embedding-only', ACP_ENABLED: 'false', CODEX_EXECUTABLE: '/default/codex' };
+  const other = tenantEnvironment({ id: 'other' }, root, server);
+  const codex = localAgentEnvironment(other, 'codex');
+  assert.equal(codex.PATH, '/bin');
+  assert.equal(codex.OPENAI_API_KEY, 'other-key');
+  assert.equal(codex.ANTHROPIC_API_KEY, undefined);
+  assert.equal(codex.ACP_CLAUDE_ENABLED, undefined);
+  assert.equal(codex.CODEX_EXECUTABLE, undefined);
+  assert.equal(codex.PGPASSWORD, undefined);
+  const claude = localAgentEnvironment(other, 'claude');
+  assert.equal(claude.ANTHROPIC_API_KEY, 'claude-key');
+  assert.equal(claude.OPENAI_API_KEY, undefined);
+  assert.equal(claude.ACP_CLAUDE_ENABLED, 'true');
+  assert.deepEqual(localAgentEnvironment({ ACP_MY_AGENT_ARGS: '["--custom"]', ACP_CODEX_ARGS: '["--codex"]' }, 'my-agent'),
+    { ACP_MY_AGENT_ARGS: '["--custom"]' });
+  const primary = localAgentEnvironment(tenantEnvironment({ id: 'default' }, root, server), 'codex');
+  assert.equal(primary.OPENAI_API_KEY, 'default-key');
+  assert.equal(primary.JIRA_TOKEN, undefined);
+  assert.equal(primary.VECTOR_SEARCH_API_KEY, undefined);
+  assert.equal(localAgentEnvironment({}, 'codex').PATH, undefined);
+});
+
+test('local execution, history, git and directory selection reject foreign or symlinked workspaces before dispatch', async t => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'local-scope-'));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const root = path.join(base, 'app'), other = path.join(base, 'app-other'), link = path.join(root, 'link');
+  await mkdir(root); await mkdir(other); await symlink(other, link, 'dir');
+  assert.equal(resolveLocalDirectory(root, root), await realpath(root));
+  assert.throws(() => resolveLocalDirectory('', other), { statusCode: 403 });
+  const database = openDatabase();
+  database.createTenant({ id: 'default', token: 'a'.repeat(32) });
+  database.createTenant({ id: 'other', token: 'b'.repeat(32) });
+  const history = { catalog: async () => ({ sessions: [], providers: [] }), resolveSource: async () => {},
+    detail: async (id: string) => ({ session: { id, deviceId: 'local', agent: 'codex', sessionId: 'original', title: 'other', cwd: other, updatedAt: new Date().toISOString() } }) };
+  const options = { database, tenantId: 'default', history };
+  const center = createTaskCenter(options);
+  const actor = { id: 'me' };
+  const task = await center.command({ action: 'create', content: 'test' }, actor);
+  let starts = 0;
+  const service = createCodexExecution({ ...options, workspace: () => root, directoryPicker: async () => other,
+    runnerFactory: () => ({ projects: async () => [{ id: 'p', cwd: root }], start() { starts++; }, close() {} }) });
+  t.after(() => { service.close(); database.close(); });
+  for (const cwd of [other, link, path.join(root, '..', 'app-other')]) {
+    await assert.rejects(service.execute({ ...task, projectId: 'p', cwd }, actor), { statusCode: 403 });
+    await assert.rejects(service.git({ action: 'list', projectId: 'p', cwd }), { statusCode: 403 });
+  }
+  await assert.rejects(service.pickDirectory({ projectId: 'p' }, actor), { statusCode: 403 });
+  await assert.rejects(service.continueHistory('f'.repeat(64), { requestId: 'a'.repeat(36), message: '继续' }), { statusCode: 403 });
+  assert.equal(database.readTaskCenter('default').executions?.length || 0, 0);
+  assert.equal(starts, 0);
+});
 
 test('local execution requires an explicit disabled policy or the exact legacy deployment sentinel', () => {
   assert.equal(localExecutionEnabled({}), true);

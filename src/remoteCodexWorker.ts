@@ -4,6 +4,7 @@ import type { PreparedContextBrief } from '../shared/contextBriefTypes.js';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, readdir, writeFile, rename, realpath, stat } from 'node:fs/promises';
 import { CodexRunner, pickNativeDirectory } from './codexExecution.js';
+import { boundedOutput } from './executionOutput.js';
 import { syncRemoteGit } from './remoteGitWorker.js';
 import { resolveRemoteDirectory } from './remoteDirectory.js';
 import { AcpPreferredRunner, AcpTaskRunner, AgentRunnerSet, configuredAcpAgents } from './acpAgent.js';
@@ -20,9 +21,10 @@ interface RemoteJob {
   collaborationSessionNotCreated?: true;
   protocol?: 'acp' | 'legacy';
   releaseStatus?: 'releasing' | 'released' | 'failed';
-  request?: unknown; message?: string; control?: ExecutionControl | null; controlAck?: string; controlError?: string | null;
+  request?: unknown; message?: string; desktopMessage?: string; control?: ExecutionControl | null; controlAck?: string; controlError?: string | null;
   conversationId?: string; contextDigest?: string; remoteContext?: RemoteContextHandoff; userMessage?: string;
   contextSourceDeviceId?: string;
+  contextManifestVersion?: 3 | 4;
   contextTransferError?: string;
   directoryRequestId?: string;
   prompt?: string; contextMarkdownPath?: string; promptImages?: PromptImageReference[]; contextSourcePartial?: boolean;
@@ -56,6 +58,10 @@ interface WorkerOptions {
 type ErrorLike = Error & { code?: string };
 const asError = (value: unknown): ErrorLike => value instanceof Error ? value as ErrorLike : new Error(String(value));
 const isRemoteJob = (value: unknown): value is RemoteJob => Boolean(value && typeof value === 'object' && 'id' in value && typeof value.id === 'string');
+// Older servers and pre-upgrade jobs must keep their original v3 wire format.
+const manifestVersion = (job: RemoteJob) => job.contextManifestVersion === 4 ? 4 : 3;
+const transferUrl = (job: RemoteJob, deviceId: string) =>
+  `/api/conversations/${job.conversationId}/transfer?executionId=${job.id}&deviceId=${deviceId}&format=manifest-v${manifestVersion(job)}`;
 const withoutNativeSession = (job: RemoteJob) => job.collaborationId && !job.sessionId && !job.threadId && !job.resumeSessionId && !job.resumeThreadId
   ? { collaborationSessionNotCreated: true as const } : {};
 
@@ -165,7 +171,7 @@ export class RemoteCodexWorker {
     if (!job.conversationId || !job.userMessage || job.resumeSessionId || job.resumeThreadId) return job;
     let snapshot: SessionContext;
     if (job.contextSourceDeviceId && job.contextSourceDeviceId !== this.deviceId) {
-      const result = await this.request('GET', undefined, `/api/conversations/${job.conversationId}/transfer?executionId=${job.id}&deviceId=${this.deviceId}&format=manifest-v3`) as { ready?: boolean; context?: SessionContext; bundle?: unknown; manifest?: unknown };
+      const result = await this.request('GET', undefined, transferUrl(job, this.deviceId)) as { ready?: boolean; context?: SessionContext; bundle?: unknown; manifest?: unknown };
       if (!result.ready || (!result.context && !result.bundle && !result.manifest)) throw new Error('跨设备交接包尚未送达');
       try {
         if (result.manifest) {
@@ -196,7 +202,7 @@ export class RemoteCodexWorker {
     for (const [id, report] of this.pending) {
       // The full report remains in the durable journal. Evidence overflow must
       // neither block terminal status nor silently become a complete handoff.
-      let wire = report;
+      let wire = { ...report };
       if (report.conversationId && (JSON.stringify(report.contextEvents || []).length > 4 * 1024 * 1024 ||
           (report.output?.length || 0) > 2 * 1024 * 1024 || Buffer.byteLength(JSON.stringify(report)) > 7 * 1024 * 1024)) {
         const warning = '执行记录超过同步限制，完整记录保留在来源设备连接器日志中；记录未完整同步，暂不能带上下文新开会话。';
@@ -206,7 +212,20 @@ export class RemoteCodexWorker {
         delete wire.promptImages;
         delete wire.prompt;
       }
-      await this.request('POST', { action: 'report', executionId: id, report: wire, controlAck: report.controlAck, controlError: report.controlError }, '/api/task-center/execution-action');
+      for (const field of ['message', 'desktopMessage', 'controlError', 'contextEvidenceError'] as const) {
+        if (wire[field]) wire[field] = boundedOutput(wire[field], 2000);
+      }
+      if (!wire.conversationId && wire.output) wire.output = boundedOutput(wire.output);
+      try {
+        await this.request('POST', { action: 'report', executionId: id, report: wire, controlAck: wire.controlAck, controlError: wire.controlError }, '/api/task-center/execution-action');
+      } catch (error) {
+        const rejected = error as { status?: number; statusCode?: number };
+        const status = rejected?.status ?? rejected?.statusCode;
+        // A rejected payload stays in the journal. A corrected update (or a
+        // connector restart) can retry it without replaying the Agent command.
+        if (!status || ![400, 404, 409, 413, 422].includes(status)) throw error;
+        console.warn(`执行 ${id} 的回报被拒绝（HTTP ${status}），完整记录保留在连接器日志中，请核对该执行`);
+      }
       if (this.pending.get(id) === report) this.pending.delete(id);
     }
   }
@@ -306,7 +325,7 @@ export class RemoteCodexWorker {
       if (!job.conversationId) continue;
       try {
         const context = await this.outboundSnapshot(job);
-        const detached = detachSnapshot(context);
+        const detached = detachSnapshot(context, manifestVersion(job));
         const probe = await this.request('POST', { executionId: job.id, deviceId: this.deviceId, probe: detached.manifest },
           `/api/conversations/${job.conversationId}/transfer`) as { missingObjects?: unknown };
         const known = new Set(detached.objects.map(item => item.digest));
@@ -345,7 +364,7 @@ export class RemoteCodexWorker {
       if (!/^[a-f0-9-]{36}$/.test(job.id)) throw new Error('执行标识无效');
       if (job.status === 'queued' && !this.saved.has(job.id)) {
         if (job.contextSourceDeviceId && job.contextSourceDeviceId !== this.deviceId && !job.resumeSessionId && !job.resumeThreadId && !job.contextTransferError) {
-          const transfer = await this.request('GET', undefined, `/api/conversations/${job.conversationId}/transfer?executionId=${job.id}&deviceId=${this.deviceId}&readyOnly=1&format=manifest-v3`) as { ready?: boolean };
+          const transfer = await this.request('GET', undefined, transferUrl(job, this.deviceId) + '&readyOnly=1') as { ready?: boolean };
           if (!transfer.ready) continue;
         }
         const claimedResult = await this.request('POST', { action: 'claim', executionId: job.id }, '/api/task-center/execution-action') as { job?: unknown };

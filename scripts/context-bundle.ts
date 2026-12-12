@@ -24,10 +24,11 @@ if (action === 'pack-markdown' && args.length === 4) {
   const snapshot = freezeSnapshot(captured.events, captured.sources, captured.partial);
   const directory = await writeDetachedBundleDirectory(snapshot, destinationParent, name);
   process.stdout.write(JSON.stringify({ directory, digest: snapshot.digest, sources: snapshot.sources, partial: snapshot.partial }) + '\n');
-} else if (action === 'pack-snapshot' && args.length === 3) {
-  const [file, destinationParent, name] = args as [string, string, string];
+} else if (action === 'pack-snapshot' && (args.length === 3 || (args.length === 4 && args[0] === '--v4'))) {
+  const version = args.length === 4 ? 4 : 3;
+  const [file, destinationParent, name] = args.slice(-3) as [string, string, string];
   const snapshot = await readSnapshotFile(file);
-  const directory = await writeDetachedBundleDirectory(snapshot, destinationParent, name);
+  const directory = await writeDetachedBundleDirectory(snapshot, destinationParent, name, version);
   process.stdout.write(JSON.stringify({ directory, digest: snapshot.digest, sources: snapshot.sources, partial: snapshot.partial }) + '\n');
 } else if (action === 'verify' && args.length === 1) {
   const directory = args[0]!;
@@ -49,8 +50,8 @@ if (action === 'pack-markdown' && args.length === 4) {
     sources: imported.snapshot.sources, partial: imported.snapshot.partial }) + '\n');
 } else {
   process.stderr.write('用法：pnpm context:bundle -- pack-markdown <授权目录> <相对Markdown路径> <目标父目录> <包名>\n'
-    + '      pnpm context:bundle -- pack-snapshot <快照JSON> <目标父目录> <包名>\n'
+    + '      pnpm context:bundle -- pack-snapshot [--v4] <快照JSON> <目标父目录> <包名>\n'
     + '      pnpm context:bundle -- verify <数据包目录>\n'
-    + '      pnpm context:bundle -- import-snapshot <v3数据包目录> <目标父目录> <文件名.json>\n');
+    + '      pnpm context:bundle -- import-snapshot <v3或v4数据包目录> <目标父目录> <文件名.json>\n');
   process.exitCode = 2;
 }

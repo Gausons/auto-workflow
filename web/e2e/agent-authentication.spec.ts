@@ -14,14 +14,15 @@ for (const agent of ['codex', 'claude']) test(`authentication identifies the act
   const { executionId } = await started.json() as { executionId: string };
   expect((await request.post('/api/task-center/execution-action', { headers, data: { action: 'claim', executionId } })).ok()).toBeTruthy();
   expect((await request.post('/api/task-center/execution-action', { headers, data: { action: 'report', executionId, report: { status: 'unknown', message: 'Authentication required', agentLabel: agent === 'claude' ? 'Agent 1' : label } } })).ok()).toBeTruthy();
-  let writes = 0;
-  page.on('request', req => { if (req.method() === 'POST' && req.url().includes('/api/task-center')) writes++; });
+  const writes: string[] = [];
+  page.on('request', req => { if (req.method() === 'POST' && req.url().includes('/api/task-center')) writes.push(new URL(req.url()).pathname); });
   await page.goto('/tasks'); await page.evaluate(value => sessionStorage.setItem('bugflow.sessionToken', value), token); await page.reload();
   await expect(page.getByRole('heading', { name: 'Agent 认证错误回归', exact: true })).toBeVisible();
   await expect(page.getByText(new RegExp(`目标设备上的 ${label} 需要认证`))).toBeVisible();
   await page.getByText('执行详情', { exact: true }).click();
   await expect(page.getByText(new RegExp(`${agent === 'claude' ? 'Agent 1（Claude Code）' : label} · ACP`))).toBeVisible();
-  await expect(page.getByRole('button', { name: '核对执行结果', exact: true })).toBeVisible();
+  const resolve = page.getByRole('button', { name: '人工核对', exact: true });
+  await expect(resolve).toBeVisible();
   await expect(page.getByRole('button', { name: '继续任务', exact: true })).toHaveCount(0);
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 1100 });
@@ -30,8 +31,20 @@ for (const agent of ['codex', 'claude']) test(`authentication identifies the act
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
     await page.screenshot({ path: testInfo.outputPath(`agent-authentication-${width}.png`), fullPage: true });
   }
-  expect(writes).toBe(0);
+  expect(writes).toEqual([]);
   const snapshot = await request.get('/api/task-center', { headers });
   const { executions } = await snapshot.json() as { executions: { id: string; status: string }[] };
   expect(executions).toHaveLength(1); expect(executions[0].status).toBe('unknown');
+  await resolve.click();
+  const dialog = page.getByRole('dialog', { name: '人工核对 ACP 执行' });
+  await expect(dialog).toContainText('auth-device');
+  const submit = dialog.getByRole('button', { name: '按中断处理' });
+  await expect(submit).toBeDisabled();
+  await dialog.getByLabel('核对依据').fill('已在原设备确认停止');
+  await dialog.getByRole('checkbox').check();
+  await submit.click();
+  await expect(page.getByRole('button', { name: '继续任务', exact: true })).toBeVisible();
+  expect(writes).toEqual(['/api/task-center/resolve-unknown']);
+  const resolved = await request.get('/api/task-center', { headers });
+  expect((await resolved.json()).executions).toEqual([expect.objectContaining({ id: executionId, status: 'interrupted' })]);
 });

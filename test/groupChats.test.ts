@@ -1,6 +1,7 @@
 import * as acp from '@agentclientprotocol/sdk';
 import { EventEmitter } from 'node:events';
 import { AcpTaskRunner } from '../src/acpAgent.js';
+import { boundedOutput } from '../src/executionOutput.js';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { mkdtemp, mkdir, rm, realpath } from 'node:fs/promises';
@@ -85,6 +86,8 @@ test('unknown and failed executions block later speakers and never replay a subm
   assert.equal(f.service.detail(f.id).room.messages.at(-1)?.status, 'stopped');
   const recovered = createGroupChats(f.options);
   await recovered.progress(); await recovered.progress(); assert.equal(f.launched.length, 1);
+  await recovered.stop(f.id, { revision: recovered.detail(f.id).room.revision }, f.actor);
+  assert.equal(recovered.detail(f.id).room.messages[1].status, 'unknown');
   assert.throws(() => recovered.send(f.id, { requestId: randomUUID(), message: '重试', revision: recovered.detail(f.id).room.revision }, f.actor), /结果未知/);
   f.finish('completed', '核对确认已完成的观点'); f.send('核对后开始新话题'); await f.service.progress(); assert.equal(f.launched.length, 2);
   assert.match(f.launched[1].prompt, /核对确认已完成的观点/);
@@ -177,7 +180,9 @@ test('each local participant executes in its selected canonical directory and re
   t.after(() => rm(root, { recursive: true, force: true }));
   const first = path.join(root, 'first'), second = path.join(root, 'second');
   await mkdir(first); await mkdir(second);
+  f.setProjects(['codex', 'claude'].map(agent => ({ id: agent, agent, deviceId: 'local', cwd: root, online: true })));
   const input = { ...f.input, requestId: randomUUID(), participants: f.input.participants.map((participant, index) => ({ ...participant, cwd: index ? second : first })) };
+  await assert.rejects(f.service.create({ ...input, participants: input.participants.map(item => ({ ...item, cwd: path.dirname(root) })) }, f.actor), { statusCode: 403 });
   const { id } = await f.service.create(input, f.actor);
   assert.deepEqual(f.service.detail(id).room.participants.map(item => item.cwd), [await realpath(first), await realpath(second)]);
   assert.equal((await f.service.create(input, f.actor)).id, id);
@@ -220,6 +225,38 @@ test('remote selected directories bind grants to the tenant, creator, device, pr
   assert.match(f.service.detail(id).room.messages.at(-2)?.detail || '', /确认此工作目录/);
 });
 
+
+test('long streamed replies preserve opening constraints, a clipping notice and conclusions for the next participant', async t => {
+  const f = await fixture(t);
+  const text = '禁止变更接口' + 'x'.repeat(24_000) + '可以合并';
+  for (const length of [23_999, 24_000]) assert.equal(boundedOutput(text.slice(0, length)), text.slice(0, length));
+  const clipped = boundedOutput(text);
+  assert.equal(clipped.length, 24_000);
+  assert.match(clipped, /^禁止变更接口.*截断.*可以合并$/s);
+  assert.equal(boundedOutput(boundedOutput(text.slice(0, 24_001)) + text.slice(24_001)), clipped);
+  class ReplyConnection extends EventEmitter {
+    closed = false;
+    async initialize() {}
+    async newSession() { return { sessionId: 'long-group-session' }; }
+    async configure() { return []; }
+    async prompt() {
+      for (const chunk of [text.slice(0, 24_001), text.slice(24_001)]) {
+        this.emit('update', { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } } });
+      }
+      return { stopReason: 'end_turn' };
+    }
+    close() { this.closed = true; }
+  }
+  const runner = new AcpTaskRunner({ agent: 'codex', environment: {}, connectionFactory: () => new ReplyConnection(),
+    onUpdate: job => f.database.mutateTaskCenter(f.tenantId, data => recordExecution(data, job)) });
+  t.after(() => runner.close());
+  const launch = f.execution.launch;
+  f.execution.launch = job => { if (job.agent === 'codex') void runner.start({ ...job }); else launch(job); };
+  f.send(); await f.service.progress(); await new Promise(resolve => setImmediate(resolve));
+  await f.service.progress();
+  assert.equal(f.service.detail(f.id).room.messages[1].text, clipped);
+  assert.match(f.launched[0].prompt, /禁止变更接口.*截断.*可以合并/s);
+});
 
 test('an Agent authentication rejection halts the group round, persists a failure and permits only a manually started new round', async t => {
   const f = await fixture(t);

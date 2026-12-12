@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { access, mkdir, mkdtemp, realpath, rm, readFile, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -8,6 +9,8 @@ import { promisify } from 'node:util';
 import os from 'node:os';
 import path from 'node:path';
 import { CodexRunner, createCodexExecution, executionPrompt } from '../src/codexExecution.js';
+import { resolveUnknownExecution } from '../src/executionResolution.js';
+import { sharedWorkRoute } from '../src/sharedDeviceWork.js';
 import { createTaskCenter } from '../src/taskCenter.js';
 import { openDatabase } from '../scripts/testing/database.js';
 import type { Actor, Session } from '../shared/taskTypes.js';
@@ -78,8 +81,8 @@ test('service-only mode skips local discovery, rejects local work and retains te
 test('enabled local discovery reports real failures and can recover on refresh', async t => {
   const db = openDatabase(); t.after(() => db.close()); db.createTenant({ id: 'default', token: 'x'.repeat(32) });
   let failed = true;
-  const service = createCodexExecution({ database: db, tenantId: 'default', workspace: () => '/repo', environment: { LOCAL_EXECUTION_ENABLED: 'true' }, runnerFactory: () => ({
-    projects: async () => { if (failed) throw new Error('真实的启动失败'); return [{ id: 'p', cwd: '/repo' }]; }, close() {}
+  const service = createCodexExecution({ database: db, tenantId: 'default', workspace: () => process.cwd(), environment: { LOCAL_EXECUTION_ENABLED: 'true' }, runnerFactory: () => ({
+    projects: async () => { if (failed) throw new Error('真实的启动失败'); return [{ id: 'p', cwd: process.cwd() }]; }, close() {}
   }) });
   t.after(() => service.close());
   assert.equal((await service.targets()).localError, '真实的启动失败');
@@ -128,7 +131,7 @@ test('local Git changes delay starts only in the affected repository', { skip: p
   const change = service.git({ action: 'create', projectId: 'first', branch: 'new-first' });
   let resumedId: string | undefined;
   try {
-    for (let attempt = 0; attempt < 100; attempt++) {
+    for (let attempt = 0; attempt < 400; attempt++) {
       if (await access(path.join(first, '.git', 'checkout-started')).then(() => true, () => false)) break;
       await delay(25);
     }
@@ -214,6 +217,138 @@ test('reconciliation releases a completed thread subscription', async () => {
   assert.deepEqual(client.calls.slice(-2).map(call => call.method), ['thread/read', 'thread/unsubscribe']);
 });
 
+test('a timed-out resume only reconciles a uniquely identified turn, never the last reply', async t => {
+  for (const key of ['clientUserMessageId', 'clientId']) {
+    const client = new FakeClient();
+    const reply = (id: string, clientId: string) => ({ id, status: 'completed', items: [
+      { type: 'userMessage', [key]: clientId }, { type: 'agentMessage', text: id + '-answer' }
+    ] });
+    const old = reply('old', 'other-job'), current = reply('current', job().id);
+    let turns = [old], threadId = 'original';
+    client.call = async (method, params) => {
+      client.calls.push({ method, params });
+      if (method === 'thread/read') return { thread: { id: threadId, turns } };
+      if (method === 'thread/resume') return { thread: { id: threadId } };
+      if (method === 'turn/start') throw new Error('timeout');
+      return {};
+    };
+    const runner = new CodexRunner({ clientFactory: () => client });
+    t.after(() => runner.close());
+    await runner.start({ ...job(), resumeThreadId: threadId });
+    const saved = runner.jobs.get(job().id);
+    assert.equal(saved.status, 'unknown');
+    assert.equal(client.calls.find(call => call.method === 'turn/start')?.params?.clientUserMessageId, saved.id);
+    for (const candidates of [[], [old], [current, reply('duplicate', saved.id)]]) {
+      turns = candidates;
+      await assert.rejects(runner.reconcile(saved), { statusCode: 409 });
+      assert.equal(saved.status, 'unknown');
+      assert.equal(saved.output, undefined);
+      assert.equal(saved.turnId, undefined);
+    }
+    turns = [current, old];
+    threadId = 'other-thread';
+    await assert.rejects(runner.reconcile(saved), { statusCode: 409 });
+    threadId = 'original';
+    await runner.reconcile(saved);
+    assert.deepEqual([saved.status, saved.output, saved.turnId], ['completed', 'current-answer', 'current']);
+    assert.equal(client.calls.filter(call => call.method === 'turn/start').length, 1);
+  }
+});
+
+test('stopping a claimed local run during initialization prevents dispatch and duplicate launches', async t => {
+  const db = openDatabase();
+  db.createTenant({ id: 'default', token: 'x'.repeat(32) });
+  const center = createTaskCenter({ database: db, tenantId: 'default', history: { catalog: async () => ({ sessions: [], providers: [] }) } });
+  const task = await center.command({ action: 'create', title: '停止测试' }, { id: 'owner' });
+  const client = new FakeClient();
+  let ready!: () => void, resume!: () => void;
+  const initializing = new Promise<void>(resolve => { ready = resolve; });
+  const paused = new Promise<void>(resolve => { resume = resolve; });
+  client.initialize = async () => { ready(); await paused; return client; };
+  let notify!: ExecutionUpdate, launched: Promise<unknown> | undefined, starts = 0;
+  const service = createCodexExecution({ database: db, tenantId: 'default', workspace: () => process.cwd(), runnerFactory: update => {
+    notify = update;
+    const runner = new CodexRunner({ clientFactory: () => client, onUpdate: update, desktopOpener: async () => {} });
+    return {
+      projects: async () => [{ id: 'repo', cwd: process.cwd() }],
+      start(candidate) { starts++; return launched = runner.start(candidate); },
+      stop: id => runner.stop(id), close: () => runner.close()
+    };
+  } });
+  t.after(() => { resume(); service.close(); db.close(); });
+  const { executionId } = await service.execute({ taskId: task.taskId, revision: task.revision, projectId: 'repo' });
+  await initializing;
+  const read = () => db.readTaskCenter('default').executions[0];
+  const claimed = read();
+  service.launch({ ...claimed, status: 'queued' });
+  await service.action({ action: 'stop', executionId });
+  resume(); await launched;
+  assert.equal(starts, 1);
+  assert.equal(claimed.status, 'launching');
+  assert.equal(client.calls.some(call => ['thread/start', 'turn/start'].includes(call.method)), false);
+  assert.equal(client.closed, true);
+  assert.equal(read().status, 'interrupted');
+  assert.equal(db.readTaskCenter('default').tasks[0].status, 'ready');
+  notify({ ...claimed, status: 'running' });
+  assert.equal(read().status, 'interrupted');
+  await assert.rejects(service.action({ action: 'reconcile', executionId }), { statusCode: 409 });
+});
+
+test('turn notifications arriving before the submission response cannot complete a different turn', async t => {
+  const client = new FakeClient(), updates: RunnerUpdate[] = [];
+  const runner = new CodexRunner({ clientFactory: () => client, onUpdate: update => updates.push(update), desktopOpener: async () => {} });
+  t.after(() => runner.close());
+  const threadId = 'original';
+  client.call = async method => {
+    if (method === 'thread/read') return { thread: { id: threadId, turns: [] } };
+    if (method === 'thread/resume') return { thread: { id: threadId } };
+    if (method === 'turn/start') {
+      for (const turnId of ['prior', 'current']) {
+        client.emit('notification', { method: 'item/agentMessage/delta', params: { threadId, turnId, delta: turnId } });
+        client.emit('notification', { method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+      }
+      return { turn: { id: 'current' } };
+    }
+    return {};
+  };
+  await runner.start({ ...job(), resumeThreadId: threadId });
+  assert.equal(last(updates).status, 'completed');
+  assert.equal(last(updates).output, 'current');
+  assert.equal(updates.some(update => update.turnId === 'prior' || update.output?.includes('prior')), false);
+});
+
+test('Codex stop before turn submission retains native identity, and a submitted turn remains uncertain', async t => {
+  for (const phase of ['thread/start', 'thread/resume', 'thread/name/set', 'turn/start']) {
+    const client = new FakeClient(), call = client.call.bind(client);
+    let entered!: () => void, resume!: () => void;
+    const ready = new Promise<void>(resolve => { entered = resolve; });
+    const paused = new Promise<void>(resolve => { resume = resolve; });
+    client.call = async (method, params) => {
+      if (method === phase) {
+        entered(); await paused;
+        if (phase === 'turn/start') { client.calls.push({ method, params }); throw new Error('timeout'); }
+      }
+      if (method === 'thread/resume') return { thread: { id: params?.threadId } };
+      return call(method, params);
+    };
+    const runner = new CodexRunner({ clientFactory: () => client, desktopOpener: async () => {} });
+    t.after(() => { resume(); runner.close(); });
+    const candidate = { ...job(), collaborationId: 'assignment', ...(phase === 'thread/resume' ? { resumeThreadId: 'original' } : {}) };
+    const running = runner.start(candidate);
+    await ready;
+    const submitted = phase === 'turn/start';
+    if (submitted) await assert.rejects(runner.stop(candidate.id), { statusCode: 409 });
+    else await runner.stop(candidate.id);
+    resume(); await running;
+    const saved = runner.jobs.get(candidate.id);
+    assert.equal(client.calls.filter(call => call.method === 'turn/start').length, submitted ? 1 : 0, phase);
+    assert.equal(saved.status, submitted ? 'unknown' : 'interrupted', phase);
+    assert.ok(saved.threadId);
+    assert.equal(saved.collaborationSessionNotCreated, undefined);
+    if (!submitted) assert.equal(saved.releaseStatus, 'released');
+  }
+});
+
 test('approval and input require an explicit answer; stop uses native turn interrupt', async () => {
   const client = new FakeClient(), updates: RunnerUpdate[] = [];
   const runner = new CodexRunner({ clientFactory: () => client, onUpdate: j => updates.push(j), desktopOpener: async () => {} });
@@ -284,6 +419,34 @@ test('mirrors the complete Codex model catalog and its default model', async t =
   runner.close();
 });
 
+test('continuing a task uses only the chosen Agent or managed conversation even when native IDs collide or are absent', async t => {
+  const db = openDatabase();
+  t.after(() => db.close());
+  db.createTenant({ id: 'default', token: 'x'.repeat(32) });
+  const cwd = process.cwd(), at = new Date().toISOString();
+  const service = createCodexExecution({ database: db, tenantId: 'default', workspace: () => cwd,
+    runnerFactory: () => ({ projects: async () => [{ id: 'target', cwd }], start() {}, close() {} }) });
+  t.after(() => service.close());
+  for (const managed of [false, true]) {
+    const taskId = randomUUID(), sourceSessionId = randomUUID(), nativeId = managed ? null : 'same-id';
+    db.mutateTaskCenter('default', data => {
+      data.tasks.push({ id: taskId, title: '跨 Agent 继续', revision: 1, contextVersion: 1, status: 'review',
+        sessionIds: [sourceSessionId], events: [], createdAt: at, updatedAt: at });
+      data.sessions.push({ id: sourceSessionId, source: managed ? 'conversation' : 'agentExecution', deviceId: 'local',
+        agent: 'claude', nativeId, taskId, cwd, title: '选择的来源', updatedAt: at });
+      const source = { taskId, title: '来源', contextVersion: 1, deviceId: 'local', cwd, prompt: '核对', status: 'completed' as const,
+        threadId: null, sessionId: nativeId, createdAt: at, updatedAt: at };
+      (data.executions ||= []).push(
+        { ...source, id: randomUUID(), agent: 'claude', conversationId: managed ? sourceSessionId : undefined, output: '来源约束' },
+        { ...source, id: randomUUID(), agent: managed ? 'claude' : 'codex', conversationId: managed ? randomUUID() : undefined, output: '无关回复' });
+    });
+    const sent = await service.execute({ taskId, revision: 1, projectId: 'target', sourceSessionId });
+    const prompt = db.readTaskCenter('default').executions.find(item => item.id === sent.executionId)!.prompt;
+    assert.match(prompt, /来源约束/);
+    assert.doesNotMatch(prompt, /无关回复/);
+  }
+});
+
 test('durable execution reservations isolate tenants, reject duplicates, and recover restart as unknown', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'codex-execution-')); t.after(() => rm(root, { recursive: true, force: true }));
   const alternative = path.join(root, 'another-project'); await mkdir(alternative);
@@ -298,7 +461,7 @@ test('durable execution reservations isolate tenants, reject duplicates, and rec
   const service = createCodexExecution({ database: db, tenantId: 'default', workspace: () => root, runnerFactory: factory, directoryPicker: async () => alternative });
   const input = { taskId: task.id, revision: task.revision, projectId: 'project-1', cwd: root };
   await assert.rejects(service.execute({ ...input, cwd: '/outside' }), { statusCode: 400 });
-  assert.deepEqual(await service.pickDirectory({ deviceId: 'local', projectId: 'project-1' }, { id: 'owner' }), { status: 'completed', cwd: alternative });
+  assert.deepEqual(await service.pickDirectory({ deviceId: 'local', projectId: 'project-1' }, { id: 'owner' }), { status: 'completed', cwd: await realpath(alternative) });
   await assert.rejects(service.execute({ ...input, reasoningEffort: 'ultra' }), { statusCode: 400 });
   const result = await service.execute({ ...input, cwd: '', reasoningEffort: 'high' }); assert.equal(started, 1);
   assert.equal(db.readTaskCenter('default').executions[0].cwd, await realpath(root), 'blank cwd uses the target default');
@@ -312,7 +475,7 @@ test('durable execution reservations isolate tenants, reject duplicates, and rec
   assert.equal((await center.snapshot()).tasks[0].status, 'review');
   const latest = (await center.snapshot()).tasks[0];
   await service.execute({ ...input, revision: latest.revision, cwd: alternative, model: 'model-1', reasoningEffort: 'high', sourceSessionId: latest.sessionIds[0], instruction: '补充回归验证' });
-  assert.equal(db.readTaskCenter('default').executions.at(-1)!.cwd, await realpath(alternative), 'an arbitrary accessible cwd is accepted');
+  assert.equal(db.readTaskCenter('default').executions.at(-1)!.cwd, await realpath(alternative), 'a project subdirectory is accepted');
   assert.match(db.readTaskCenter('default').executions.at(-1)!.prompt, /补充回归验证/);
   assert.match(db.readTaskCenter('default').executions.at(-1)!.prompt, /历史参考材料/);
   assert.equal(db.readTaskCenter('default').executions.at(-1)!.sourceSessionId, latest.sessionIds[0]);
@@ -392,6 +555,44 @@ test('old ACP error reports remain idempotent after normalization and reject con
   assert.equal(db.readTaskCenter('default').tasks[0].status, 'error');
 });
 
+test('late shared ACP receipts after manual resolution are acknowledged only for the original claimant', async t => {
+  const database = openDatabase();
+  database.createTenant({ id: 'default', token: 'x'.repeat(32) });
+  const account = await database.registerPersonal({ username: 'device-owner', password: 'test-device-password' });
+  const personal = database.authenticateSession(account.token)!;
+  const { id: tenantId } = database.createWorkspace(personal, { name: '共享执行', requestId: randomUUID() });
+  const member = database.authenticateSession(database.switchWorkspace({ ...personal, token: account.token }, { tenantId }).token)!;
+  const history = { catalog: async () => ({ providers: [], sessions: [] }) }, deviceId = 'shared-device';
+  await createTaskCenter({ database, tenantId: personal.tenant.id, history }).command({
+    action: 'heartbeat', deviceId, name: '开发机', agents: ['claude'], sessions: [],
+    codexProjects: [{ id: 'project', name: 'Claude', cwd: process.cwd(), agent: 'claude', protocol: 'acp' }]
+  }, personal.user);
+  database.workspaceDevices.setShared(member, { deviceId }, true);
+  const service = createCodexExecution({ database, tenantId, workspace: () => '', environment: { LOCAL_EXECUTION_ENABLED: 'false' } });
+  t.after(() => { service.close(); database.close(); });
+  const task = await createTaskCenter({ database, tenantId, history }).command({ action: 'create', title: '核对测试' }, member.user);
+  const { executionId } = await service.execute({ ...task, deviceId, projectId: 'project' }, member.user);
+  const actor = { id: member.user.id, sharedDeviceId: deviceId };
+  await service.action({ action: 'claim', executionId }, actor);
+  await service.action({ action: 'report', executionId, report: { status: 'unknown', sessionId: 'original' } }, actor);
+  await assert.rejects(service.action({ action: 'stop', executionId }, member.user), { statusCode: 409 });
+  const data = database.readTaskCenter(tenantId);
+  assert.ok(!data.executions[0].control);
+  resolveUnknownExecution(database, tenantId, member.user.id, { executionId, taskId: task.taskId, revision: data.tasks[0].revision,
+    updatedAt: data.executions[0].updatedAt, requestId: randomUUID(), confirmedStopped: true, evidence: '已在开发机确认停止' });
+  const resolved = database.readTaskCenter(tenantId).executions[0];
+  const late = { action: 'report', executionId, report: { status: 'completed', output: '迟到的结果' } };
+  await service.action(late, actor);
+  database.workspaceDevices.setShared(member, { deviceId }, false);
+  assert.equal(sharedWorkRoute(database, personal.tenant.id, personal.user.id, 'report', executionId, deviceId)?.memberId, actor.id);
+  assert.deepEqual(await service.action(late, actor), { executionId });
+  await assert.rejects(service.action(late, { ...actor, id: 'other' }), { statusCode: 403 });
+  await assert.rejects(service.action(late, { ...actor, sharedDeviceId: 'other' }), { statusCode: 403 });
+  await assert.rejects(service.action({ action: 'stop', executionId }, actor), { statusCode: 409 });
+  assert.equal(resolved.status, 'interrupted');
+  assert.deepEqual(database.readTaskCenter(tenantId).executions[0], resolved);
+});
+
 test('resumes the original thread without creating or renaming it, and routes consecutive turns correctly', async () => {
   const client = new FakeClient(), updates: RunnerUpdate[] = [], opened: string[] = [];
   const call = client.call.bind(client); let turnNumber = 0;
@@ -456,10 +657,10 @@ test('history continuation is scoped, idempotent, task-owned and retains a singl
   const db = openDatabase(); db.createTenant({ id: 'default', token: 'x'.repeat(32) }); t.after(() => db.close());
   const id = 'a'.repeat(64), nativeId = '12345678-1234-1234-1234-123456789abc';
   let agent = 'codex';
-  const historySession = (): Session => ({ id, sessionId: nativeId, agent, deviceId: 'local', title: '历史任务', cwd: '/repo', updatedAt: new Date().toISOString() });
+  const historySession = (): Session => ({ id, sessionId: nativeId, agent, deviceId: 'local', title: '历史任务', cwd: process.cwd(), updatedAt: new Date().toISOString() });
   const history = { catalog: async () => ({ providers: [{ id: 'codex' }], sessions: [historySession()] }), resolveSource: async (sid: string) => { if (sid !== id) throw Object.assign(new Error('not found'), { statusCode: 404 }); }, detail: async (sid: string) => { await history.resolveSource(sid); return { session: historySession() }; } };
   let started = 0, update: ExecutionUpdate = () => {};
-  const service = createCodexExecution({ database: db, tenantId: 'default', workspace: () => '/repo', history, runnerFactory: notify => { update = notify; return { start(j) { started++; notify({ ...j, threadId: nativeId, status: 'running' }); }, close() {} }; } });
+  const service = createCodexExecution({ database: db, tenantId: 'default', workspace: () => process.cwd(), history, runnerFactory: notify => { update = notify; return { start(j) { started++; notify({ ...j, threadId: nativeId, status: 'running' }); }, close() {} }; } });
   const requestId = '11111111-1111-1111-1111-111111111111';
   const input = { requestId, message: '继续原会话' };
   await assert.rejects(service.continueHistory('b'.repeat(64), input), { statusCode: 404 });

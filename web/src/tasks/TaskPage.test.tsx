@@ -74,6 +74,35 @@ describe('TaskPage', () => {
     expect(JSON.parse(String(fetchMock.mock.calls.find(([, init]) => init?.method === 'POST')?.[1]?.body))).toEqual({ executionId: 'job-1', action: 'reconcile' });
   });
 
+  it('lets an approver explicitly close an unknown ACP run without dispatching another prompt', async () => {
+    const job = { id: 'acp-job', taskId: task.id, status: 'unknown', agent: 'claude', protocol: 'acp', sessionId: 'native-123',
+      deviceId: 'local', cwd: '/repo', title: '任务', prompt: '第一轮', createdAt: task.createdAt, updatedAt: task.updatedAt };
+    const request = setup(['work.execute', 'work.approve'], { ...snapshot, executions: [job] });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: '人工核对' }));
+    expect(screen.getByText(/native-123/)).toBeTruthy();
+    await user.type(screen.getByRole('textbox', { name: '核对依据' }), '已在原设备确认停止');
+    const submit = screen.getByRole('button', { name: '按中断处理' });
+    await user.click(submit);
+    expect(request.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+    await user.click(screen.getByRole('checkbox', { name: /确认原执行已停止/ }));
+    await user.click(submit);
+    const posts = request.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(posts).toHaveLength(1);
+    expect(posts[0]![0]).toBe('/api/task-center/resolve-unknown');
+    expect(JSON.parse(posts[0]![1].body)).toEqual({ requestId: expect.stringMatching(/^[a-f0-9-]{36}$/), executionId: job.id,
+      taskId: task.id, revision: task.revision, updatedAt: job.updatedAt, confirmedStopped: true, evidence: '已在原设备确认停止' });
+  });
+
+  it('offers stop while the Agent is still launching', async () => {
+    const job = { id: 'starting', taskId: task.id, status: 'launching', deviceId: 'local', cwd: '/repo', title: '任务', prompt: '检查', createdAt: task.createdAt, updatedAt: task.updatedAt };
+    const request = setup(['work.execute'], { ...snapshot, executions: [job] });
+    await userEvent.setup().click(await screen.findByRole('button', { name: '停止执行' }));
+    const posts = request.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(posts).toHaveLength(1);
+    expect(JSON.parse(posts[0]![1].body)).toEqual({ action: 'stop', executionId: job.id });
+  });
+
   it('explains a legacy Agent authentication error while preserving its unknown status and avoiding resubmission', async () => {
     const data = { ...snapshot, tasks: [{ ...task, status: 'error' }], executions: [{ id: 'auth-job', taskId: 'task-1', agent: 'codex', status: 'unknown', message: 'Authentication required', contextVersion: 3, deviceId: 'remote', cwd: '/repo', title: '群聊 Agent', prompt: '讨论', createdAt: task.createdAt, updatedAt: task.updatedAt }] };
     const fetchMock = setup(['work.execute'], data);
@@ -87,7 +116,8 @@ describe('TaskPage', () => {
     setup(['work.execute'], { ...snapshot, tasks: [{ ...task, status: 'error', sessionIds: ['claude-session'] }], sessions: [{ id: 'claude-session', source: 'agentExecution', agent: 'claude', agentLabel: 'Agent 1', title: '群聊', deviceId: 'remote', cwd: '/repo', status: 'unknown', updatedAt: task.updatedAt }], executions: [{ id: 'claude-job', taskId: task.id, agent: 'claude', agentLabel: 'Agent 1', protocol: 'acp', status: 'unknown', message: 'Authentication required', contextVersion: 3, deviceId: 'remote', cwd: '/repo', title: '群聊', prompt: '讨论', createdAt: task.createdAt, updatedAt: task.updatedAt }] });
     expect(await screen.findByText(/目标设备上的 Claude Code 需要认证/)).toBeTruthy();
     expect(screen.getAllByText(/Agent 1（Claude Code）/)).toHaveLength(2);
-    expect(screen.getByRole('button', { name: '核对执行结果' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '人工核对' })).toBeNull();
+    expect(screen.getByText(/请联系管理员/)).toBeTruthy();
   });
 
   it('submits one explicit response to a waiting Agent request', async () => {

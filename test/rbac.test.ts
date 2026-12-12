@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
@@ -9,6 +10,68 @@ import { rawDatabase, hashToken, openDatabase } from '../scripts/testing/databas
 
 const setupToken = 'setup-token-'.repeat(4);
 const password = 'correct-member-password';
+
+test('only an approver in the owning space can close an externally verified ACP unknown, once and without dispatch', async t => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), 'workflow-resolution-'));
+  const app = createApp({ rootDir, environment: { LOCAL_EXECUTION_ENABLED: 'false' } });
+  const db = openDatabase(app.databaseKey), sql = rawDatabase(app.databaseKey);
+  t.after(async () => { await app.close(); sql.close(); db.close(); await rm(rootDir, { recursive: true, force: true }); });
+  await db.createUser('default', { username: 'owner', password }, { bootstrap: true });
+  const owner = await db.login('default', 'owner', password);
+  const principal = db.authenticateSession(owner.token)!;
+  await db.createUser('default', { username: 'operator', password, role: 'operator' }, { actor: principal.user });
+  const operator = await db.login('default', 'operator', password);
+  const other = await db.registerPersonal({ username: 'other', password });
+  const jobId = randomUUID(), taskId = randomUUID(), updatedAt = new Date().toISOString();
+  db.mutateTaskCenter('default', data => {
+    data.tasks.push({ id: taskId, title: '核对任务', status: 'error', revision: 3, contextVersion: 1, createdAt: updatedAt, updatedAt, sessionIds: [], events: [] });
+    data.sessions.push({ id: 'd'.repeat(64), source: 'conversation', status: 'preparing', taskId, deviceId: 'local', agent: 'claude',
+      pendingMessage: '待发指令', pendingRequestId: randomUUID(), title: '交接', cwd: rootDir, updatedAt });
+    (data.executions ||= []).push({ id: jobId, taskId, agent: 'claude', protocol: 'acp', status: 'unknown', sessionId: 'original',
+      cwd: rootDir, contextVersion: 1, title: '核对任务', prompt: '一次指令', message: '连接中断', deviceId: 'local', createdAt: updatedAt, updatedAt });
+  });
+  app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening');
+  const address = app.server.address();
+  assert.ok(address && typeof address === 'object');
+  const base = `http://127.0.0.1:${address.port}`;
+  const body = { taskId, executionId: jobId, revision: 3, updatedAt, requestId: randomUUID(), confirmedStopped: true, evidence: '已核对设备原会话，该轮已停止' };
+  const send = async (token: string, changes = {}) => {
+    const res = await fetch(base + '/api/task-center/resolve-unknown', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, ...changes }) });
+    await res.json(); return res.status;
+  };
+  assert.equal(await send('invalid'), 401);
+  assert.equal(await send(other.token), 404);
+  assert.equal(await send(operator.token), 403);
+  assert.equal(await send(owner.token, { evidence: ' ' }), 400);
+  assert.equal(await send(owner.token, { confirmedStopped: false }), 400);
+  assert.equal(await send(owner.token, { revision: 2 }), 409);
+  assert.equal(await send(owner.token, { updatedAt: new Date(0).toISOString() }), 409);
+  const warnings = t.mock.method(console, 'error', () => {});
+  sql.prepare("ALTER TABLE audit_events ADD CONSTRAINT test_audit_failure CHECK (action NOT IN ('execution.resolved', 'api.request')) NOT VALID").run();
+  assert.equal(await send(owner.token), 500);
+  assert.equal(db.readTaskCenter('default').executions[0].status, 'unknown', 'failure of the mandatory audit rolls back the state');
+  assert.equal((await fetch(base + '/api/health')).status, 200);
+  assert.ok(warnings.mock.callCount() > 0);
+  assert.doesNotMatch(JSON.stringify(warnings.mock.calls[0]?.arguments), /test_audit_failure|已核对设备/);
+  sql.prepare('ALTER TABLE audit_events DROP CONSTRAINT test_audit_failure').run();
+  assert.deepEqual(await Promise.all([send(owner.token), send(owner.token)]), [200, 200]);
+  assert.equal(await send(owner.token, { evidence: '变更后的说明' }), 409);
+  assert.equal(await send(owner.token, { requestId: randomUUID() }), 409);
+  const state = db.readTaskCenter('default');
+  assert.equal(state.executions.length, 1);
+  assert.equal(state.executions[0].status, 'interrupted');
+  assert.equal(state.executions[0].sessionId, 'original');
+  const draft = state.sessions.find(item => item.source === 'conversation')!;
+  assert.equal(draft.pendingMessage, '待发指令');
+  assert.equal(draft.status, 'error');
+  assert.match(draft.preparationError || '', /未发送/);
+  assert.equal(state.tasks[0].revision, 4);
+  assert.equal(state.tasks[0].status, 'ready');
+  assert.ok(!JSON.stringify(state).includes(body.evidence));
+  const events = db.listAudit('default').filter(event => event.action === 'execution.resolved');
+  assert.equal(events.length, 1);
+  assert.match(JSON.stringify(events), /已核对设备原会话/);
+});
 interface ApiUser { id: string; role: string; password_hash?: string; username?: string }
 interface AuditEvent { action: string; actorName?: string }
 interface ApiData {

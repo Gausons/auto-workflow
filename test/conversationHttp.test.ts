@@ -7,10 +7,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createApp } from '../scripts/testing/database.js';
-import { openDatabase } from '../scripts/testing/database.js';
 import { freezeSnapshot } from '@auto-workflow/context-engine';
 import { detachSnapshot } from '@auto-workflow/context-engine/detached-bundle';
-import type { Device, Execution } from '../shared/taskTypes.js';
+import type { Execution } from '../shared/taskTypes.js';
 
 interface ApiData {
   token?: string; sessions?: Array<{ id: string }>; sessionId?: string; execution?: Execution | null;
@@ -88,40 +87,44 @@ test('authenticated HTTP and real ACP subprocess support new conversation, two t
   assert.equal((await fetch(base + objectRoute, { headers: { Authorization: `Bearer ${viewer}` } })).status, 403);
   assert.equal((await fetch(base + objectRoute, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/octet-stream' }, body: Buffer.from('raw bytes') })).status, 404);
 
-  const ownerId = (ownerLogin.user as { id?: string } | undefined)?.id;
-  assert.ok(ownerId);
-  const executionId = randomUUID(), at = new Date().toISOString();
-  const database = openDatabase(app.databaseKey);
-  try {
-    database.mutateTaskCenter('default', state => {
-      state.devices.push(...(['A', 'B'] as const).map(deviceId => ({ id: deviceId, name: deviceId, owner: ownerId, agents: ['codex'], lastSeen: at, transport: 'connector' as const } satisfies Device)));
-      state.executions.push({ id: executionId, conversationId: id, taskId: String(created.data.taskId), contextVersion: 1, contextId: randomUUID(),
-        contextSourceDeviceId: 'A', deviceId: 'B', cwd: root, title: 'binary transfer', prompt: '', userMessage: '继续',
-        remoteContext: { sourceNativeId: 'native-a', sourceAgent: 'codex', sourceDeviceId: 'A', sourceSessionId: 'source-ref', sourceFreezeId: id, contextDigest: '' },
-        status: 'queued', createdAt: at, updatedAt: at } as Execution);
-    });
-  } finally { database.close(); }
+  for (const deviceId of ['A', 'B']) {
+    const beat = await req('/api/task-center', 'POST', {
+      action: 'heartbeat', deviceId, name: deviceId, agents: ['codex'],
+      codexProjects: [{ id: 'p', name: '项目', agent: 'codex', cwd: root }],
+      sessions: deviceId === 'A' ? [{ nativeId: 'native-a', agent: 'codex', title: '带图片的远端会话', cwd: root }] : []
+    }, token);
+    assert.equal(beat.status, 200);
+  }
+  const source = (await req('/api/agent-sessions?deviceId=A', 'GET', undefined, token)).data.sessions?.[0]?.id;
+  assert.ok(source);
+  const transfer = await req(`/api/sessions/${source}/continue-as-new`, 'POST', {
+    requestId: randomUUID(), targetAgent: 'codex', deviceId: 'B', cwd: root, message: '继续'
+  }, token);
+  assert.equal(transfer.status, 202);
+  const executionId = (await req(`/api/agent-sessions/${transfer.data.sessionId}/continue`, 'GET', undefined, token)).data.execution?.id;
+  assert.ok(executionId);
   const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
-  const snapshot = freezeSnapshot([{ role: 'user', text: `data:image/png;base64,${image.toString('base64')}`, source: 'source-ref' }], ['source-ref']);
+  const snapshot = freezeSnapshot([{ role: 'user', text: `data:image/png;base64,${image.toString('base64')}`, source }], [source]);
   const detached = detachSnapshot(snapshot), object = detached.objects[0]!;
   const probeBody = { executionId, deviceId: 'A', probe: detached.manifest };
-  const transferRoute = `/api/conversations/${id}/transfer`;
+  const transferRoute = `/api/conversations/${transfer.data.sessionId}/transfer`;
+  assert.equal((await req(`/api/conversations/${id}/transfer`, 'POST', probeBody, token)).status, 404);
   assert.equal((await req(transferRoute, 'POST', probeBody)).status, 401);
   assert.equal((await req(transferRoute, 'POST', probeBody, viewer)).status, 403);
   assert.equal((await req(transferRoute, 'POST', { ...probeBody, deviceId: 'B' }, token)).status, 403);
   assert.equal((await req(transferRoute, 'POST', { ...probeBody, probe: { schemaVersion: 3 } }, token)).status, 400);
   const initialProbe = await req(transferRoute, 'POST', probeBody, token);
   assert.equal(initialProbe.status, 200); assert.deepEqual(initialProbe.data.missingObjects, [object.digest]);
-  const objectUrl = `/api/conversations/${id}/transfer/objects/${object.digest}?executionId=${executionId}&deviceId=A&mimeType=image%2Fpng`;
+  const objectUrl = `${transferRoute}/objects/${object.digest}?executionId=${executionId}&deviceId=A&mimeType=image%2Fpng`;
   const upload = await fetch(base + objectUrl, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/octet-stream' }, body: Buffer.from(object.data) });
   assert.equal(upload.status, 200, await upload.text());
   const completedProbe = await req(transferRoute, 'POST', probeBody, token);
   assert.equal(completedProbe.status, 200); assert.deepEqual(completedProbe.data.missingObjects, []);
   const accepted = await req(transferRoute, 'POST', { executionId, deviceId: 'A', manifest: detached.manifest }, token);
   assert.equal(accepted.status, 200, JSON.stringify(accepted.data));
-  const received = await req(`/api/conversations/${id}/transfer?executionId=${executionId}&deviceId=B&format=manifest-v3`, 'GET', undefined, token);
+  const received = await req(`${transferRoute}?executionId=${executionId}&deviceId=B&format=manifest-v3`, 'GET', undefined, token);
   assert.equal(received.status, 200); assert.equal((received.data.manifest as { manifestDigest: string }).manifestDigest, detached.manifest.manifestDigest);
-  const download = await fetch(base + `/api/conversations/${id}/transfer/objects/${object.digest}?executionId=${executionId}&deviceId=B`, { headers: { Authorization: `Bearer ${token}` } });
+  const download = await fetch(base + `${transferRoute}/objects/${object.digest}?executionId=${executionId}&deviceId=B`, { headers: { Authorization: `Bearer ${token}` } });
   assert.equal(download.status, 200); assert.deepEqual(Buffer.from(await download.arrayBuffer()), image);
 });
 

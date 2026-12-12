@@ -197,6 +197,57 @@ test('stop and approval remain available while a native directory picker is wait
   } finally { release(f.root); await busy; }
 });
 
+test('oversized failure messages preserve the full journal without blocking other work across restarts', async t => {
+  const f = await fixture(t);
+  const first = await f.service.continueHistory(f.session.id, { requestId: randomUUID(), message: '第一轮' });
+  const worker = f.worker();
+  await worker.sync();
+  const message = '失败原因' + 'x'.repeat(3000) + '尾部';
+  f.update({ ...f.started[0]!, threadId: f.nativeId, status: 'failed', message });
+  await worker.sync();
+  const saved = f.db.readTaskCenter('default').executions[0]!;
+  assert.equal(saved.status, 'failed');
+  assert.ok(saved.message && saved.message.length <= 2000);
+  assert.match(saved.message, /失败原因.*截断.*尾部/s);
+  const journal = JSON.parse(await readFile(path.join(f.root, 'journal', first.executionId + '.json'), 'utf8')) as Report;
+  assert.equal(journal.message, message);
+  await f.service.continueHistory(f.session.id, { requestId: randomUUID(), message: '第二轮' });
+  worker.close();
+  const restarted = f.worker();
+  await restarted.sync(); await restarted.sync();
+  assert.deepEqual(f.started.map(job => job.prompt), ['第一轮', '第二轮']);
+});
+
+test('one rejected report does not prevent unrelated jobs, and a new report can repair it', async t => {
+  const f = await fixture(t);
+  const worker = f.worker(), id = randomUUID();
+  const request = worker.request;
+  let rejected = 0, recovered = 0;
+  const warnings = t.mock.method(console, 'warn', () => {});
+  worker.request = (method, body, endpoint) => {
+    if (method === 'POST' && (body as { executionId: string }).executionId === id) {
+      if ((body as { report: Report }).report.message === 'corrected') { recovered++; return {}; }
+      rejected++; throw Object.assign(new Error('bad report'), { status: 400 });
+    }
+    return request(method, body, endpoint);
+  };
+  worker.update({ id, deviceId: 'remote', status: 'failed', message: 'invalid' });
+  await f.service.continueHistory(f.session.id, { requestId: randomUUID(), message: '正常消息' });
+  await worker.sync(); await worker.sync();
+  assert.equal(f.started.length, 1);
+  assert.equal(rejected, 1);
+  assert.match(JSON.stringify(warnings.mock.calls[0]?.arguments), /400/);
+  worker.update({ id, deviceId: 'remote', status: 'failed', message: 'corrected' });
+  await worker.flush();
+  assert.equal(recovered, 1);
+  for (const status of [401, 403, 503]) {
+    worker.request = () => { throw Object.assign(new Error('unavailable'), { status }); };
+    worker.update({ id, status: 'unknown' });
+    await assert.rejects(worker.flush(), { status });
+    assert.ok(worker.pending.has(id));
+  }
+});
+
 test('feedback never overtakes a newer output that is still being journaled', { timeout: 10_000 }, async t => {
   const f = await fixture(t);
   await f.service.continueHistory(f.session.id, { requestId: randomUUID(), message: '继续' });

@@ -42,11 +42,11 @@ function SafeMarkdown({ content, className = '' }: { content: string; className?
   return <section ref={host} className={`history-markdown ${className}`} />;
 }
 
-function Overlay({ title, children, onClose, onSubmit, busy, error, submitLabel = '确认' }: { title: string; children: ReactNode; onClose(): void; onSubmit?: (form: FormData) => void; busy: boolean; error: string; submitLabel?: string }) {
+function Overlay({ title, children, onClose, onSubmit, busy, error, submitLabel = '确认', submitDisabled }: { title: string; children: ReactNode; onClose(): void; onSubmit?: (form: FormData) => void; busy: boolean; error: string; submitLabel?: string; submitDisabled?: boolean }) {
   return <div className={overlayStyles.backdrop} onMouseDown={event => { if (event.target === event.currentTarget && !busy) onClose(); }}><div className={`tc-dialog ${overlayStyles.panel}`} role="dialog" aria-modal="true" aria-label={title} onKeyDown={event => { if (event.key === 'Escape' && !busy) onClose(); }}>
     <form onSubmit={event => { event.preventDefault(); onSubmit?.(new FormData(event.currentTarget)); }}><header className="tc-actions"><h2>{title}</h2><button className="button secondary" type="button" disabled={busy} onClick={onClose}>关闭</button></header>{children}
       {error && <p role="alert" className="tc-form-error">{error}</p>}
-      {onSubmit && <footer><button className="button primary" type="submit" disabled={busy}>{submitLabel}</button></footer>}
+      {onSubmit && <footer><button className="button primary" type="submit" disabled={busy || submitDisabled}>{submitLabel}</button></footer>}
     </form>
   </div></div>;
 }
@@ -56,7 +56,33 @@ function packetText(handoff: Handoff, data: TaskCenterData) {
   return [`# ${packet.title}`, `目标：${data.devices.find(device => device.id === handoff.deviceId)?.name} / ${handoff.agent}`, `上下文版本：${packet.contextVersion}`, handoff.targetSessionId ? `目标会话：${data.sessions.find(session => session.id === handoff.targetSessionId)?.nativeId || handoff.targetSessionId}` : '', taskContent(packet), `## 下一位 Agent 的指令\n${packet.instruction}`, '## 来源', ...packet.sources.map(source => `${source.title} · ${source.agent} · ${source.nativeId}\n${source.cwd}\n${source.excerpt || '仅包含来源索引，可回到工作台查看原始记录。'}`), packet.limitations].join('\n\n');
 }
 
-function ExecutionCard({ job, canEdit, open, act, busy }: { job: Execution; canEdit: boolean; open(dialog: Dialog): void; act(action: string, id: string): void; busy: boolean }) {
+function ResolveAcpRun({ job, revision, onClose }: { job: Execution; revision: number; onClose(): void }) {
+  const query = useQueryClient();
+  const [snapshot] = useState(() => ({ executionId: job.id, taskId: job.taskId, revision, updatedAt: job.updatedAt, requestId: crypto.randomUUID() }));
+  const [confirmed, setConfirmed] = useState(false);
+  const [evidence, setEvidence] = useState('');
+  const stale = snapshot.revision !== revision || snapshot.updatedAt !== job.updatedAt || snapshot.executionId !== job.id;
+  const resolution = useMutation({
+    retry: false,
+    mutationFn: () => apiRequest('/api/task-center/resolve-unknown', {
+      method: 'POST', body: JSON.stringify({ ...snapshot, confirmedStopped: confirmed, evidence: evidence.trim() })
+    }),
+    onSuccess: onClose,
+    onSettled: () => { void query.invalidateQueries({ queryKey: ['task-center', 'snapshot'] }); }
+  });
+  return <Overlay title="人工核对 ACP 执行" onClose={onClose} busy={resolution.isPending} submitLabel="按中断处理"
+    submitDisabled={stale || !confirmed || !evidence.trim()}
+    error={stale ? '执行或任务已变化，请关闭后重新核对' : resolution.error ? errorMessage(resolution.error) : ''}
+    onSubmit={() => { if (!stale && confirmed && evidence.trim() && !resolution.isPending) resolution.mutate(); }}>
+    <p>请在原设备检查 Agent 会话和工作目录。确认已停止后才能解除阻塞。此操作不会重新发送指令，也不会把结果标为成功。</p>
+    <p className="tc-meta">{job.deviceId} · {job.sessionId || job.resumeSessionId || '未取得会话 ID'} · {job.cwd}</p>
+    <label>核对依据<textarea required maxLength={2000} value={evidence} onChange={event => setEvidence(event.target.value)} placeholder="记录核对过程，不要填写密码或令牌" /></label>
+    <label><input type="checkbox" required checked={confirmed} onChange={event => setConfirmed(event.target.checked)} />我已确认原执行已停止</label>
+  </Overlay>;
+}
+
+function ExecutionCard({ job, revision, canApprove, canEdit, open, act, busy }: { job: Execution; revision: number; canApprove: boolean; canEdit: boolean; open(dialog: Dialog): void; act(action: string, id: string): void; busy: boolean }) {
+  const [resolving, setResolving] = useState(false);
   const codexThreadId = job.threadId || (job.agent === 'codex' ? job.sessionId : null);
   const releaseLabels: Record<string, string> = { releasing: '正在释放网页连接…', released: '网页连接已释放', failed: '会话释放失败，请检查服务进程' };
   return <article className="tc-execution" data-status={job.status}><div className="tc-actions"><strong>{executionLabels[job.status] || job.status}</strong><span className="tc-meta">{time(job.createdAt)}</span></div>
@@ -66,8 +92,12 @@ function ExecutionCard({ job, canEdit, open, act, busy }: { job: Execution; canE
       <p className="tc-meta">{agentDisplayName(job.agent, job.agentLabel)} · {String(job.protocol || 'legacy').toUpperCase()} · {job.model || '默认模型'} · {job.reasoningEffort || '默认思考强度'} · {job.cwd} · 上下文 v{job.contextVersion}</p>
     </details><div className="tc-actions">{codexThreadId && job.deviceId === 'local' && <a className="button secondary" href={`codex://threads/${encodeURIComponent(codexThreadId)}`}>在 Codex 中打开 ↗</a>}
       {canEdit && job.status === 'waiting' && job.request && <button className="button primary" type="button" onClick={() => open({ kind: 'respond', id: job.id })}>处理 Agent 请求</button>}
-      {canEdit && ['queued', 'running', 'waiting'].includes(job.status) && <button className="button secondary" type="button" disabled={busy} onClick={() => act('stop', job.id)}>{job.status === 'queued' ? '取消等待' : '停止执行'}</button>}
-      {canEdit && job.status === 'unknown' && <button className="button secondary" type="button" disabled={busy} onClick={() => act('reconcile', job.id)}>核对执行结果</button>}
+      {canEdit && ['queued', 'launching', 'running', 'waiting'].includes(job.status) && <button className="button secondary" type="button" disabled={busy} onClick={() => act('stop', job.id)}>{job.status === 'queued' ? '取消等待' : '停止执行'}</button>}
+      {canEdit && job.status === 'unknown' && job.protocol !== 'acp' && <button className="button secondary" type="button" disabled={busy} onClick={() => act('reconcile', job.id)}>核对执行结果</button>}
+      {canEdit && job.status === 'unknown' && job.protocol === 'acp' && (canApprove
+        ? <><button className="button secondary" type="button" disabled={busy} onClick={() => setResolving(true)}>人工核对</button>
+          {resolving && <ResolveAcpRun job={job} revision={revision} onClose={() => setResolving(false)} />}</>
+        : <span className="tc-meta">请联系管理员核对原设备上的 ACP 执行</span>)}
     </div>{job.output && <SafeMarkdown content={job.output} className="tc-execution-result" />}</article>;
 }
 
@@ -113,6 +143,7 @@ export function TaskPage() {
     if (mobileDetail && window.matchMedia?.('(max-width: 800px)').matches) detailHeading.current?.focus();
   }, [task?.id, mobileDetail]);
   const canEdit = identity.data?.permissions.includes('work.execute') === true;
+  const canApprove = identity.data?.permissions.includes('work.approve') === true;
   const mutate = useMutation({ retry: false, mutationFn: ({ path, body }: { path: string; body: Record<string, unknown> }) => apiRequest<{ taskId?: string }>(path, { method: 'POST', body: JSON.stringify(body) }), onSuccess: (result, variables) => { if (result.taskId) setSelected(result.taskId); if (variables.path === '/api/task-center/execute') setNotice('已提交 Agent，执行状态将自动更新'); setDialog(null); setError(''); void queryClient.invalidateQueries({ queryKey: ['task-center', 'snapshot'] }); }, onError: failure => { setError(errorMessage(failure)); void queryClient.invalidateQueries({ queryKey: ['task-center', 'snapshot'] }); } });
   const send = (body: Record<string, unknown>, path = '/api/task-center') => { if (!mutate.isPending) mutate.mutate({ path, body }); };
   const open = (value: Dialog) => { setError(''); setDialog(value); };
@@ -145,7 +176,7 @@ export function TaskPage() {
             <details className={styles.context} key={`context:${task.id}`} open={timeline.length === 0}><summary>任务上下文<span>查看目标与约束</span></summary><SafeMarkdown content={taskContent(task)} className="tc-task-content" /></details>
             <div className={styles.timelineHeading}><h3>活动记录<span>{timeline.length}</span></h3>{canEdit && <a href="#inbox">关联历史会话 <span aria-hidden="true">↗</span></a>}</div>
             {timeline.length === 0 && <div className={styles.timelineEmpty}><p>准备好后，开始第一轮工作</p><span>Agent 的会话、执行结果和交接记录会显示在这里。</span></div>}
-            <div className={`tc-timeline ${styles.timeline}`}>{timeline.map(item => <article className="tc-timeline-item" key={`${task.id}:${item.kind}:${item.id}`}><time className="tc-meta">{time(item.at)}</time>{item.kind === 'session' ? <><SessionItem session={item.value as Session} data={data} canEdit={canEdit} open={open} />{item.jobs.filter(job => job.status !== 'completed').map(job => <ExecutionCard key={job.id} job={job as Execution} canEdit={canEdit} open={open} act={act} busy={mutate.isPending} />)}</> : item.kind === 'execution' ? <ExecutionCard job={item.value as Execution} canEdit={canEdit} open={open} act={act} busy={mutate.isPending} /> : <HandoffCard handoff={item.value as Handoff} data={data} canEdit={canEdit} open={open} send={send} busy={mutate.isPending} />}</article>)}</div>
+            <div className={`tc-timeline ${styles.timeline}`}>{timeline.map(item => <article className="tc-timeline-item" key={`${task.id}:${item.kind}:${item.id}`}><time className="tc-meta">{time(item.at)}</time>{item.kind === 'session' ? <><SessionItem session={item.value as Session} data={data} canEdit={canEdit} open={open} />{item.jobs.filter(job => job.status !== 'completed').map(job => <ExecutionCard revision={task.revision} canApprove={canApprove} key={job.id} job={job as Execution} canEdit={canEdit} open={open} act={act} busy={mutate.isPending} />)}</> : item.kind === 'execution' ? <ExecutionCard revision={task.revision} canApprove={canApprove} job={item.value as Execution} canEdit={canEdit} open={open} act={act} busy={mutate.isPending} /> : <HandoffCard handoff={item.value as Handoff} data={data} canEdit={canEdit} open={open} send={send} busy={mutate.isPending} />}</article>)}</div>
           </div></div>
           <footer className={styles.footer}>
             <div className={styles.footerHint}><i className={styles.dot} data-status={task.status} aria-hidden="true" /><span>{waiting ? 'Agent 正在等待你的回复' : activeJob ? '执行状态自动更新' : task.status === 'completed' ? '任务已完成' : '准备好继续推进了吗？'}</span></div>

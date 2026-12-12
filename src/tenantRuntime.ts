@@ -16,6 +16,7 @@ import { createSessionDelivery } from './sessionDelivery/index.ts';
 import { createAgentHistory } from './agentHistory/index.js';
 import { createTaskCenter } from './taskCenter.js';
 import { createCodexExecution } from './codexExecution.js';
+import { resolveUnknownExecution } from './executionResolution.js';
 import { createRemoteGit } from './remoteGit.js';
 import { createHistoryImages } from './historyImages.js';
 import { createGroupChats } from './groupChats.js';
@@ -292,6 +293,10 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
     }
     if (url.pathname === '/api/task-center/codex') { sendJson(res, 200, await codexExecution.targets({ visibleOnly: true })); return; }
     if (url.pathname === '/api/task-center/execute') { sendJson(res, 202, await codexExecution.execute(await readJson(req, 15_000_000), requestIdentity.getStore()!.user)); return; }
+    if (url.pathname === '/api/task-center/resolve-unknown' && req.method === 'POST') {
+      const input = await readJson(req, 16_000);
+      sendJson(res, 200, resolveUnknownExecution(database, tenant.id, requestIdentity.getStore()!.user.id, input)); return;
+    }
     if (url.pathname === '/api/task-center/execution-action') {
       const input = await readDeviceCommand(8_000_000), actor = requestIdentity.getStore()!.user;
       const target = connectorActionAllowed(url.pathname, input.action) ? workFor(input.action === 'report' ? 'report' : 'execution', input.executionId, actor) : { services: deviceServices, actor };

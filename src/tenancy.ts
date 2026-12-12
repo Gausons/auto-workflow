@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import type { Tenant } from './database.js';
 import type { Environment } from './issueSources/types.js';
-import { localExecutionEnabled } from './localExecution.js';
+import { localExecutionEnabled, systemEnvironmentKeys } from './localExecution.js';
 
 interface TenantDatabase {
   getTenant(id: string): Tenant | undefined;
@@ -36,7 +36,7 @@ export function provisionDefaultTenant(database: TenantDatabase, rootDir: string
 export function tenantEnvironment(tenant: Pick<Tenant, 'id'>, rootDir: string, environment: Environment): Environment {
   // Explicit allowlist for OS tooling. Never pass server or other tenants' credentials to a child process.
   const result: Environment = {};
-  for (const key of ['PATH', 'HOME', 'USER', 'SHELL', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'SYSTEMROOT']) {
+  for (const key of systemEnvironmentKeys) {
     if (environment[key] !== undefined) result[key] = environment[key];
   }
   const prefix = /^(ISSUE_|JIRA_|CODEX_|CLAUDE_|ACP_|IDE_|OPENAI_|ANTHROPIC_|AI_|ENABLE_|POLL_|VECTOR_SEARCH_)/;

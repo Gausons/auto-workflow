@@ -19,8 +19,13 @@ export function createStaticHandler(projectDir: string) {
       return;
     }
     if (isWebPagePath(url.pathname) && ['GET', 'HEAD'].includes(req.method || '')) {
-      const template = await readFile(path.join(projectDir, 'public', 'index.html'), 'utf8');
-      const assets = await webEntryAssets(projectDir);
+      const entry = await Promise.all([readFile(path.join(projectDir, 'public', 'index.html'), 'utf8'), webEntryAssets(projectDir)]).catch(() => null);
+      if (!entry) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Retry-After', '2');
+        return sendJson(res, 503, { error: 'web_unavailable', message: '前端资源暂不可用，请稍后刷新' });
+      }
+      const [template, assets] = entry;
       const content = template.replace('/__WEB_ENTRY__', `/${assets.script}`).replace('<!--__WEB_STYLES__-->', assets.styles.map(file => `<link rel="stylesheet" href="/${file}" />`).join('\n    '));
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
       res.end(req.method === 'HEAD' ? undefined : content);

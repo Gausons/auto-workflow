@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { realpath, stat } from 'node:fs/promises';
+import { resolveLocalDirectory } from './localExecution.js';
 import type { GroupChatMessage, GroupChatParticipant, GroupChatRoom } from '../shared/groupChatTypes.js';
 import type { AgentProject, Execution, TaskCenterData } from '../shared/taskTypes.js';
 import { insideRemoteDirectory } from './remoteDirectory.js';
@@ -79,10 +79,7 @@ export function createGroupChats({ database, tenantId, execution }: { database: 
       const selection = read().directoryRequests?.find(item => item.id === participant.directoryRequestId);
       if (!selection || selection.status !== 'completed' || selection.requestedBy !== actorId || selection.deviceId !== participant.deviceId || selection.projectId !== participant.projectId || selection.cwd !== cwd) throw httpError(403, '请在目标设备使用“选择目录”确认此工作目录');
     }
-    if (participant.deviceId === 'local') {
-      try { cwd = await realpath(cwd); if (!(await stat(cwd)).isDirectory()) throw new Error(); }
-      catch { throw httpError(409, 'Agent 工作目录不可用'); }
-    }
+    if (participant.deviceId === 'local') cwd = resolveLocalDirectory(project.cwd, cwd, 409);
     return { ...project, cwd };
   }
   const service = {
@@ -158,12 +155,17 @@ export function createGroupChats({ database, tenantId, execution }: { database: 
       const executionId = database.mutateTaskCenter(tenantId, data => {
         const room = findRoom(data, id);
         if (input.roundId !== undefined && input.roundId !== room.round?.id) throw httpError(409, '讨论轮次已变化，请刷新后重试');
-        if (room.round?.status === 'stopped') return room.messages.find(message => message.roundId === room.round?.id && message.executionId && active.has((data.executions || []).find(job => job.id === message.executionId)?.status || ''))?.executionId;
-        if (input.roundId === undefined && room.revision !== input.revision) throw httpError(409, '聊天室已更新，请刷新后重试');
+        if (room.round?.status !== 'stopped' && input.roundId === undefined && room.revision !== input.revision) throw httpError(409, '聊天室已更新，请刷新后重试');
         if (!room.round) return;
-        room.round.status = 'stopped'; room.revision++; room.updatedAt = now();
-        for (const message of room.messages.filter(item => item.roundId === room.round?.id && item.status === 'pending')) message.status = 'stopped';
-        return room.messages.find(message => message.roundId === room.round?.id && message.executionId && active.has((data.executions || []).find(job => job.id === message.executionId)?.status || ''))?.executionId;
+        if (room.round.status !== 'stopped') {
+          room.round.status = 'stopped'; room.revision++; room.updatedAt = now();
+          for (const message of room.messages.filter(item => item.roundId === room.round?.id && item.status === 'pending')) message.status = 'stopped';
+        }
+        return room.messages.find(message => {
+          if (message.roundId !== room.round?.id || !message.executionId) return false;
+          const job = data.executions?.find(item => item.id === message.executionId);
+          return job && job.status !== 'unknown' && active.has(job.status);
+        })?.executionId;
       });
       if (executionId) await execution.action({ action: 'stop', executionId }, actor);
       return { id };

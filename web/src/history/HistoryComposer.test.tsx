@@ -134,6 +134,15 @@ describe('HistoryComposer', () => {
     expect(writes[1]?.body).toEqual(writes[0]?.body);
   });
 
+  it('opens the correct task for an unknown ACP run without submitting another command', async () => {
+    const writes = setup({ execution: { id: 'acp-job', taskId: 'task-1', status: 'unknown', protocol: 'acp', prompt: '核对原会话' } });
+    const opened = vi.fn();
+    window.addEventListener('bugflow:open-task', opened, { once: true });
+    await userEvent.setup().click(await screen.findByRole('button', { name: '到任务中心人工核对' }));
+    expect(opened.mock.calls[0][0].detail.taskId).toBe('task-1');
+    expect(writes).toHaveLength(0);
+  });
+
   it('does not offer another send while an unknown execution awaits reconciliation', async () => {
     const writes = setup({ execution: { id: 'job-unknown', status: 'unknown', prompt: '之前的消息', message: '结果不确定' }, executions: [{ id: 'job-unknown', status: 'unknown', prompt: '之前的消息', message: '结果不确定' }] });
     const user = userEvent.setup();
@@ -153,6 +162,8 @@ describe('HistoryComposer', () => {
     expect(screen.getByRole('button', { name: /带上下文新开会话/ })).toHaveProperty('disabled', true);
     fireEvent.keyDown(screen.getByRole('textbox', { name: '发送消息' }), { key: 'Enter', ctrlKey: true });
     expect(writes).toHaveLength(0);
+    await user.click(screen.getByRole('button', { name: '停止' }));
+    expect(writes).toEqual([{ path: '/api/task-center/execution-action', body: { executionId: 'busy-job', action: 'stop' } }]);
   });
 
   it('shows configuration only in the new session mode and creates an empty session with its selected model', async () => {

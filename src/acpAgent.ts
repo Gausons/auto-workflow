@@ -10,6 +10,8 @@ import { httpError } from './rbac.js';
 import { resolveCodexExecutable } from './codexExecutable.js';
 import { agentAuthenticationMessage } from '../shared/agentAuthentication.js';
 import { codexProviderError } from './agentExecutionError.js';
+import { boundedOutput } from './executionOutput.js';
+import { acpEnvironmentKey } from './localExecution.js';
 import type { AgentProject, Execution, ExecutionStatus, PromptImageReference } from '../shared/taskTypes.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import type { Environment } from './issueSources/types.js';
@@ -45,7 +47,9 @@ interface ConnectionLike extends EventEmitter {
   configure(session: acp.NewSessionResponse, modelId?: string | null, reasoningEffort?: string | null): Promise<acp.SessionConfigOption[]>;
   catalog(session: acp.NewSessionResponse): Promise<Catalog>;
   closeSession(): Promise<void>;
+  preparePrompt?(text: string, images?: PromptImageReference[], markdownPath?: string): Promise<() => Promise<acp.PromptResponse>>;
   prompt(text: string, images?: PromptImageReference[], markdownPath?: string): Promise<acp.PromptResponse>;
+  capabilities?: acp.AgentCapabilities;
   supportsImages?(): boolean;
   respond(decision: string): void;
   cancel(): Promise<void>;
@@ -59,10 +63,6 @@ const executableNames: Record<string, string> = {
   codex: 'codex-acp',
   claude: 'claude-agent-acp'
 };
-
-function envName(agent: string, suffix: string) {
-  return `ACP_${agent.replace(/[^a-zA-Z0-9]/g, '_').toUpperCase()}_${suffix}`;
-}
 
 function parseArgs(value: unknown) {
   if (!value) return [];
@@ -78,10 +78,10 @@ function parseArgs(value: unknown) {
 /** Resolve an ACP stdio server without involving a shell. Every registered Agent
  * gets the same ACP-first policy; unknown Agents opt in with ACP_<AGENT>_EXECUTABLE. */
 export function resolveAcpLaunch(agent: string, environment: Environment = process.env): Launch | null {
-  if (environment.ACP_ENABLED === 'false' || environment[envName(agent, 'ENABLED')] === 'false') return null;
-  const command = String(environment[envName(agent, 'EXECUTABLE')] || executableNames[agent] || '').trim();
+  if (environment.ACP_ENABLED === 'false' || environment[acpEnvironmentKey(agent, 'ENABLED')] === 'false') return null;
+  const command = String(environment[acpEnvironmentKey(agent, 'EXECUTABLE')] || executableNames[agent] || '').trim();
   if (!command) return null;
-  return { command, args: parseArgs(environment[envName(agent, 'ARGS')]) };
+  return { command, args: parseArgs(environment[acpEnvironmentKey(agent, 'ARGS')]) };
 }
 
 export function configuredAcpAgents(environment: Environment = process.env) {
@@ -197,11 +197,13 @@ export class AcpAgentConnection extends EventEmitter {
   }
 
   async configure(session: acp.NewSessionResponse, modelId?: string | null, reasoningEffort?: string | null) {
+    if (!session.configOptions && (modelId || reasoningEffort)) throw new Error('Agent 未返回会话配置，无法确认所选模型或思考强度，已停止发送');
     let options = session.configOptions || [];
     const apply = async (category: string, aliases: string[], value?: string) => {
       if (!value) return;
       const option = options.find((item) => item.type === 'select' && (item.category === category || aliases.includes(item.id)));
       if (!option) throw new Error(`当前 Agent 不支持${category === 'model' ? '模型' : '思考强度'}选择`);
+      if (isSelectOption(option) && option.currentValue === value) return;
       if (!flatOptions(option).some((item) => item.value === value)) throw new Error(`${option.name} 不支持选项：${value}`);
       const response = await this.context!.request(acp.methods.agent.session.setConfigOption, { sessionId: this.sessionId!, configId: option.id, value });
       options = response.configOptions || options;
@@ -233,9 +235,9 @@ export class AcpAgentConnection extends EventEmitter {
 
   supportsImages() { return this.capabilities.promptCapabilities?.image === true; }
 
-  async prompt(text: string, images: PromptImageReference[] = [], markdownPath?: string) {
+  async preparePrompt(text: string, images: PromptImageReference[] = [], markdownPath?: string) {
     if (!this.sessionId) throw new Error('ACP 会话尚未创建');
-    this.promptStarted = true;
+    const sessionId = this.sessionId;
     const prompt: acp.ContentBlock[] = [{ type: 'text', text }];
     if (markdownPath) {
       if (!path.isAbsolute(markdownPath)) throw new Error('会话交接文件路径无效');
@@ -249,9 +251,16 @@ export class AcpAgentConnection extends EventEmitter {
       prompt.push({ type: 'text', text: `历史图片 ${image.id}（${image.mimeType}，SHA-256 ${image.sha256}）` });
       prompt.push({ type: 'image', data: bytes.toString('base64'), mimeType: image.mimeType });
     }
-    return this.context!.request(acp.methods.agent.session.prompt, {
-      sessionId: this.sessionId, prompt
-    });
+    return () => {
+      if (this.closed || this.sessionId !== sessionId) throw new Error('ACP 会话已失效');
+      this.promptStarted = true;
+      return this.context!.request(acp.methods.agent.session.prompt, { sessionId, prompt });
+    };
+  }
+
+  async prompt(text: string, images: PromptImageReference[] = [], markdownPath?: string) {
+    const send = await this.preparePrompt(text, images, markdownPath);
+    return send();
   }
 
   permission(params: acp.RequestPermissionRequest): Promise<acp.RequestPermissionResponse> {
@@ -303,11 +312,19 @@ export function acpProject(root: string, agent = 'codex', configuration: Partial
 
 const activeStatuses = new Set(['launching', 'running', 'waiting']);
 const now = () => new Date().toISOString();
+const maxIdleReloadable = 8;
+const idleReloadableMs = 15 * 60_000;
+interface LiveSession {
+  connection: ConnectionLike;
+  configOptions?: acp.SessionConfigOption[];
+  idleTimer?: NodeJS.Timeout;
+}
 
 /** ACP implementation of the task-center runner. One process is kept for each
  * active session so permissions and cancellation remain bidirectional. */
 export class AcpTaskRunner {
-  retained = new Map<string, ConnectionLike>();
+  retained = new Map<string, LiveSession>();
+  private preparing = new Map<string, () => void>();
   agent: string; environment: Environment; onUpdate: (job: Execution) => void;
   connectionFactory?: (options: { agent: string; launch: Launch; environment: Environment }) => unknown;
   desktopOpener: (sessionId: string) => Promise<unknown>; threadNamer: (sessionId: string, name: string) => Promise<unknown>;
@@ -320,7 +337,44 @@ export class AcpTaskRunner {
   } = {}) {
     this.agent = agent; this.environment = environment; this.onUpdate = onUpdate; this.connectionFactory = connectionFactory; this.desktopOpener = desktopOpener; this.threadNamer = threadNamer;
   }
-  publish(job: RunnerJob, patch: Partial<RunnerJob> & Record<string, unknown>) { Object.assign(job, patch, { updatedAt: now() }); this.onUpdate(structuredClone(job) as unknown as Execution); }
+  publish(job: RunnerJob, patch: Partial<RunnerJob> & Record<string, unknown>) {
+    Object.assign(job, patch, { updatedAt: now() });
+    // Retain just the receipt for duplicate start calls. Large prompts,
+    // assistant output and tool events already live in the execution record.
+    if (patch.status && !activeStatuses.has(patch.status)) {
+      const { id, status, sessionId, resumeSessionId, collaborationSessionNotCreated } = job;
+      this.jobs.set(id, { id, status, sessionId, resumeSessionId, collaborationSessionNotCreated });
+    }
+    this.onUpdate(structuredClone(job) as unknown as Execution);
+  }
+  private takeSession(id: string) {
+    const session = this.retained.get(id);
+    if (!session) return;
+    this.retained.delete(id);
+    clearTimeout(session.idleTimer);
+    if (!session.connection.closed) return session;
+  }
+  private retainSession(id: string, session: LiveSession) {
+    const { connection } = session;
+    if (connection.closed) return;
+    // An idle adapter may still notify configuration changes. Drop all listeners
+    // capturing the previous job, so late output cannot rewrite its final state.
+    connection.removeAllListeners('update');
+    connection.removeAllListeners('permission');
+    connection.removeAllListeners('disconnected');
+    connection.on('update', ({ update }: acp.SessionNotification) => {
+      if (update.sessionUpdate === 'config_option_update') session.configOptions = update.configOptions;
+    });
+    connection.once('disconnected', () => { if (this.retained.get(id) === session) this.takeSession(id); });
+    this.retained.set(id, session);
+    if (!connection.capabilities?.loadSession) return;
+    session.idleTimer = setTimeout(() => {
+      if (this.retained.get(id) === session) this.takeSession(id)?.connection.close();
+    }, idleReloadableMs);
+    session.idleTimer.unref();
+    const idle = [...this.retained].filter(([, item]) => item.connection.capabilities?.loadSession);
+    if (idle.length > maxIdleReloadable) this.takeSession(idle[0][0])?.connection.close();
+  }
   async projects(root: string) {
     const cwd = await realpath(root);
     if (this.available === undefined) {
@@ -351,13 +405,36 @@ export class AcpTaskRunner {
     const agent = job.agent || this.agent;
     const launch = resolveAcpLaunch(agent, this.environment);
     if (!launch) throw new Error('ACP Agent 未配置');
-    const retained = job.resumeSessionId ? this.retained.get(job.resumeSessionId) : null;
-    const connection = (retained && !retained.closed ? retained : this.connectionFactory
+    if (job.resumeSessionId && [...this.connections.keys()].some(id => {
+      const current = this.jobs.get(id);
+      return current.sessionId === job.resumeSessionId || current.resumeSessionId === job.resumeSessionId;
+    })) {
+      this.publish(job, { status: 'failed', message: '原 ACP 会话正在执行，请等待当前执行结束后再发送' });
+      return job;
+    }
+    const retained = job.resumeSessionId ? this.takeSession(job.resumeSessionId) : undefined;
+    const connection = retained?.connection ?? (this.connectionFactory
       ? this.connectionFactory({ agent: job.agent!, launch, environment: this.environment })
       : new AcpAgentConnection({ agent: job.agent!, launch, environment: this.environment })) as ConnectionLike;
+    const live: LiveSession = retained || { connection };
     this.connections.set(job.id, connection);
     connection.removeAllListeners("update"); connection.removeAllListeners("permission"); connection.removeAllListeners("disconnected");
-    let acceptingUpdates = false, creatingSession = false, promptDispatched = false, observedActivity = false;
+    const active = () => this.connections.get(job.id) === connection;
+    let creatingSession = false, stopRequested = false, promptDispatched = false, observedActivity = false;
+    const stopPreparation = () => {
+      if (!active()) return;
+      stopRequested = true;
+      // A session/new request may already have reached the adapter. Wait for
+      // its receipt before claiming the collaboration has no native session.
+      if (creatingSession) return;
+      this.preparing.delete(job.id);
+      this.connections.delete(job.id);
+      connection.close();
+      const beforeFirstSession = job.collaborationId && !job.sessionId && !job.resumeSessionId;
+      this.publish(job, { status: 'interrupted', request: null, ...(beforeFirstSession ? { collaborationSessionNotCreated: true } : {}),
+        message: '已取消执行准备，未向 Agent 发送指令' });
+    };
+    this.preparing.set(job.id, stopPreparation);
     const authenticationFailure = (error: unknown) => {
       const cause = asError(error);
       if (!authenticationRequired(cause)) return false;
@@ -368,61 +445,89 @@ export class AcpTaskRunner {
       return true;
     };
     connection.on('update', ({ update }: acp.SessionNotification) => {
-      if (!acceptingUpdates) return;
+      if (!active()) return;
+      if (update.sessionUpdate === 'config_option_update') live.configOptions = update.configOptions;
+      if (!promptDispatched) return;
       observedActivity = true;
       const value = textFromUpdate(update);
-      if (value) this.publish(job, { output: job.conversationId ? `${job.output || ''}${value}` : `${job.output || ''}${value}`.slice(-24000) });
+      if (value) {
+        const output = `${job.output || ''}${value}`;
+        this.publish(job, { output: job.conversationId ? output : boundedOutput(output) });
+      }
       if (job.conversationId && ['tool_call', 'tool_call_update'].includes(update?.sessionUpdate)) this.publish(job, { contextEvents: [...(job.contextEvents || []), update] });
     });
     connection.on('permission', (params: acp.RequestPermissionRequest) => {
+      if (!active()) return;
       observedActivity = true;
       this.publish(job, { status: 'waiting', request: { method: 'session/request_permission', params }, message: `${job.agentLabel || job.agent} 等待操作确认` });
     });
     connection.on('disconnected', () => {
-      if (activeStatuses.has(job.status || '')) this.publish(job, { status: 'unknown', request: null, message: 'ACP 连接中断；不会自动重复执行。' });
+      if (!active() || !activeStatuses.has(job.status || '')) return;
+      // A lost prompt response can settle after an operator has already checked
+      // the original execution. Never let it overwrite the unknown outcome.
+      if (promptDispatched) this.connections.delete(job.id);
+      this.publish(job, { status: 'unknown', request: null, message: 'ACP 连接中断；不会自动重复执行。' });
     });
     try {
       this.publish(job, { status: 'launching', message: `正在通过 ACP 创建 ${job.agentLabel || job.agent} 会话` });
-      if (connection !== retained || connection.closed) await connection.initialize();
+      if (!retained) await connection.initialize();
+      if (!active()) return job;
       creatingSession = !job.resumeSessionId;
       if (!job.cwd) throw new Error('ACP 工作目录未配置');
       const session: acp.NewSessionResponse = job.resumeSessionId
-        ? connection === retained && !connection.closed ? { sessionId: job.resumeSessionId } : await connection.loadSession(job.resumeSessionId, job.cwd)
+        ? retained ? { sessionId: job.resumeSessionId, configOptions: retained.configOptions } : await connection.loadSession(job.resumeSessionId, job.cwd)
         : await connection.newSession(job.cwd);
       creatingSession = false;
+      if (!active()) return job;
+      if (job.resumeSessionId && job.resumeSessionId !== session.sessionId) throw new Error('恢复返回的会话标识不一致，已停止发送');
       if (job.collaborationId) this.publish(job, { sessionId: session.sessionId });
-      await connection.configure(session, job.model, job.reasoningEffort);
-      this.publish(job, { sessionId: session.sessionId, status: 'running', message: `${job.agentLabel || job.agent} 正在通过 ACP 执行` });
+      if (stopRequested) { stopPreparation(); return job; }
+      live.configOptions = await connection.configure({ ...session, configOptions: session.configOptions ?? live.configOptions }, job.model, job.reasoningEffort);
+      if (!active()) return job;
       if (!job.resumeSessionId && job.agent === 'codex' && /^[a-f0-9-]{36}$/.test(session.sessionId)) {
         try { await this.threadNamer(session.sessionId, job.title || '未命名任务'); } catch { /* The session still works without a custom title. */ }
-        try { await this.desktopOpener(session.sessionId); this.publish(job, { desktopOpened: true }); }
-        catch { this.publish(job, { desktopOpened: false, desktopMessage: 'Codex 会话已创建，但无法自动在客户端打开。' }); }
+        if (!active()) return job;
+        try { await this.desktopOpener(session.sessionId); job.desktopOpened = true; }
+        catch { job.desktopOpened = false; job.desktopMessage = 'Codex 会话已创建，但无法自动在客户端打开。'; }
+        if (!active()) return job;
       }
-      acceptingUpdates = true; promptDispatched = true;
-      void connection.prompt(job.prompt!, job.promptImages, job.contextMarkdownPath).then((result) => {
+      // File checks may yield. The final cancellation check and protocol send
+      // must happen in the same turn, after all context files have been read.
+      const send = connection.preparePrompt
+        ? await connection.preparePrompt(job.prompt!, job.promptImages, job.contextMarkdownPath)
+        : () => connection.prompt(job.prompt!, job.promptImages, job.contextMarkdownPath);
+      if (!active()) return job;
+      this.publish(job, { sessionId: session.sessionId, status: 'running', message: `${job.agentLabel || job.agent} 正在通过 ACP 执行` });
+      if (!active()) return job;
+      this.preparing.delete(job.id);
+      promptDispatched = true;
+      void send().then((result) => {
+        if (!active()) return;
         const error = agent === 'codex' ? codexProviderError(job.output) : undefined;
         const status = error ? 'failed' : result.stopReason === 'end_turn' ? 'completed' : result.stopReason === 'cancelled' ? 'interrupted' : 'failed';
         this.publish(job, { status, request: null, ...(job.promptImages?.length ? { contextImageDelivery: connection.supportsImages?.() ? 'native' : 'file-reference' } : {}), message: error || (status === 'completed' ? 'ACP 本轮执行完成' : `ACP 执行结束：${result.stopReason}`) });
         this.connections.delete(job.id);
-        if (job.conversationId && status === 'completed') this.retained.set(session.sessionId, connection); else { this.retained.delete(session.sessionId); connection.close(); }
+        if (job.conversationId && status === 'completed') this.retainSession(session.sessionId, live);
+        else connection.close();
       }).catch((error: unknown) => {
+        if (!active()) return;
         if (!authenticationFailure(error)) this.publish(job, { status: 'unknown', request: null, message: asError(error).message });
-        this.retained.delete(session.sessionId); this.connections.delete(job.id); connection.close();
+        this.connections.delete(job.id); connection.close();
       });
     } catch (caught: unknown) {
+      if (!active()) return job;
+      this.preparing.delete(job.id);
       const error = asError(caught);
       if (authenticationFailure(error)) {
-        if (job.resumeSessionId) this.retained.delete(job.resumeSessionId);
         this.connections.delete(job.id); connection.close();
         return job;
       }
       this.connections.delete(job.id); connection.close();
-      if ((job.conversationId || job.collaborationId) && (creatingSession || promptDispatched)) {
+      if (promptDispatched || creatingSession && (job.conversationId || job.collaborationId || stopRequested)) {
         this.publish(job, { status: 'unknown', request: null, message: error.message });
         return job;
       }
       if (job.resumeSessionId) {
-        this.retained.delete(job.resumeSessionId);
         this.publish(job, { status: "failed", request: null, message: error.message });
         return job;
       }
@@ -449,12 +554,20 @@ export class AcpTaskRunner {
   async stop(id: string) {
     const connection = this.connections.get(id);
     if (!connection) throw httpError(409, 'ACP 会话当前未连接');
+    const cancelPreparation = this.preparing.get(id);
+    if (cancelPreparation) return cancelPreparation();
     await connection.cancel();
   }
   async reconcile() {
     throw httpError(409, 'ACP v1 不提供通用的已结束执行查询；请在 Agent 中核对会话');
   }
-  close() { for (const connection of new Set([...this.connections.values(), ...this.retained.values()])) connection.close(); this.connections.clear(); this.retained.clear(); }
+  close() {
+    const connections = [...this.connections.values()];
+    this.preparing.clear(); this.connections.clear();
+    this.jobs.clear();
+    for (const connection of connections) connection.close();
+    for (const id of this.retained.keys()) this.takeSession(id)?.connection.close();
+  }
 }
 
 export class AcpPreferredRunner {

@@ -92,7 +92,13 @@ export function createApp({ rootDir = projectDir, environment = loadEnvironment(
           database.audit(tenant.id, user, 'access.denied', url.pathname, { method: req.method });
           return sendJson(res, 403, { error: 'forbidden', message: '当前角色没有此操作权限' });
         }
-        if (req.method !== 'GET') res.once('finish', () => database.audit(tenant.id, user, 'api.request', url.pathname, { method: req.method, status: res.statusCode }));
+        if (req.method !== 'GET') res.once('finish', () => {
+          // The response has already been sent. Never retry the business operation.
+          try { database.audit(tenant.id, user, 'api.request', url.pathname, { method: req.method, status: res.statusCode }); }
+          catch {
+            console.error('请求审计写入失败', { tenantId: tenant.id, actorId: user.id, method: req.method, permission, status: res.statusCode });
+          }
+        });
         await runtimeFor(tenant).handleApi(req, res, url, principal);
         return;
       }

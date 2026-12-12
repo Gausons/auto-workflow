@@ -4,15 +4,16 @@ import { mkdtemp, mkdir, writeFile, appendFile, readFile, rm } from 'node:fs/pro
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { openDatabase } from '../scripts/testing/database.js';
+import { openDatabase, rawDatabase } from '../scripts/testing/database.js';
 import { createAgentHistory } from '../src/agentHistory/index.js';
 import { createSessionDelivery } from '../src/sessionDelivery/index.js';
 import { createConversations } from '../src/conversations.js';
 import { createCodexExecution } from '../src/codexExecution.js';
+import { resolveUnknownExecution } from '../src/executionResolution.js';
 import { createTaskCenter } from '../src/taskCenter.js';
 import { createHistoryImages } from '../src/historyImages.js';
 import { RemoteCodexWorker } from '../src/remoteCodexWorker.js';
-import { detachSnapshot } from '@auto-workflow/context-engine/detached-bundle';
+import { detachSnapshot, restoreDetachedSnapshot } from '@auto-workflow/context-engine/detached-bundle';
 import { contextPrompt, freezeContext, readContext } from '../src/contextCompiler.js';
 import { permissionForRoute } from '../src/rbac.js';
 import { syncDeviceOnce } from '../src/deviceConnector.js';
@@ -203,6 +204,41 @@ test('execution and synced native history appear once, retain task links and sho
   assert.match(f.service.remoteDetail(imported.id)?.session.executionError || '', /not supported/);
 });
 
+test('remote history aliases preserve task ownership, block unresolved forks and reject ambiguous owners', async t => {
+  const f = await fixture(t), actor = { id: 'owner' }, nativeId = randomUUID();
+  const center = createTaskCenter({ database: f.database, tenantId: 'default', history: f.history });
+  const beat = (sync: boolean) => center.command({ action: 'heartbeat', deviceId: 'A', name: 'A', agents: ['codex', 'claude'],
+    codexProjects: ['codex', 'claude'].map(agent => ({ id: agent, name: agent, agent, cwd: f.root, protocol: 'acp' })),
+    sessions: sync ? [{ nativeId, agent: 'codex', title: '同步记录', cwd: f.root, excerpt: '同步摘要' }] : []
+  }, actor);
+  await beat(false);
+  const task = await center.command({ action: 'create', content: '必须保留兼容接口' }, actor);
+  const job = await f.execution.execute({ ...task, deviceId: 'A', projectId: 'codex' }, actor);
+  await f.execution.action({ action: 'claim', executionId: job.executionId }, actor);
+  const report = (status: 'unknown' | 'completed') => f.execution.action({
+    action: 'report', executionId: job.executionId, report: { status, sessionId: nativeId }
+  }, actor);
+  await report('unknown');
+  const synthetic = f.database.readTaskCenter('default').sessions[0]!.id;
+  await beat(true);
+  const imported = (await f.service.historyList()).sessions.find(item => item.sessionId === nativeId)!.id;
+  assert.notEqual(imported, synthetic);
+  const request = { requestId: randomUUID(), targetAgent: 'claude', message: '继续' };
+  for (const id of [synthetic, imported]) await assert.rejects(f.service.create(id, request), /结果待核对/);
+  assert.deepEqual(f.database.readTaskCenter('default').executions.map(item => item.status), ['unknown']);
+  await report('completed');
+  const fork = await f.service.create(imported, request);
+  assert.equal(fork.taskId, task.taskId);
+  assert.deepEqual(await f.service.create(imported, request), fork);
+  assert.match(JSON.stringify(f.service.inherited(fork.sessionId)), /必须保留兼容接口/);
+  const waiting = await f.service.create(synthetic, { ...request, requestId: randomUUID() });
+  assert.equal(f.service.detail(waiting.sessionId).session.status, 'preparing');
+  assert.deepEqual(f.database.readTaskCenter('default').executions.map(item => item.status), ['completed', 'queued']);
+  // Legacy data may already associate different aliases with two tasks.
+  f.database.mutateTaskCenter('default', data => data.tasks.push({ ...data.tasks[0]!, id: randomUUID(), sessionIds: [imported] }));
+  await assert.rejects(f.service.create(imported, { ...request, requestId: randomUUID() }), /多个任务/);
+});
+
 test('connector history renders the same structured messages as local history and isolates preview bodies', async t => {
   const f = await fixture(t);
   const image = 'data:image/png;base64,aGVsbG8=';
@@ -385,6 +421,42 @@ test('source completing during target discovery is recaptured before the new ses
   await service.preparePending(); assert.equal(f.launched.length, 2);
 });
 
+test('manual interruption during discovery or context compilation never launches a stale first message', async t => {
+  const f = await fixture(t);
+  const owner = await f.database.createUser('default', { username: 'owner', password: randomUUID() }, { bootstrap: true });
+  const original = await f.service.create(f.source, { requestId: randomUUID(), targetAgent: 'claude', message: '原始指令' });
+  const interrupt = () => {
+    f.database.mutateTaskCenter('default', state => { state.executions.at(-1)!.status = 'unknown'; });
+    const state = f.database.readTaskCenter('default'), job = state.executions.at(-1)!;
+    resolveUnknownExecution(f.database, 'default', owner.id, {
+      taskId: original.taskId, executionId: job.id, confirmedStopped: true, evidence: '已检查原始终端',
+      requestId: randomUUID(), revision: state.tasks[0]!.revision, updatedAt: job.updatedAt
+    });
+  };
+  const discovering = createConversations({ ...f.options, execution: { ...f.execution, targets: async () => {
+    interrupt();
+    return f.execution.targets();
+  } } });
+  await assert.rejects(discovering.create(original.sessionId, {
+    requestId: randomUUID(), targetAgent: 'codex', message: '发现目标期间的指令'
+  }), /人工核对/);
+  assert.equal(f.service.list().length, 1);
+  const compiling = createConversations({ ...f.options, summarize: async () => {
+    await f.service.send(original.sessionId, { requestId: randomUUID(), message: '原会话的新指令' });
+    interrupt();
+    return { status: 'unavailable', reason: '测试未启用模型摘要' };
+  } });
+  await assert.rejects(compiling.create(original.sessionId, {
+    requestId: randomUUID(), targetAgent: 'codex', message: '等待交接的首条消息'
+  }), /未发送/);
+  await f.service.preparePending();
+  const pending = f.service.list().find(session => session.id !== original.sessionId)!;
+  assert.equal(pending.pendingMessage, '等待交接的首条消息');
+  assert.equal(pending.status, 'error');
+  assert.equal(f.launched.length, 2);
+  assert.deepEqual(f.database.readTaskCenter('default').executions.map(job => job.status), ['interrupted', 'interrupted']);
+});
+
 test('pending preparation retries if another source turn completes during capture', async t => {
   const f = await fixture(t);
   await f.execution.continueHistory(f.source, { requestId: randomUUID(), message: '原会话第一轮' });
@@ -393,7 +465,7 @@ test('pending preparation retries if another source turn completes during captur
   assert.equal(f.service.detail(created.sessionId).session.status, 'preparing');
   f.finish();
   let racing = true;
-  const service = createConversations({ ...f.options, delivery: { ...f.delivery, detail: async (id, params) => {
+  const service = createConversations({ ...f.options, delivery: { record: f.delivery.record, detail: async (id, params) => {
     const page = await f.delivery.detail(id, params);
     if (racing) {
       racing = false;
@@ -605,7 +677,10 @@ test('cross-device A to B waits for the source packet and runs in B selected dir
   const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
   await writeFile(path.join(records, 'session.jsonl'), line({ type: 'session_meta', payload: { id: 'a-native', cwd: dirA } }) +
     line({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'A 的完整需求' }, { type: 'input_image', image_url: `data:image/png;base64,${bytes.toString('base64')}` }] } }) +
-    line(message('A 的回复', 'assistant')));
+    line({ type: 'response_item', payload: { type: 'function_call_output', call_id: 'shot', output: JSON.stringify({ content: [
+      { type: 'image', mimeType: 'image/png', data: bytes.toString('base64') },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: bytes.toString('base64') } }
+    ] }) } }) + line(message('A 的回复', 'assistant')));
   const historyA = createAgentHistory({ environment: { IDE_HISTORY_CODEX_DIR: records, IDE_HISTORY_CLAUDE_DIR: path.join(f.root, 'absent') }, workspace: () => dirA });
   const deliveryA = createSessionDelivery({ history: historyA });
   const center = createTaskCenter({ database: f.database, tenantId: 'default', history: f.history });
@@ -620,6 +695,7 @@ test('cross-device A to B waits for the source packet and runs in B selected dir
   const created = await f.service.create(source.id, { requestId: randomUUID(), targetAgent: 'codex', deviceId: 'B', projectId: 'project-B', cwd: dirB, message: 'B 继续' });
   const queued = f.database.readTaskCenter('default').executions.find(job => job.conversationId === created.sessionId);
   assert.ok(queued); assert.equal(queued.contextSourceDeviceId, 'A'); assert.equal(queued.deviceId, 'B');
+  assert.equal(queued.contextManifestVersion, 4);
   let uploadedManifestDigest = '', transferRequests = 0;
   const route = (actor: { id: string }, deviceId: string) => (method: string, body?: unknown, endpoint?: string) => {
     if (endpoint?.includes('/transfer/objects/')) {
@@ -659,17 +735,26 @@ test('cross-device A to B waits for the source packet and runs in B selected dir
   const v2Packet = f.service.transfer(created.sessionId, queued.id, 'read', actorB, { deviceId: 'B', format: 'bundle-v2' });
   assert.ok('bundle' in v2Packet && v2Packet.bundle);
   assert.equal('context' in v2Packet, false);
-  const v3Packet = f.service.transfer(created.sessionId, queued.id, 'read', actorB, { deviceId: 'B', format: 'manifest-v3' });
-  assert.ok('manifest' in v3Packet && v3Packet.manifest);
-  assert.equal(v3Packet.manifest.manifestDigest, uploadedManifestDigest);
-  assert.deepEqual(f.service.transfer(created.sessionId, queued.id, 'upload', actorA, { deviceId: 'A', probe: v3Packet.manifest }), { ready: true, missingObjects: [] });
-  assert.throws(() => f.service.transfer(created.sessionId, queued.id, 'upload', actorB, { deviceId: 'A', probe: v3Packet.manifest }), { statusCode: 403 });
-  assert.throws(() => foreign.transfer(created.sessionId, queued.id, 'upload', actorA, { deviceId: 'A', probe: v3Packet.manifest }), { statusCode: 404 });
-  const objectDigest = v3Packet.manifest.objects[0]?.digest;
+  const v4Packet = f.service.transfer(created.sessionId, queued.id, 'read', actorB, { deviceId: 'B', format: 'manifest-v4' });
+  assert.ok('manifest' in v4Packet && v4Packet.manifest);
+  assert.equal(v4Packet.manifest.schemaVersion, 4);
+  assert.equal(v4Packet.manifest.manifestDigest, uploadedManifestDigest);
+  assert.equal(v4Packet.manifest.objects.length, 1);
+  assert.ok(!JSON.stringify(v4Packet.manifest).includes(bytes.toString('base64')));
+  assert.deepEqual(f.service.transfer(created.sessionId, queued.id, 'upload', actorA, { deviceId: 'A', probe: v4Packet.manifest }), { ready: true, missingObjects: [] });
+  assert.throws(() => f.service.transfer(created.sessionId, queued.id, 'upload', actorB, { deviceId: 'A', probe: v4Packet.manifest }), { statusCode: 403 });
+  assert.throws(() => foreign.transfer(created.sessionId, queued.id, 'upload', actorA, { deviceId: 'A', probe: v4Packet.manifest }), { statusCode: 404 });
+  const objectDigest = v4Packet.manifest.objects[0]?.digest;
   assert.ok(objectDigest);
   const deliveredObject = f.service.transferObject(created.sessionId, queued.id, 'read', actorB, { deviceId: 'B', digest: objectDigest });
   assert.ok('bytes' in deliveredObject && deliveredObject.bytes);
   assert.deepEqual(Buffer.from(deliveredObject.bytes), bytes);
+  const v3Packet = f.service.transfer(created.sessionId, queued.id, 'read', actorB, { deviceId: 'B', format: 'manifest-v3' });
+  assert.ok('manifest' in v3Packet && v3Packet.manifest);
+  assert.equal(v3Packet.manifest.schemaVersion, 3);
+  assert.ok(JSON.stringify(v3Packet.manifest).includes(bytes.toString('base64')));
+  assert.deepEqual(restoreDetachedSnapshot(v3Packet.manifest, new Map([[objectDigest, deliveredObject.bytes]])), savedPacket.context);
+  assert.equal(f.database.readContextManifest('default', queued.id)?.manifestDigest, uploadedManifestDigest);
   assert.throws(() => f.service.transferObject(created.sessionId, queued.id, 'read', actorA, { deviceId: 'B', digest: objectDigest }), { statusCode: 403 });
   assert.throws(() => f.service.transferObject(created.sessionId, queued.id, 'upload', actorB, { deviceId: 'A', digest: objectDigest, mimeType: 'image/png', data: bytes }), { statusCode: 403 });
   assert.throws(() => foreign.transferObject(created.sessionId, queued.id, 'read', actorB, { deviceId: 'B', digest: objectDigest }), { statusCode: 404 });
@@ -719,19 +804,22 @@ test('cross-device A to B waits for the source packet and runs in B selected dir
   assert.equal(failedJob?.status, 'failed'); assert.match(failedJob.message || '', /原始会话不存在/); assert.equal(launched.length, 3);
 });
 
-test('source connector resumes only missing objects after interrupted upload and restart', async t => {
+for (const version of [3, 4]) test(`source connector resumes only missing objects after interrupted upload and restart (v${version})`, async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'transfer-retry-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const journal = path.join(root, 'journal'), executionId = randomUUID(), conversationId = randomUUID();
   const job = { id: executionId, conversationId, deviceId: 'B', contextSourceDeviceId: 'A', status: 'queued',
+    ...(version === 4 ? { contextManifestVersion: 4 } : {}),
     contextDigest: 'a'.repeat(64), remoteContext: { sourceDeviceId: 'A', sourceSessionId: 'source-a' } };
   const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
   const gif = Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00\x00\x00', 'binary');
-  const first = freezeContext([{ role: 'user', text: `冻结前的来源 data:image/png;base64,${image.toString('base64')} data:image/gif;base64,${gif.toString('base64')}`, source: 'source-a' }], ['source-a']);
-  const secondDigest = detachSnapshot(first).objects[1]!.digest;
+  const raw = { type: 'image', mimeType: 'image/gif', data: gif.toString('base64') };
+  const first = freezeContext([{ role: 'user', text: `冻结前的来源 data:image/png;base64,${image.toString('base64')}`, source: 'source-a' },
+    { role: 'tool_result', text: version === 4 ? JSON.stringify([raw, raw]) : `data:image/gif;base64,${raw.data}`, source: 'source-a' }], ['source-a']);
+  const secondDigest = detachSnapshot(first, version === 4 ? 4 : 3).objects[1]!.digest;
   let lostObject = true, lostManifest = true, objectUploads = 0;
   const stored = new Set<string>();
-  const manifests: Array<{ snapshot: { digest: string } }> = [];
+  const manifests: Array<{ schemaVersion: number; snapshot: { digest: string } }> = [];
   const request = (method: string, body?: unknown, endpoint?: string) => {
     if (method === 'GET') return { executions: [job], directoryRequests: [] };
     if (endpoint?.includes('/transfer/objects/')) {
@@ -743,7 +831,7 @@ test('source connector resumes only missing objects after interrupted upload and
       const probe = (body as { probe?: { objects: Array<{ digest: string }> } }).probe;
       if (probe) return { ready: true, missingObjects: probe.objects.map(item => item.digest).filter(digest => !stored.has(digest)) };
       if (lostManifest) { lostManifest = false; throw new TypeError('清单响应丢失'); }
-      manifests.push((body as { manifest: { snapshot: { digest: string } } }).manifest);
+      manifests.push((body as { manifest: typeof manifests[number] }).manifest);
       return { ready: true };
     }
     throw new Error('意外请求');
@@ -765,6 +853,7 @@ test('source connector resumes only missing objects after interrupted upload and
   await finalWorker.sync();
   assert.equal(captures, 1);
   assert.equal(manifests.length, 1);
+  assert.equal(manifests[0]!.schemaVersion, version);
   assert.equal(manifests[0]!.snapshot.digest, first.digest);
   assert.equal(objectUploads, 2);
 });
@@ -998,6 +1087,85 @@ async function unsentRemoteFixture(t: TestContext) {
   t.after(() => worker.close());
   return { ...f, owner, center, sourceRemote: source, worker, workerOptions, launches, directory };
 }
+
+test('a new message after cancellation reuses a sealed snapshot without the original device', async t => {
+  const f = await unsentRemoteFixture(t), target = { id: 'connector-b' };
+  await f.center.command({ action: 'heartbeat', deviceId: 'B', name: 'B', agents: ['codex'],
+    codexProjects: [{ id: 'project-B', name: 'B', cwd: f.root, agent: 'codex' }], sessions: [] }, target);
+  for (const deviceId of ['B', 'local']) {
+    const { sessionId } = await f.service.create(f.sourceRemote.id, {
+      requestId: randomUUID(), targetAgent: 'codex', deviceId, cwd: f.root, message: '先取消这轮'
+    });
+    const first = f.database.readTaskCenter('default').executions.at(-1)!;
+    await f.worker.sync();
+    const sealed = f.database.readSessionContext('default', first.id)!;
+    assert.ok(sealed);
+    await f.execution.action({ action: 'stop', executionId: first.id }, target);
+    const next = { requestId: randomUUID(), message: '新的明确指令' };
+    const sent = await f.service.send(sessionId, next);
+    assert.deepEqual(await f.service.send(sessionId, next), sent);
+    const job = f.database.readTaskCenter('default').executions.at(-1)!;
+    assert.equal(job.contextSourceDeviceId, 'local');
+    assert.equal(job.remoteContext, undefined);
+    assert.equal(job.contextDigest, sealed.digest);
+    assert.equal(job.contextId, first.id);
+    if (deviceId === 'B') {
+      const packet = f.service.transfer(sessionId, sent.executionId, 'read', target, { deviceId });
+      assert.ok('context' in packet && packet.context);
+      assert.equal(packet.context.digest, sealed.digest);
+      assert.equal(packet.context.entries.filter(entry => entry.text.includes('保持原接口兼容')).length, 1);
+      await f.execution.action({ action: 'stop', executionId: sent.executionId }, target);
+    } else {
+      assert.equal(f.launched.length, 1);
+      assert.equal(f.launched[0]!.id, sent.executionId);
+      assert.match(await linkedContext(f.launched[0]!.contextMarkdownPath!), /保持原接口兼容/);
+    }
+  }
+});
+
+test('a failed conversation binding rolls back the snapshot, manifest and receipt before a target claim', async t => {
+  const f = await unsentRemoteFixture(t), target = { id: 'connector-b' };
+  await f.center.command({ action: 'heartbeat', deviceId: 'B', name: 'B', agents: ['codex'],
+    codexProjects: [{ id: 'project-B', name: 'B', cwd: f.root, agent: 'codex' }], sessions: [] }, target);
+  const { sessionId } = await f.service.create(f.sourceRemote.id, {
+    requestId: randomUUID(), targetAgent: 'codex', deviceId: 'B', cwd: f.root, message: '读取原文'
+  });
+  const job = f.database.readTaskCenter('default').executions[0]!;
+  const context = await f.worker.sourceSnapshot(job);
+  const manifest = detachSnapshot(context).manifest;
+  const upload = () => f.service.transfer(sessionId, job.id, 'upload', f.owner, { deviceId: 'A', manifest });
+  const read = () => f.service.transfer(sessionId, job.id, 'read', target, { deviceId: 'B', readyOnly: '1' });
+  const raw = rawDatabase(path.join(f.root, 'data.database-key'));
+  try {
+    raw.prepare("ALTER TABLE task_centers ADD CONSTRAINT reject_binding CHECK (payload NOT LIKE '%\"contextTransferred\":true%')").run();
+    assert.throws(upload, { code: '23514' });
+    assert.equal(f.database.readSessionContext('default', job.id), null);
+    assert.equal(f.database.readContextTransfer('default', job.id), undefined);
+    assert.equal(f.database.readContextManifest('default', job.id), null);
+    assert.equal(read().ready, false);
+    await assert.rejects(f.execution.action({ action: 'claim', executionId: job.id }, target), { statusCode: 409 });
+    raw.prepare('ALTER TABLE task_centers DROP CONSTRAINT reject_binding').run();
+  } finally { raw.close(); }
+  assert.equal(upload().ready, true);
+  assert.equal(upload().ready, true);
+  const fromOldSource = f.service.transfer(sessionId, job.id, 'read', target, { deviceId: 'B', format: 'manifest-v4' });
+  assert.ok('manifest' in fromOldSource && fromOldSource.manifest);
+  assert.deepEqual(fromOldSource.manifest, JSON.parse(JSON.stringify(manifest)));
+  assert.equal(f.database.readTaskCenter('default').executions[0]!.contextManifestVersion, 3);
+  // An earlier release could commit a transfer but fail to bind the session.
+  f.database.mutateTaskCenter('default', data => {
+    const session = data.sessions.find(item => item.id === sessionId)!;
+    session.contextId = job.contextId;
+    delete session.contextTransferred;
+  });
+  await assert.rejects(f.execution.action({ action: 'claim', executionId: job.id }, target), { statusCode: 409 });
+  assert.equal(read().ready, true);
+  assert.equal(f.database.readContextTransfer('default', job.id)?.revision, 1);
+  assert.equal(f.service.detail(sessionId).session.contextTransferred, true);
+  await f.execution.action({ action: 'claim', executionId: job.id }, target);
+  assert.equal(upload().ready, true);
+  assert.equal(f.database.readTaskCenter('default').executions[0]!.status, 'launching');
+});
 
 test('unsent remote conversation chains freeze the original only on first execution', async t => {
   const f = await unsentRemoteFixture(t);

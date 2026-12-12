@@ -91,7 +91,7 @@ export const docs: DocPage[] = [
         ['执行异常', '检查失败原因、执行输出和设备日志。如果结果待核对，先核实原执行。'],
         ['待验收', '对照目标检查代码差异和测试结果。通过后点“标记任务完成”，仍有问题则补充上下文继续任务。']
       ]) +
-      note('“结果待核对”表示指令可能已经提交。请在目标设备检查 Agent 与代码变化，再回原任务点击“核对执行结果”。<a href="/docs/troubleshooting#unknown">核实前不要重复发送</a>。') },
+      note('“结果待核对”表示指令可能已经提交。请在目标设备检查 Agent 与代码变化。原生 Codex 可在原任务核对执行结果，ACP 由管理员人工核对。<a href="/docs/troubleshooting#unknown">核实前不要重复发送</a>。') },
     { id: 'git', title: '工作目录与 Git 分支', html: '<p>在新建任务或带上下文新开会话时，先确认目标设备上的工作目录。远端项目目录及其子目录可以直接使用。范围外的路径需通过“选择目录”在目标设备上授权，常用目录记录本身不授予权限。</p>' +
       '<p>打开“Git 分支”核对当前分支和未提交改动。选择已有分支可切换，输入新名称后点击“创建并切换”。恢复上次运行配置不会自动切换分支。</p>' +
       '<p>远端设备有排队、执行中或待核对的任务时，暂不能创建或切换分支。出现冲突时不会强制覆盖未提交文件。详见<a href="/docs/troubleshooting#directory">目录与分支排查</a>。</p>' },
@@ -169,7 +169,7 @@ export const docs: DocPage[] = [
       note('原会话被占用或恢复失败时，先核对原设备的状态。工作台会保留错误，不会自动切换通道或创建替代会话。若显示“由客户端执行”，请在客户端处理提问和授权。') },
     { id: 'transfer', title: '跨设备交接', html: '<ol><li>在目标开发机准备同一代码仓库，核对提交、分支和所需的普通附件。保持来源与目标连接器在线，目标需有可执行项目。</li><li>打开来源会话，点击“带上下文新开会话”。选择目标设备、Agent 和项目，明确填写目标机器上的工作目录，或点“选择目录”并在目标设备确认。</li><li>检查模型和思考强度。填写首条消息后点击“创建并发送”。也可留空点击“创建会话”，等首次发送时再启动原生 Agent 会话。</li><li>在新会话展开继承上下文，核对来源、任务目标和最近要求。看到“上下文已准备”表示文件可用，仍需结合 Agent 回复确认它读到了哪些内容。</li></ol>' +
       '<p>来源会话已归属普通任务时，新会话也归入该任务。来源没有任务时会新建任务。从协作分工另开会话会创建独立任务。若要继续原分工，请回到<a href="/docs/workspaces#collaborations">协作任务</a>启动下一轮。</p>' +
-      '<p>跨设备时，来源设备冻结记录，工作台传递 v3 清单和原始图片对象。目标设备校验完整性后生成交接文件。上下文包含可用的用户消息、助手公开回复、工具记录和附件引用，不包含代码仓库、普通附件文件、隐藏推理或原会话的工具授权。集成见<a href="/docs/api#history-api">历史会话 API</a>。</p>' },
+      '<p>跨设备时，来源设备冻结记录，工作台传递 v4 清单和去重后的原始图片对象，兼容旧版 v3 连接器。目标设备还原原始编码并校验完整性后生成交接文件。上下文包含可用的用户消息、助手公开回复、工具记录和附件引用，不包含代码仓库、普通附件文件、隐藏推理或原会话的工具授权。集成见<a href="/docs/api#history-api">历史会话 API</a>。</p>' },
     { id: 'handoff', title: '手动转交、另开分支与引用', html: '<p>在普通任务的“转交 / 分支”中选择目标设备、Agent 和操作方式，预览任务正文，再填写交接指令。按需附上会话来源及已同步片段。</p>' +
       '<ul><li><strong>接着做</strong>　原会话先停止或完成当前步骤。目标方开始工作并同步后，关联实际接续的新会话。</li><li><strong>另开分支</strong>　保留原任务，创建关联的分支任务。不会创建或切换 Git 分支。</li><li><strong>引用信息</strong>　选择目标位置上的已有会话，仅传递信息，保留原任务状态。</li></ul>' +
       '<p>“已接收”表示交接包已经送达。需要自动提交一轮工作时，使用<a href="/docs/tasks#create">继续任务</a>或“带上下文新开会话”。若已有接续在等待处理，先核实原交接的结果。</p>' },
@@ -242,7 +242,8 @@ export const docs: DocPage[] = [
         ['POST /api/sync', '触发缺陷同步。请先确认数据源和自动分配设置，启用自动分配后可能改写经办人。'],
         ['POST /api/bugs/:id/task', '使用缺陷 id，无需请求体。新建返回 201，已有任务返回 200。两者都包含 taskId、revision 和 existing。'],
         ['POST /api/task-center', '用上例创建，返回 200、taskId 和 revision。更新时传 action 为 update、taskId、当前 revision、status 和要修改的 content。'],
-        ['POST /api/task-center/execute', '提交普通任务的 taskId、当前 revision、deviceId、projectId，可附 instruction。返回 202 和 executionId。协作任务使用下方的分工接口。']
+        ['POST /api/task-center/execute', '提交普通任务的 taskId、当前 revision、deviceId、projectId，可附 instruction。返回 202 和 executionId。协作任务使用下方的分工接口。'],
+        ['POST /api/task-center/resolve-unknown', '所有者和管理员核实 ACP 执行已停止后，提交 taskId、executionId、任务 revision、执行 updatedAt、requestId、confirmedStopped=true 和 evidence。只按中断处理，保留审计记录。']
       ]) +
       note('202 表示已受理。请用 executionId 在任务快照的 executions 中跟进。普通任务创建和执行接口不按 requestId 去重。请求超时或结果未知时，先核对任务和原执行，不要自动重发、换通道或另建会话。') },
     { id: 'history-api', title: '历史会话与接续', html:
@@ -310,7 +311,7 @@ export const docs: DocPage[] = [
   ] },
   { slug: 'troubleshooting', group: '资源', title: '故障排查', description: '根据任务状态、设备日志或 HTTP 响应定位问题。涉及执行的请求，先核对原记录再操作。', sections: [
     { id: 'unknown', title: '执行显示“结果待核对”', html: note('指令可能已经到达 Agent。此时请保留原会话和连接器状态目录，不要重发指令、另建会话或切换执行通道。') +
-      '<ol><li>在任务中心打开原任务，核对执行时间、设备、项目和最近输出。</li><li>在目标设备查看原 Agent 会话、连接器日志和代码变更，确认该轮是否仍在运行。</li><li>恢复设备连接后，在原执行中点击“核对执行结果”。若提示缺少会话标识或执行仍未结束，继续在原客户端核实。</li></ol>' },
+      '<ol><li>在任务中心打开原任务，核对执行时间、设备、项目和最近输出。</li><li>在目标设备查看原 Agent 会话、连接器日志和代码变更，确认该轮是否仍在运行。</li><li>原生 Codex 可点击“核对执行结果”。无法唯一匹配本轮时，继续在原客户端核实。</li><li>ACP 执行确认已停止后，所有者或管理员可点“人工核对”，填写依据、勾选确认并点“按中断处理”。这会解除任务阻塞，保留原记录，不会标记成功或重发指令。</li></ol>' },
     { id: 'offline', title: '设备离线、仅同步或找不到 Agent', html: '<p>通过网页命令接入的设备，可在运行连接器的用户账号下查看连接标识、状态和日志路径。</p>' +
       code('npx --yes agent-workbench-connector@latest --status') +
       table(['现象', '下一步'], [

@@ -25,9 +25,9 @@ async function directoryRoot(directory: string): Promise<string> {
   return await realpath(requested).catch(() => { throw invalid(); });
 }
 
-export async function writeDetachedBundleDirectory(snapshot: ContextSnapshot, parent: string, name: string): Promise<string> {
+export async function writeDetachedBundleDirectory(snapshot: ContextSnapshot, parent: string, name: string, schemaVersion: 3 | 4 = 3): Promise<string> {
   if (!namePattern.test(name) || name === '.' || name === '..') throw invalid();
-  const bundle = detachSnapshot(verifySnapshot(snapshot));
+  const bundle = detachSnapshot(verifySnapshot(snapshot), schemaVersion);
   const manifestBytes = Buffer.from(JSON.stringify(bundle.manifest));
   if (manifestBytes.length > maxManifestBytes) throw invalid();
   const root = await directoryRoot(parent);

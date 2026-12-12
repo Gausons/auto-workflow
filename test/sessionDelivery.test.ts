@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
-import { mkdtemp, mkdir, writeFile, appendFile, rm, rename, symlink, open } from 'node:fs/promises';
+import { appendFileSync, renameSync, truncateSync, writeFileSync } from 'node:fs';
+import { mkdtemp, mkdir, writeFile, appendFile, rm, rename, symlink, open, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { createAgentHistory } from '../src/agentHistory/index.js';
+import { readContext, type ContextDelivery } from '../src/contextCompiler.js';
 import { createSessionDelivery } from '../src/sessionDelivery/index.ts';
 import { deliverRecord } from '../src/sessionDelivery/records.ts';
 import { createApp } from '../scripts/testing/database.js';
@@ -108,8 +110,10 @@ test('does not read symlink targets or conversations outside the configured work
   await writeFile(outside, serialize([f.meta, message('private')]));
   await rm(f.file); await symlink(outside, f.file);
   await assert.rejects(f.service.detail(f.id, new URLSearchParams({ cursor: result.snapshot })), { statusCode: 404 });
+  await assert.rejects(readContext(f.service, f.id), { statusCode: 404 });
   await rm(f.file); await writeFile(f.file, serialize([f.meta, { type: 'turn_context', payload: { cwd: f.root } }, message('outside')]));
   await assert.rejects(f.service.detail(f.id), { statusCode: 404 });
+  await assert.rejects(readContext(f.service, f.id), { statusCode: 404 });
 });
 
 test('lists by agent, keyword, workspace and time; Claude tool data is preserved', async t => {
@@ -136,6 +140,72 @@ test('paginates past 10000 source records and surfaces malformed lines explicitl
   assert.equal(page.coverage.unavailableRecords, 1);
 });
 
+test('internal handoff reads a bounded number of full-file passes regardless of page count', async t => {
+  const f = await fixture(t);
+  const rows = Array.from({ length: 2000 }, (_, i) => message(`row-${i} ${'x'.repeat(300)}`));
+  const text = serialize([f.meta, ...rows]);
+  await writeFile(f.file, text);
+  const handle = await open(f.file, 'r');
+  const prototype: FileHandle = Object.getPrototypeOf(handle);
+  await handle.close();
+  const reads = t.mock.method(prototype, 'read');
+  const result = await readContext(f.service, f.id);
+  reads.mock.restore();
+  let bytes = 0;
+  for (const read of reads.mock.calls) bytes += (await read.result!).bytesRead;
+  assert.equal(result.entries.length, rows.length);
+  assert.equal(result.partial, false);
+  const size = Buffer.byteLength(text);
+  assert.ok(bytes >= size && bytes <= size * 3, `read ${bytes} bytes for ${size} bytes of source`);
+});
+
+test('internal handoff matches paginated redaction, large record resolution and incomplete tail handling', async t => {
+  const f = await fixture(t);
+  await appendFile(f.file, serialize([
+    message('keep this'),
+    { type: 'response_item', payload: { type: 'function_call_output', call_id: 'large', output: 'long-'.repeat(220_000) } },
+    { type: 'response_item', payload: { type: 'reasoning', text: 'hidden-text' } },
+    message('OPENAI_API_KEY=synthetic-private-credential')
+  ]) + 'invalid-json\n' + JSON.stringify(message('incomplete')));
+  const paginated = { detail: f.service.detail, record: f.service.record };
+  const expected = await readContext(paginated, f.id);
+  const captured = await readContext(f.service, f.id);
+  assert.deepEqual(captured, expected);
+  assert.equal(captured.entries.length, 3);
+  assert.equal(captured.partial, true);
+  assert.doesNotMatch(JSON.stringify(captured), /synthetic-private-credential|hidden-text|incomplete/);
+});
+
+for (const change of ['append', 'rewrite', 'replace', 'truncate', 'revoke', 'transient rewrite']) {
+  test(`internal handoff validates its frozen prefix across a concurrent ${change}`, async t => {
+    const f = await fixture(t);
+    const original = serialize([f.meta, message('x'.repeat(70000)), message('alpha')]);
+    await writeFile(f.file, original);
+    const delivery: ContextDelivery = {
+      ...f.service,
+      scan: (id, consume) => f.service.scan(id, event => {
+        if (event.sourceLine === 1) {
+          if (change === 'append') appendFileSync(f.file, serialize([message('later')]));
+          if (change === 'rewrite' || change === 'transient rewrite') writeFileSync(f.file, original.replace('alpha', 'bravo'));
+          if (change === 'replace') { renameSync(f.file, f.file + '.old'); writeFileSync(f.file, original); }
+          if (change === 'truncate') truncateSync(f.file, 0);
+          if (change === 'revoke') f.environment.IDE_HISTORY_SCOPE = 'workspace';
+        }
+        if (change === 'transient rewrite' && event.sourceLine === 3) writeFileSync(f.file, original);
+        consume(event);
+      })
+    };
+    if (change === 'append') {
+      const frozen = await readContext(delivery, f.id);
+      assert.equal(frozen.entries.length, 2);
+      assert.doesNotMatch(JSON.stringify(frozen), /later/);
+      assert.equal((await readContext(f.service, f.id)).entries.length, 3);
+    } else {
+      await assert.rejects(readContext(delivery, f.id), { statusCode: 409 });
+    }
+  });
+}
+
 test('scans past 64 MiB and marks oversized individual records unavailable instead of dropping the tail', async t => {
   const f = await fixture(t);
   const handle = await open(f.file, 'a');
@@ -149,6 +219,10 @@ test('scans past 64 MiB and marks oversized individual records unavailable inste
   assert.ok(result.coverage.sourceBytes > 64 * 1024 * 1024);
   assert.match(JSON.stringify(result.events), /tail-after-64-mib/);
   assert.equal(result.coverage.unavailableRecords, 1);
+  const captured = await readContext(f.service, f.id);
+  assert.equal(captured.partial, true);
+  assert.equal(captured.entries.length, 1);
+  assert.match(captured.entries[0].text, /tail-after-64-mib/);
 });
 
 test('credential redaction preserves ordinary content and reports transformations', () => {

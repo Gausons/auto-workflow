@@ -24,6 +24,7 @@ import { verifyDetachedManifest, type DetachedManifest } from '@auto-workflow/co
 export interface Tenant { id: string; name: string; createdAt?: string }
 export interface TenantSettings { config: Record<string, unknown>; assignmentPeople: unknown[] }
 type JsonRecord = Record<string, unknown>;
+type TransferUpdate = (data: TaskCenterData) => void;
 const emptyTaskCenter = '{"syncVersion":0,"tasks":[],"devices":[],"sessions":[],"handoffs":[]}';
 const record = (value: unknown): JsonRecord => value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
 const taskCenterVersion = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
@@ -192,6 +193,26 @@ export function openDatabase(environment: Record<string, string | undefined>) {
     for (const event of events) for (const listener of taskCenterListeners.get(event.tenantId) || []) listener(event.version, event.changes);
     return result;
   }
+  // Publish an uploaded receipt and its session binding within one transaction.
+  // Downloading an existing snapshot does not require a task-center mutation.
+  function writeTransfer(tenantId: string, update: TransferUpdate | undefined, persist: () => boolean) {
+    if (!update) return transaction(persist);
+    return mutateTaskCenter(tenantId, data => {
+      if (!persist()) return false;
+      update(data);
+      return true;
+    });
+  }
+  function sealContextManifest(tenantId: string, executionId: string, manifest: DetachedManifest) {
+    const existing = db.prepare('SELECT schema_version AS schemaVersion, manifest_digest AS digest FROM context_transfer_manifests WHERE tenant_id = ? AND execution_id = ?')
+      .get(tenantId, executionId);
+    if (existing) {
+      if (existing.schemaVersion !== manifest.schemaVersion || existing.digest !== manifest.manifestDigest) throw httpError(409, '交接清单已冻结，不能覆盖');
+      return;
+    }
+    db.prepare('INSERT INTO context_transfer_manifests VALUES (?, ?, ?, ?, ?, ?)')
+      .run(tenantId, executionId, manifest.schemaVersion, manifest.manifestDigest, JSON.stringify(manifest), new Date().toISOString());
+  }
   return {
     searchVectors: createSearchVectorStore(db, transaction),
     ping: () => { db.prepare('SELECT 1 FROM tenants LIMIT 1').get(); },
@@ -203,18 +224,18 @@ export function openDatabase(environment: Record<string, string | undefined>) {
     saveSessionContext: (tenantId: string, snapshot: SessionContext) => {
       db.prepare('INSERT INTO session_contexts VALUES (?, ?, ?) ON CONFLICT(tenant_id, id) DO NOTHING').run(tenantId, snapshot.id, JSON.stringify(snapshot));
     },
-    recordContextTransfer: (tenantId: string, executionId: string, sourceDeviceId: string, targetDeviceId: string, snapshot: SessionContext, storageKey?: string, manifest?: DetachedManifest): ContextBundle => {
+    recordContextTransfer: (tenantId: string, executionId: string, sourceDeviceId: string, targetDeviceId: string, snapshot: SessionContext, storageKey?: string, manifest?: DetachedManifest, update?: TransferUpdate): ContextBundle => {
       const bundle = packSnapshot(verifySnapshot(snapshot));
-      if (manifest && (verifyDetachedManifest(manifest).snapshot.digest !== snapshot.digest || manifest.snapshot.id !== snapshot.id)) throw new Error('交接清单与来源快照不匹配');
-      transaction(() => {
+      if (manifest && (verifyDetachedManifest(manifest).snapshot.digest !== snapshot.digest || manifest.snapshot.id !== snapshot.id)) throw httpError(409, '交接清单与来源快照不匹配');
+      writeTransfer(tenantId, update, () => {
         if (storageKey) {
           const existing = db.prepare('SELECT payload FROM session_contexts WHERE tenant_id = ? AND id = ?').get(tenantId, storageKey) as { payload: string } | undefined;
-          if (existing && existing.payload !== JSON.stringify(snapshot)) throw new Error('交接快照已冻结，不能覆盖');
+          if (existing && existing.payload !== JSON.stringify(snapshot)) throw httpError(409, '交接快照已冻结，不能覆盖');
           if (!existing) db.prepare('INSERT INTO session_contexts VALUES (?, ?, ?)').run(tenantId, storageKey, JSON.stringify(snapshot));
         }
         const prior = db.prepare('SELECT source_device_id AS sourceDeviceId, target_device_id AS targetDeviceId, snapshot_digest AS snapshotDigest, manifest_digest AS manifestDigest, status FROM context_transfers WHERE tenant_id = ? AND execution_id = ?')
           .get(tenantId, executionId) as { sourceDeviceId: string; targetDeviceId: string; snapshotDigest: string; manifestDigest: string; status: string } | undefined;
-        if (prior && (prior.sourceDeviceId !== sourceDeviceId || prior.targetDeviceId !== targetDeviceId || prior.status === 'available' && (prior.snapshotDigest !== snapshot.digest || prior.manifestDigest !== bundle.manifestDigest))) throw new Error('交接记录已冻结，不能覆盖');
+        if (prior && (prior.sourceDeviceId !== sourceDeviceId || prior.targetDeviceId !== targetDeviceId || prior.status === 'available' && (prior.snapshotDigest !== snapshot.digest || prior.manifestDigest !== bundle.manifestDigest))) throw httpError(409, '交接记录已冻结，不能覆盖');
         if (!prior) {
           const at = new Date().toISOString();
           db.prepare('INSERT INTO context_transfers(tenant_id, execution_id, source_device_id, target_device_id, snapshot_id, snapshot_digest, manifest_digest, status, failure, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)')
@@ -222,25 +243,21 @@ export function openDatabase(environment: Record<string, string | undefined>) {
         }
         else if (prior.status === 'failed') db.prepare('UPDATE context_transfers SET snapshot_id = ?, snapshot_digest = ?, manifest_digest = ?, status = ?, failure = NULL, revision = revision + 1, updated_at = ? WHERE tenant_id = ? AND execution_id = ?')
           .run(snapshot.id, snapshot.digest, bundle.manifestDigest, 'available', new Date().toISOString(), tenantId, executionId);
-        if (manifest) {
-          const existingManifest = db.prepare('SELECT manifest_digest AS digest FROM context_transfer_manifests WHERE tenant_id = ? AND execution_id = ? AND schema_version = 3')
-            .get(tenantId, executionId) as { digest: string } | undefined;
-          if (existingManifest && existingManifest.digest !== manifest.manifestDigest) throw new Error('交接清单已冻结，不能覆盖');
-          if (!existingManifest) db.prepare('INSERT INTO context_transfer_manifests VALUES (?, ?, 3, ?, ?, ?)')
-            .run(tenantId, executionId, manifest.manifestDigest, JSON.stringify(manifest), new Date().toISOString());
-        }
+        if (manifest) sealContextManifest(tenantId, executionId, manifest);
+        return true;
       });
       return bundle;
     },
-    recordContextTransferFailure: (tenantId: string, executionId: string, sourceDeviceId: string, targetDeviceId: string, snapshotId: string, snapshotDigest: string, failure: string): void => {
-      transaction(() => {
+    recordContextTransferFailure: (tenantId: string, executionId: string, sourceDeviceId: string, targetDeviceId: string, snapshotId: string, snapshotDigest: string, failure: string, update?: TransferUpdate) => {
+      return writeTransfer(tenantId, update, () => {
         const prior = db.prepare('SELECT source_device_id AS sourceDeviceId, target_device_id AS targetDeviceId, status FROM context_transfers WHERE tenant_id = ? AND execution_id = ?')
           .get(tenantId, executionId) as { sourceDeviceId: string; targetDeviceId: string; status: string } | undefined;
-        if (prior && (prior.sourceDeviceId !== sourceDeviceId || prior.targetDeviceId !== targetDeviceId)) throw new Error('交接记录设备不匹配');
-        if (prior?.status === 'available') return;
+        if (prior && (prior.sourceDeviceId !== sourceDeviceId || prior.targetDeviceId !== targetDeviceId)) throw httpError(409, '交接记录设备不匹配');
+        if (prior?.status === 'available') return false;
         const at = new Date().toISOString();
         db.prepare('INSERT INTO context_transfers(tenant_id, execution_id, source_device_id, target_device_id, snapshot_id, snapshot_digest, manifest_digest, status, failure, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(tenant_id, execution_id) DO UPDATE SET failure = excluded.failure, revision = context_transfers.revision + 1, updated_at = excluded.updated_at')
           .run(tenantId, executionId, sourceDeviceId, targetDeviceId, snapshotId, snapshotDigest, '', 'failed', failure, at, at);
+        return true;
       });
     },
     readContextTransfer: (tenantId: string, executionId: string) => db.prepare('SELECT source_device_id AS sourceDeviceId, target_device_id AS targetDeviceId, snapshot_id AS snapshotId, snapshot_digest AS snapshotDigest, manifest_digest AS manifestDigest, status, failure, revision FROM context_transfers WHERE tenant_id = ? AND execution_id = ?').get(tenantId, executionId) as
@@ -255,7 +272,7 @@ export function openDatabase(environment: Record<string, string | undefined>) {
           if (previous.mimeType !== mimeType || !Buffer.from(previous.data).equals(Buffer.from(bytes))) throw new Error('交接对象已冻结，不能覆盖');
           return;
         }
-        if (db.prepare('SELECT 1 FROM context_transfer_manifests WHERE tenant_id = ? AND execution_id = ? AND schema_version = 3').get(tenantId, executionId)) throw new Error('交接清单已封存，不能添加对象');
+        if (db.prepare('SELECT 1 FROM context_transfer_manifests WHERE tenant_id = ? AND execution_id = ?').get(tenantId, executionId)) throw new Error('交接清单已封存，不能添加对象');
         const current = db.prepare('SELECT COALESCE(SUM(byte_length), 0) AS total FROM context_transfer_objects WHERE tenant_id = ? AND execution_id = ?').get(tenantId, executionId) as { total: number };
         if (current.total + bytes.byteLength > 50 * 1024 * 1024) throw new Error('交接对象总量超限');
         db.prepare('INSERT INTO context_transfer_objects VALUES (?, ?, ?, ?, ?, ?, ?)').run(tenantId, executionId, objectDigest, mimeType, bytes.byteLength, Buffer.from(bytes), new Date().toISOString());
@@ -274,20 +291,19 @@ export function openDatabase(environment: Record<string, string | undefined>) {
     saveContextManifest: (tenantId: string, executionId: string, manifest: DetachedManifest): void => {
       verifyDetachedManifest(manifest);
       transaction(() => {
-        const receipt = db.prepare('SELECT snapshot_digest AS digest, status FROM context_transfers WHERE tenant_id = ? AND execution_id = ?')
-          .get(tenantId, executionId) as { digest: string; status: string } | undefined;
-        if (!receipt || receipt.status !== 'available' || receipt.digest !== manifest.snapshot.digest) throw new Error('交接清单没有匹配的来源快照');
-        const existing = db.prepare('SELECT manifest_digest AS digest FROM context_transfer_manifests WHERE tenant_id = ? AND execution_id = ? AND schema_version = 3')
-          .get(tenantId, executionId) as { digest: string } | undefined;
-        if (existing && existing.digest !== manifest.manifestDigest) throw new Error('交接清单已冻结，不能覆盖');
-        if (!existing) db.prepare('INSERT INTO context_transfer_manifests VALUES (?, ?, 3, ?, ?, ?)')
-          .run(tenantId, executionId, manifest.manifestDigest, JSON.stringify(manifest), new Date().toISOString());
+        const receipt = db.prepare('SELECT snapshot_id AS id, snapshot_digest AS digest, status FROM context_transfers WHERE tenant_id = ? AND execution_id = ?')
+          .get(tenantId, executionId);
+        if (!receipt || receipt.status !== 'available' || receipt.id !== manifest.snapshot.id || receipt.digest !== manifest.snapshot.digest) throw httpError(409, '交接清单没有匹配的来源快照');
+        sealContextManifest(tenantId, executionId, manifest);
       });
     },
     readContextManifest: (tenantId: string, executionId: string): DetachedManifest | null => {
-      const row = db.prepare('SELECT payload FROM context_transfer_manifests WHERE tenant_id = ? AND execution_id = ? AND schema_version = 3')
-        .get(tenantId, executionId) as { payload: string } | undefined;
-      return row ? verifyDetachedManifest(JSON.parse(row.payload)) : null;
+      const row = db.prepare('SELECT schema_version AS schemaVersion, manifest_digest AS digest, payload FROM context_transfer_manifests WHERE tenant_id = ? AND execution_id = ?')
+        .get(tenantId, executionId);
+      if (!row) return null;
+      const manifest = verifyDetachedManifest(JSON.parse(String(row.payload)));
+      if (row.schemaVersion !== manifest.schemaVersion || row.digest !== manifest.manifestDigest) throw httpError(409, '已封存交接清单的版本或摘要不一致');
+      return manifest;
     },
     readRemoteSessionHistory: (tenantId: string, sessionId: string, offset = 0, limit = 200) => {
       const row = db.prepare(`SELECT payload - 'messages' AS range,

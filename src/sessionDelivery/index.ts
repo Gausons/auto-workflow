@@ -2,6 +2,7 @@ import { constants } from 'node:fs';
 import { open, realpath, type FileHandle } from 'node:fs/promises';
 import { createHash, createHmac, randomBytes, timingSafeEqual, type Hash } from 'node:crypto';
 import path from 'node:path';
+import type { DeliveryEvent } from '@auto-workflow/context-adapters/session-delivery';
 import { canonicalWorkspace } from '../tenancy.js';
 import { asObject, deliverRecord } from './records.ts';
 import type { Environment } from '../issueSources/types.ts';
@@ -181,6 +182,24 @@ export function createSessionDelivery({ history, environment = {} }: { history: 
     });
   }
   return {
+    // Internal capture only. Freeze and authorize the completed prefix once;
+    // no page cursors or large-record references cross this in-process boundary.
+    async scan(id: string, consume: (event: DeliveryEvent) => void) {
+      return checkedSource(id, async (source, handle, identity, size) => {
+        const snapshot = await capture(source, handle, identity, size);
+        if (!source.current()) throw error(409, '会话来源或授权范围已变化。');
+        const consumed = createHash('sha256');
+        for await (const line of lines(handle, snapshot.size, 0, 0, consumed)) {
+          const event = convert(source, line);
+          if (event) consume(event);
+        }
+        // Check the bytes actually consumed as well as the final file. Either
+        // check alone would miss a rewrite that occurred during the scan.
+        if (consumed.digest('hex') !== snapshot.hash) throw error(409, '会话已替换、截短或改写，请重新读取会话。');
+        await verify(source, handle, identity, snapshot);
+        return { pendingBytes: snapshot.pendingBytes };
+      });
+    },
     async list(params = new URLSearchParams()) {
       const offset = number(params, 'offset', 0, 1_000_000), limit = number(params, 'limit', 30, 200, 1);
       const q = (params.get('q') || '').trim().toLowerCase(), agent = params.get('agent') || '', workspace = params.get('workspace') || '';

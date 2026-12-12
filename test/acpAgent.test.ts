@@ -201,6 +201,13 @@ test('Codex ACP task sessions are named and opened in the desktop client', async
   assert.equal(fake.promptImages, 1);
   assert.equal(updates.some(job => job.contextImageDelivery === 'file-reference'), true);
   assert.equal(updates.some(job => job.desktopOpened === true), true);
+  assert.equal(updates.at(-1)?.prompt, '执行');
+  const receipt = await runner.start({ id: 'job', prompt: '重复请求' });
+  assert.equal(receipt.status, 'completed');
+  assert.equal(receipt.sessionId, nativeId);
+  assert.equal(receipt.prompt, undefined);
+  assert.equal(receipt.promptImages, undefined);
+  assert.equal(named.length, 1);
 });
 
 test('Codex provider errors returned as an ACP end_turn are failures and never trigger a second execution', async () => {
@@ -255,6 +262,199 @@ test('managed ACP conversations reuse live sessions and load after reconnect wit
   runner.close();
   const third = await run({ ...base, id: 'three', resumeSessionId: first.sessionId });
   assert.equal(third.sessionId, first.sessionId); assert.doesNotMatch(third.output || '', /REPLAY_SHOULD_NOT_APPEAR/);
+});
+
+test('managed ACP sessions keep confirmed model and effort options, including live changes and reloads', async t => {
+  const settings: string[] = [], prompts: string[] = [];
+  let created = 0, loaded = 0;
+  class Session extends EventEmitter {
+    closed = false;
+    sessionId = 'native';
+    options = [
+      { type: 'select', id: 'model', category: 'model', name: 'Model', currentValue: 'm1', options: [{ value: 'm1' }, { value: 'm2' }] },
+      { type: 'select', id: 'effort', category: 'thought_level', name: 'Effort', currentValue: 'low', options: [{ value: 'low' }, { value: 'high' }] }
+    ];
+    context = { request: async (_method: string, params: { configId: string; value: string }) => {
+      settings.push(params.value);
+      this.options = this.options.map(item => item.id === params.configId ? { ...item, currentValue: params.value } : item);
+      return { configOptions: this.options };
+    } };
+    configure = AcpAgentConnection.prototype.configure;
+    async initialize() {}
+    async newSession() { created++; return { sessionId: this.sessionId, configOptions: this.options }; }
+    async loadSession(id: string) {
+      assert.equal(id, this.sessionId); loaded++;
+      this.emit('update', { sessionId: id, update: { sessionUpdate: 'config_option_update', configOptions: this.options } });
+      return { sessionId: id };
+    }
+    async prompt(text: string) { prompts.push(text); return { stopReason: 'end_turn' }; }
+    close() { this.closed = true; }
+  }
+  const connections: Session[] = [];
+  const runner = new AcpTaskRunner({ agent: 'claude', environment: {}, connectionFactory: () => {
+    const connection = new Session(); connections.push(connection); return connection;
+  } });
+  t.after(() => runner.close());
+  const base = { cwd: '/repo', conversationId: 'managed', model: 'm2', reasoningEffort: 'high' };
+  async function send(id: string, model = base.model) {
+    const job = await runner.start({ ...base, id, model, prompt: id, ...(id === 'first' ? {} : { resumeSessionId: 'native' }) });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(job.status, 'completed', String(job.message));
+  }
+  await send('first');
+  await send('same');
+  assert.deepEqual(settings, ['m2', 'high']);
+  assert.equal(connections.length, 1);
+  const connection = connections[0];
+  connection.options = connection.options.map(item => item.id === 'effort' ? { ...item, currentValue: 'low' } : item);
+  connection.emit('update', { sessionId: 'native', update: { sessionUpdate: 'config_option_update', configOptions: connection.options } });
+  await send('changed', 'm1');
+  assert.deepEqual(settings, ['m2', 'high', 'm1', 'high']);
+  runner.close();
+  await send('reload');
+  assert.deepEqual(settings, ['m2', 'high', 'm1', 'high', 'm2', 'high']);
+  assert.deepEqual(prompts, ['first', 'same', 'changed', 'reload']);
+  assert.equal(created, 1); assert.equal(loaded, 1);
+});
+
+for (const phase of ['initialize', 'new', 'load', 'configure', 'open', 'prepare', 'prompt']) {
+  test(`ACP stop during ${phase} never submits a later prompt or falls back`, async t => {
+    let resume!: () => void, ready!: () => void;
+    const reached = new Promise<void>(resolve => { ready = resolve; });
+    const wait = new Promise<void>(resolve => { resume = resolve; });
+    const pause = async (step: string) => { if (phase === step) { ready(); await wait; } };
+    const nativeId = '12345678-1234-1234-1234-123456789abc';
+    let prompts = 0, fallback = 0, cancelled = 0;
+    class SlowConnection extends EventEmitter {
+      sessionId?: string; closed = false;
+      async initialize() { await pause('initialize'); }
+      async newSession() { await pause('new'); this.sessionId = nativeId; return { sessionId: nativeId }; }
+      async loadSession() { await pause('load'); this.sessionId = nativeId; return { sessionId: nativeId }; }
+      async configure() { await pause('configure'); return []; }
+      async preparePrompt() { await pause('prepare'); return () => this.prompt(); }
+      async prompt() { prompts++; await pause('prompt'); return { stopReason: cancelled ? 'cancelled' : 'end_turn' }; }
+      async cancel() { cancelled++; }
+      close() { this.closed = true; }
+    }
+    const updates: Execution[] = [];
+    const primary = new AcpTaskRunner({ agent: 'codex', environment: {}, connectionFactory: () => new SlowConnection(),
+      onUpdate: job => updates.push(job), desktopOpener: () => pause('open') });
+    const runner = new AcpPreferredRunner({ primary, fallback: { start() { fallback++; }, close() {} } });
+    t.after(() => { resume(); runner.close(); });
+    const job = { protocol: 'acp', id: 'cancel', cwd: '/repo', collaborationId: 'team', prompt: 'execute',
+      ...(phase === 'load' ? { resumeSessionId: nativeId } : {}) };
+    const start = runner.start(job);
+    await reached;
+    await runner.stop(job.id);
+    if (phase === 'prompt') assert.equal(updates.at(-1)?.status, 'running', 'wait for Agent cancellation confirmation');
+    resume();
+    await start;
+    await new Promise(resolve => setImmediate(resolve));
+    await runner.start(job);
+    assert.equal(prompts, phase === 'prompt' ? 1 : 0);
+    assert.equal(cancelled, phase === 'prompt' ? 1 : 0);
+    assert.equal(fallback, 0);
+    assert.equal(updates.at(-1)?.status, 'interrupted');
+    assert.equal(updates.at(-1)?.collaborationSessionNotCreated, phase === 'initialize' ? true : undefined);
+    if (!['load', 'initialize'].includes(phase)) assert.equal(updates.at(-1)?.sessionId, nativeId);
+    assert.equal(primary.connections.size, 0);
+  });
+}
+
+test('stopping an uncertain ACP session/new does not claim no session exists or switch protocols', async t => {
+  let reject!: (error: Error) => void, ready!: () => void;
+  const reached = new Promise<void>(resolve => { ready = resolve; });
+  class Session extends EventEmitter {
+    async initialize() {}
+    async newSession() { return new Promise((_, fail) => { reject = fail; ready(); }); }
+    close() {}
+  }
+  const primary = new AcpTaskRunner({ environment: {}, connectionFactory: () => new Session() });
+  const runner = new AcpPreferredRunner({ primary, fallback: { start() { assert.fail('unexpected fallback'); }, close() {} } });
+  t.after(() => runner.close());
+  const start = runner.start({ id: 'uncertain-stop', protocol: 'acp', cwd: '/repo', collaborationId: 'team' });
+  await reached;
+  await runner.stop('uncertain-stop');
+  reject(new Error('session/new timeout'));
+  await start;
+  assert.equal(primary.jobs.get('uncertain-stop').status, 'unknown');
+  assert.equal(primary.jobs.get('uncertain-stop').collaborationSessionNotCreated, undefined);
+});
+
+test('a late prompt reply after disconnect cannot override unknown or hold the original session busy', async t => {
+  let finish!: () => void;
+  const late = new Promise<void>(resolve => { finish = resolve; });
+  class Session extends EventEmitter {
+    async initialize() {}
+    async newSession() { return { sessionId: 'native' }; }
+    async loadSession(id: string) { return { sessionId: id }; }
+    async configure() { return []; }
+    async prompt(text: string) { if (text === 'first') await late; return { stopReason: 'end_turn' }; }
+    close() {}
+  }
+  const connections: Session[] = [];
+  const runner = new AcpTaskRunner({ environment: {}, agent: 'claude', connectionFactory: () => {
+    const connection = new Session(); connections.push(connection); return connection;
+  } });
+  t.after(() => { finish(); runner.close(); });
+  const input = { id: 'first', prompt: 'first', cwd: '/repo', conversationId: 'managed' };
+  const first = await runner.start(input);
+  connections[0].emit('disconnected');
+  assert.equal(first.status, 'unknown');
+  assert.equal(runner.connections.size, 0);
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await runner.start(input)).status, 'unknown');
+  assert.equal(connections.length, 1);
+  const second = await runner.start({ ...input, id: 'second', prompt: 'new', resumeSessionId: 'native' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(second.status, 'completed');
+  assert.equal(connections.length, 2);
+});
+
+test('ACP evicts only idle reloadable sessions and resumes the original ID without racing active turns', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let release!: () => void;
+  const stalled = new Promise<void>(resolve => { release = resolve; });
+  const loaded: string[] = [];
+  class Session extends EventEmitter {
+    closed = false;
+    capabilities: { loadSession: boolean };
+    constructor(readonly id: string) { super(); this.capabilities = { loadSession: id !== 'pinned' }; }
+    async initialize() {}
+    async newSession() { return { sessionId: this.id }; }
+    async loadSession(sessionId: string) { loaded.push(sessionId); return { sessionId }; }
+    async configure() { return []; }
+    async prompt(text: string) { if (text === 'active') await stalled; return { stopReason: 'end_turn' }; }
+    close() { this.closed = true; }
+  }
+  const connections: Session[] = [];
+  const runner = new AcpTaskRunner({ environment: {}, agent: 'claude', connectionFactory: () => {
+    const session = new Session(connections.length ? String(connections.length) : 'pinned');
+    connections.push(session); return session;
+  } });
+  t.after(() => { release(); runner.close(); });
+  const turn = async (id: string, resumeSessionId?: string) => {
+    const job = await runner.start({ id, prompt: id, conversationId: resumeSessionId || id, cwd: '/repo', resumeSessionId });
+    await new Promise(resolve => setImmediate(resolve));
+    return job;
+  };
+  for (const id of ['pinned', '1', '2', '3', '4', '5', '6', '7', '8', '9']) assert.equal((await turn(id)).status, 'completed');
+  assert.equal(connections[0].closed, false);
+  assert.equal(connections[1].closed, true);
+  assert.equal(connections[2].closed, false);
+  const active = await turn('active', '2');
+  assert.equal((await turn('competing', '2')).status, 'failed');
+  t.mock.timers.tick(15 * 60_000);
+  assert.equal(active.status, 'running');
+  assert.deepEqual(connections.filter(item => !item.closed).map(item => item.id), ['pinned', '2']);
+  release(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(active.status, 'completed');
+  assert.equal((await turn('resume-pinned', 'pinned')).status, 'completed');
+  assert.equal((await turn('resume-evicted', '1')).status, 'completed');
+  assert.deepEqual(loaded, ['1']);
+  runner.close();
+  assert.ok(connections.every(item => item.closed));
 });
 
 test('uncertain conversation and collaboration ACP session creation never falls back to creating another session', async () => {

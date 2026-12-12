@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { cp, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -75,6 +75,68 @@ test('detached transfer preserves the exact v1 snapshot and deduplicates origina
   assert.throws(() => restoreDetachedSnapshot(detached.manifest, new Map([[detached.objects[0]!.digest, Buffer.from('tampered')]])), { code: 'INVALID_BUNDLE' });
 });
 
+test('v4 deduplicates data URIs, Claude and ACP images including JSON tool results without reserializing evidence', () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+  const claude = { source: { data: png, media_type: 'image/png', type: 'base64' }, type: 'image' };
+  const acp = { data: png, type: 'image', mimeType: 'image/png' };
+  const uri = `data:image/png;base64,${png}`;
+  const snapshot = freezeSnapshot([
+    { source: 's', text: '  ' + JSON.stringify([{ type: 'input_image', image_url: uri }, claude, acp], null, 2) + '\n', role: 'user' },
+    { role: 'tool_result', text: JSON.stringify({ type: 'function_call_output', output: JSON.stringify({ content: [acp, claude] }, null, 2) }), source: 's' },
+    { line: 9, role: 'tool_result', source: 's', text: JSON.stringify({ sessionUpdate: 'tool_call_update', content: [{ type: 'content', content: acp }] }) },
+    { role: 'tool_result', source: 's', text: JSON.stringify({ type: 'tool_result', content: [claude, { type: 'text', text: uri }] }) }
+  ], ['s']);
+  const legacy = detachSnapshot(snapshot);
+  assert.deepEqual(legacy, detachSnapshot(snapshot, 3));
+  assert.equal(legacy.manifest.schemaVersion, 3);
+  assert.ok(JSON.stringify(legacy.manifest).includes(png));
+  const bundle = detachSnapshot(snapshot, 4);
+  assert.equal(bundle.manifest.schemaVersion, 4);
+  assert.deepEqual(bundle.objects, legacy.objects);
+  assert.equal(bundle.objects.length, 1);
+  assert.ok(!JSON.stringify(bundle.manifest).includes(png));
+  assert.equal(bundle.manifest.events.flatMap(item => item.segments).filter(item => item.type === 'object' && item.encoding === 'base64').length, 6);
+  assert.deepEqual(detachSnapshot(snapshot, 4).manifest, bundle.manifest);
+  const bytes = new Map(bundle.objects.map(item => [item.digest, item.data]));
+  for (const manifest of [legacy.manifest, bundle.manifest]) {
+    const restored = restoreDetachedSnapshot(JSON.parse(JSON.stringify(manifest)), bytes);
+    assert.equal(JSON.stringify(restored.entries), JSON.stringify(snapshot.entries));
+    assert.equal(restored.digest, snapshot.digest);
+  }
+  assert.throws(() => restoreDetachedSnapshot(bundle.manifest, new Map()), { code: 'INVALID_BUNDLE' });
+  assert.throws(() => restoreDetachedSnapshot(bundle.manifest, new Map([[bundle.objects[0].digest, Buffer.from('wrong')]])), { code: 'INVALID_BUNDLE' });
+});
+
+test('v4 leaves unrelated, escaped, malformed and mislabeled data intact', () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+  const block = { type: 'image', mimeType: 'image/png', data: png };
+  const texts = [
+    JSON.stringify({ type: 'text', text: JSON.stringify(block) }),
+    JSON.stringify([{ ...block, type: 'audio' }, { ...block, mimeType: 'image/jpeg' }, { ...block, data: 'invalid' }]),
+    JSON.stringify({ type: 'base64', media_type: 'image/png', data: png }),
+    JSON.stringify(block).replace(png, png.replace('/', '\\/')),
+    JSON.stringify(block).slice(0, -1)
+  ];
+  const snapshot = freezeSnapshot(texts.map(text => ({ role: 'tool_result', source: 's', text })), ['s']);
+  const bundle = detachSnapshot(snapshot, 4);
+  assert.equal(bundle.objects.length, 0);
+  assert.deepEqual(restoreDetachedSnapshot(bundle.manifest, new Map()), snapshot);
+});
+
+test('detached manifests reject unnegotiated encodings and excessive repeated object expansion before restoration', () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+  const snapshot = freezeSnapshot([{ role: 'user', source: 's', text: JSON.stringify([{ type: 'image', mimeType: 'image/png', data: png }]) }], ['s']);
+  const { manifestDigest, ...body } = detachSnapshot(snapshot, 4).manifest;
+  const signed = (value: object) => ({ ...value, manifestDigest: createHash('sha256').update(JSON.stringify(value)).digest('hex') });
+  assert.throws(() => verifyDetachedManifest(signed({ ...body, schemaVersion: 3 })), { code: 'INVALID_BUNDLE' });
+  const part = body.events[0].segments.find(item => item.type === 'object');
+  assert.ok(part);
+  const withSegments = (segments: unknown[]) => ({ ...body, events: [{ ...body.events[0], segments }] });
+  assert.throws(() => verifyDetachedManifest(signed(withSegments([{ ...part, encoding: 'unknown' }]))), { code: 'INVALID_BUNDLE' });
+  const huge = { ...withSegments(Array(1000).fill(part)), objects: [{ ...body.objects[0], bytes: 12 * 1024 * 1024 }] };
+  assert.throws(() => verifyDetachedManifest(signed(huge)), /展开/);
+});
+
 test('v3 offline bundle can be copied, verified and imported without replacing an existing snapshot', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'context-offline-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -121,6 +183,15 @@ test('bundle CLI exports, verifies and imports a snapshot independently of a tas
   const cli = (...args: string[]) => JSON.parse(execFileSync(process.execPath, ['--import', 'tsx', path.resolve('scripts/context-bundle.ts'), ...args],
     { cwd: path.resolve('.'), encoding: 'utf8' })) as Record<string, unknown>;
   assert.equal(cli('pack-snapshot', input, root, 'portable').digest, snapshot.digest);
+  assert.equal((await readDetachedBundleDirectory(path.join(root, 'portable'))).manifest.schemaVersion, 3);
+  const block = { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=' };
+  const withImages = freezeSnapshot([{ role: 'tool_result', source: 'session', text: JSON.stringify([block, block]) }], ['session']);
+  await writeFile(input, JSON.stringify(withImages));
+  assert.equal(cli('pack-snapshot', '--v4', input, root, 'images').digest, withImages.digest);
+  const images = await readDetachedBundleDirectory(path.join(root, 'images'));
+  assert.equal(images.manifest.schemaVersion, 4);
+  assert.equal(images.objects.length, 1);
+  assert.deepEqual(images.snapshot, withImages);
   assert.equal(cli('verify', path.join(root, 'portable')).digest, snapshot.digest);
   assert.equal(cli('import-snapshot', path.join(root, 'portable'), root, 'imported.json').digest, snapshot.digest);
   assert.deepEqual(JSON.parse(await readFile(path.join(root, 'imported.json'), 'utf8')), snapshot);
