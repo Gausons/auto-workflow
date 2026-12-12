@@ -1,4 +1,4 @@
-export function attachmentError(files: File[]): string {
+export function attachmentError(files: { size: number }[]): string {
   const mb = 1024 * 1024;
   if (files.length > 10 || files.some(file => file.size > 5 * mb) || files.reduce((sum, file) => sum + file.size, 0) > 10 * mb) {
     return '最多 10 个附件，单个不超过 5 MB，总计不超过 10 MB';

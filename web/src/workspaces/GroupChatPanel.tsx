@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router';
 import { agentDisplayName } from '../../../shared/agentLabels.js';
@@ -6,7 +6,7 @@ import { hasTaskText, isMentionStart, mentionedParticipants } from '../../../sha
 import type { GroupChatParticipant, GroupChatRoom } from '../../../shared/groupChatTypes.js';
 import { ApiError, apiRequest } from '../api/client.js';
 import { attachmentError } from '../components/fileAttachments.js';
-import { PendingChatAttachments } from './ChatAttachments.js';
+import { PendingChatAttachments, type ChatFileReferences, type PendingChatFile } from './ChatAttachments.js';
 import { GroupChatLog } from './GroupChatLog.js';
 import { GroupChatAgentForm } from './GroupChatAgentForm.js';
 import { chatRequestId, chatsKey, chatsPath, useChatWrite } from './groupChatApi.js';
@@ -17,6 +17,7 @@ interface PanelProps { workspaceId: string; canExecute: boolean; userId?: string
 interface RoomSummary { id: string; name: string; status: string; participants: GroupChatParticipant[] }
 const linkFor = (workspaceId: string, roomId: string) => new URL(`/space?${chatSearch(workspaceId, roomId)}`, location.origin).href;
 const targetLabel = (item: GroupChatParticipant) => `${agentDisplayName(item.agent, item.name)} · ${item.deviceId === 'local' ? '本机' : item.deviceId} · ${item.cwd}`;
+const sameIds = (a: string[], b: string[]) => a.length === b.length && a.every((id, index) => id === b[index]);
 
 function roomStatus(item: RoomSummary, active?: GroupChatRoom) {
   const status = active ? active.round?.status : item.status;
@@ -112,11 +113,12 @@ function Conversation({ room, workspaceId, canExecute, userId, copied, onCopy }:
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState('');
   const [intendedIds, setIntendedIds] = useState<string[]>([]);
+  const [agentMentionIds, setAgentMentionIds] = useState<string[]>();
   const sendKey = useRef('');
   const input = useRef<HTMLTextAreaElement>(null);
   const nextCaret = useRef<number | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
-  const [files, setFiles] = useState<File[]>([]);
+  const [files, setFiles] = useState<PendingChatFile[]>([]);
   const [fileError, setFileError] = useState('');
   const send = useChatWrite(workspaceId, `${chatsPath}/${room.id}/messages`);
   const stop = useChatWrite(workspaceId, `${chatsPath}/${room.id}/stop`);
@@ -125,7 +127,7 @@ function Conversation({ room, workspaceId, canExecute, userId, copied, onCopy }:
   const unresolved = room.messages.some(message => message.status === 'unknown' || message.status === 'running');
   const mentions = mentionedParticipants(draft, room.participants);
   const unmatched = !mentions.length && isMentionStart(draft, draft.lastIndexOf('@'));
-  const changed = intendedIds.length !== mentions.length || mentions.some((item, index) => item.id !== intendedIds[index]);
+  const changed = !sameIds(intendedIds, mentions.map(item => item.id));
   const blocked = mentions.length > 0 && (running || unresolved || !hasTaskText(draft, room.participants));
   const canSend = !busy && !fileError && (Boolean(draft.trim()) || files.length > 0) && !changed && !blocked;
   useLayoutEffect(() => {
@@ -134,16 +136,28 @@ function Conversation({ room, workspaceId, canExecute, userId, copied, onCopy }:
     input.current.setSelectionRange(nextCaret.current, nextCaret.current);
     nextCaret.current = null;
   });
-  function edit(value: string, participants = room.participants) {
+  const resetSend = send.reset;
+  const edit = useCallback((value: string, participants = room.participants) => {
     setDraft(value);
     // A participant added while the user is composing must not silently turn plain text into a task.
-    setIntendedIds(mentionedParticipants(value, participants).map(item => item.id));
+    const next = mentionedParticipants(value, participants).map(item => item.id);
+    setIntendedIds(ids => sameIds(ids, next) ? ids : next);
+    setAgentMentionIds(ids => next.length && next.every(id => ids?.includes(id)) ? ids : undefined);
     sendKey.current = '';
-    send.reset();
+    resetSend();
+  }, [room.participants, resetSend]);
+  function allowMentions(enabled: boolean) {
+    // Room refreshes must never extend an existing grant to newly added Agents.
+    setAgentMentionIds(enabled ? room.participants.map(item => item.id) : undefined);
+    sendKey.current = '';
+    resetSend();
   }
-  function mention(item: GroupChatParticipant) {
-    const start = input.current?.selectionStart ?? draft.length;
-    const end = input.current?.selectionEnd ?? start;
+  const mention = useCallback((item: GroupChatParticipant, append = false) => {
+    const field = input.current;
+    if (!field) return;
+    const draft = field.value;
+    const start = append ? draft.length : field.selectionStart;
+    const end = append ? draft.length : field.selectionEnd;
     const before = draft.slice(0, start);
     const at = before.lastIndexOf('@');
     const partial = isMentionStart(before, at) && item.name.toLowerCase().startsWith(before.slice(at + 1).toLowerCase());
@@ -153,7 +167,7 @@ function Conversation({ room, workspaceId, canExecute, userId, copied, onCopy }:
     if (value.length > 12000) return;
     nextCaret.current = inserted.length;
     edit(value);
-  }
+  }, [edit]);
   function closeAgentForm(item?: GroupChatParticipant) {
     setAdding(false);
     if (item && isMentionStart(draft, draft.length - 1) && draft.length + item.name.length < 12000) {
@@ -161,28 +175,43 @@ function Conversation({ room, workspaceId, canExecute, userId, copied, onCopy }:
       edit(`${draft}${item.name} `, [...room.participants, item]);
     }
   }
-  function updateFiles(next: File[]) {
+  const updateFiles = useCallback((next: PendingChatFile[]) => {
     if (busy) return;
     const error = attachmentError(next);
     setFileError(error);
     if (error) return;
     setFiles(next);
     sendKey.current = '';
-    send.reset();
-  }
+    resetSend();
+  }, [busy, resetSend]);
+  const references = useMemo<ChatFileReferences>(() => ({
+    ids: files.flatMap(file => 'id' in file ? [file.id] : []),
+    disabled: busy,
+    targets: changed ? [] : room.participants.filter(item => !intendedIds.includes(item.id)),
+    mention: item => mention(item, true),
+    add: file => updateFiles([...files, file])
+  }), [files, busy, changed, room.participants, intendedIds, mention, updateFiles]);
   function appendFiles(selected: FileList | null) {
-    if (selected?.length) updateFiles([...files, ...Array.from(selected)]);
+    if (!selected?.length) return;
+    // The server delivers new uploads first, followed by the referenced files.
+    const index = files.length - references.ids.length;
+    updateFiles([...files.slice(0, index), ...Array.from(selected), ...files.slice(index)]);
   }
   function submit(event: React.FormEvent) {
     event.preventDefault();
     if (!canSend) return;
     sendKey.current ||= chatRequestId();
-    send.mutate({ message: draft, files, participantIds: intendedIds, requestId: sendKey.current, revision: room.revision }, {
+    const uploads = files.filter((file): file is File => !('id' in file));
+    send.mutate({
+      message: draft, files: uploads, ...(references.ids.length && { attachmentIds: references.ids }),
+      ...(agentMentionIds && { agentMentionIds }),
+      participantIds: intendedIds, requestId: sendKey.current, revision: room.revision
+    }, {
       onSuccess: () => { nextCaret.current = 0; setFiles([]); setFileError(''); edit(''); }
     });
   }
   return <>
-    <GroupChatLog room={room} userId={userId} canExecute={canExecute} hidden={canExecute && adding} copied={copied} onCopy={onCopy} />
+    <GroupChatLog room={room} userId={userId} references={canExecute ? references : undefined} hidden={canExecute && adding} copied={copied} onCopy={onCopy} />
     {canExecute && adding ? <GroupChatAgentForm workspaceId={workspaceId} room={room} onClose={closeAgentForm} /> : <>
       {canExecute ? <form className={styles.composer} onSubmit={submit}
         onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
@@ -229,6 +258,16 @@ function Conversation({ room, workspaceId, canExecute, userId, copied, onCopy }:
             {blocked ? (running || unresolved ? '当前任务尚未结束，暂时无法发起新任务。' : '请在 @Agent 后输入任务内容。') :
               <>将执行任务 {mentions.map(targetLabel).join(' → ')}</>}
           </div>}
+        {!changed && mentions.length > 0 && room.participants.length > 1 && <div className={styles.collaboration}>
+          <label><input type="checkbox" checked={!!agentMentionIds} disabled={busy}
+            onChange={event => allowMentions(event.target.checked)} />允许 Agent 互相 @</label>
+          <span>仅本轮</span>
+          {agentMentionIds && <div role="note" aria-label="本轮协作范围" className={styles.scope}>
+            {room.participants.filter(item => agentMentionIds.includes(item.id)).map(item =>
+              <span key={item.id} title={targetLabel(item)}>@{item.name} </span>)}
+            可在回复末行 @ 另一位 Agent 执行任务，共享原消息附件和发起方本次的交付文件。最多 6 次，同方向限 1 次。
+          </div>}
+        </div>}
         <div className={styles.input}>
           <textarea ref={input} aria-label="聊天消息" required={!files.length} rows={2} maxLength={12000} value={draft} disabled={send.isPending}
             onChange={event => edit(event.target.value)} placeholder="发消息，或 @Agent 执行任务"

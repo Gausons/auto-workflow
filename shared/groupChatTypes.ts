@@ -13,6 +13,7 @@ export interface GroupChatParticipant {
 }
 export interface GroupChatAttachment {
   id: string;
+  sourceId?: string;
   name: string;
   size: number;
   sha256: string;
@@ -24,7 +25,15 @@ export interface GroupChatMessage {
   authorId: string;
   authorName: string;
   text: string;
+  /** Human-selected participants and the fixed allowlist for this round only. */
+  participantIds?: string[];
+  agentMentionIds?: string[];
+  /** The Agent message that asked this participant to join the round. */
+  replyToId?: string;
+  mentionNote?: string;
   attachments?: GroupChatAttachment[];
+  deliveryError?: string;
+  deliveryFingerprint?: string;
   createdAt: string;
   status: 'pending' | 'running' | 'completed' | 'failed' | 'unknown' | 'stopped';
   executionId?: string;

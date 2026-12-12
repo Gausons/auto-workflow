@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createGroupChats } from '../src/groupChats.js';
+import { stageChatDelivery } from '../src/groupChatAttachments.js';
 import { createTaskCenter } from '../src/taskCenter.js';
 import { createCodexExecution, recordExecution } from '../src/codexExecution.js';
 import type { AgentProject, Execution } from '../shared/taskTypes.js';
@@ -61,8 +62,337 @@ async function fileFixture(t: TestContext) {
   const f = await fixture(t, root);
   const files = [{ name: '文档.txt', data: Buffer.from('附件测试').toString('base64') }, { name: '文档.txt', data: '' }];
   const send = async (input: unknown) => f.service.send(f.id, input, f.actor);
-  return { ...f, root, files, send };
+  const complete = async (delivery: Awaited<ReturnType<typeof stageChatDelivery>>, output = '报告已生成') => {
+    const job = f.launched.at(-1)!;
+    try {
+      f.database.mutateTaskCenter(f.tenantId, data => {
+        recordExecution(data, { ...job, status: 'completed', output });
+        delivery.commit(data);
+      });
+    } finally { await delivery.cleanup(); }
+  };
+  const reply = async (output: string, files: { name: string; data: string }[] = []) =>
+    complete(await stageChatDelivery({ ...f.options, executionId: f.launched.at(-1)!.id, files }), output);
+  const room = () => f.service.detail(f.id).room;
+  return { ...f, root, files, send, complete, reply, room };
 }
+
+async function deliveryFixture(t: TestContext) {
+  const f = await fileFixture(t);
+  await f.send({ requestId: randomUUID(), revision: 1, message: '@同事 1 生成报告' });
+  await f.service.progress();
+  const job = f.launched[0];
+  assert.equal(job.chatDelivery, true);
+  const receipt = { ...f.options, executionId: job.id };
+  return { ...f, job, receipt };
+}
+
+// Recording a follow-up and preparing its execution may require separate ticks.
+async function advance(...workers: ReturnType<typeof createGroupChats>[]) {
+  for (let i = 0; i < 2; i++) await Promise.all(workers.map(worker => worker.progress()));
+}
+
+test('Agent file receipts are bound to their own execution and concurrent retries never overwrite a committed file', async t => {
+  const f = await deliveryFixture(t);
+  const input = { ...f.receipt, files: f.files };
+  const conflict = { ...input, files: [{ ...f.files[0], data: 'YQ==' }] };
+  const [first, replay, other] = await Promise.all([stageChatDelivery(input), stageChatDelivery(input), stageChatDelivery(conflict)]);
+  const revision = f.room().revision;
+  await f.complete(first);
+  await f.complete(replay);
+  await assert.rejects(f.complete(other), { statusCode: 409 });
+  await assert.rejects(stageChatDelivery(conflict), { statusCode: 409 });
+  assert.equal(f.room().revision, revision + 1);
+  assert.equal((await readdir(f.root)).length, 1);
+  const message = f.room().messages[1];
+  assert.equal(message.status, 'completed');
+  assert.equal(message.attachments?.length, 2);
+  assert.equal(message.executionId, f.job.id);
+  assert.equal(message.taskId, f.job.taskId);
+  const reopened = createGroupChats(f.options);
+  t.after(() => reopened.close());
+  assert.deepEqual(await reopened.attachment(f.id, message.attachments[0].id), f.files[0]);
+  assert.deepEqual(await reopened.attachment(f.id, message.attachments[1].id), f.files[1]);
+  assert.ok(!JSON.stringify(f.room()).includes(f.files[0].data));
+  await f.service.progress();
+  await f.complete(await stageChatDelivery(input));
+  assert.equal((await readdir(f.root)).length, 1);
+  assert.equal(f.launched.length, 1);
+});
+
+test('stopped, mismatched, revoked and rolled back Agent deliveries leave no downloads or staged files', async t => {
+  const f = await deliveryFixture(t);
+  const stage = () => stageChatDelivery({ ...f.receipt, files: f.files });
+  const transient = await stage();
+  assert.throws(() => f.database.mutateTaskCenter(f.tenantId, data => {
+    recordExecution(data, { ...f.job, status: 'completed' });
+    transient.commit(data);
+    throw new Error('rollback');
+  }), /rollback/);
+  await transient.cleanup();
+  for (const change of [{ taskId: randomUUID() }, { requestId: randomUUID() }, { sharedDeviceMemberId: f.actor.id }, { chatDelivery: undefined }]) {
+    const delivery = await stage(), data = f.database.readTaskCenter(f.tenantId);
+    Object.assign(data.executions[0], change, { status: 'completed' });
+    delivery.commit(data);
+    assert.equal(data.groupChatRooms![0].messages[1].attachments, undefined);
+    await delivery.cleanup();
+  }
+  const late = await stage();
+  await f.service.stop(f.id, { roundId: f.room().round?.id }, f.actor);
+  await f.complete(late);
+  assert.equal(f.room().messages[1].attachments, undefined);
+  assert.deepEqual(await readdir(f.root), []);
+});
+
+test('a failed delivery preserves the completed reply, exposes a delivery error and never restarts the Agent', async t => {
+  const f = await deliveryFixture(t);
+  const bad = { ...f.receipt, files: [{ name: '../escape', data: 'YQ==' }] };
+  await f.complete(await stageChatDelivery(bad));
+  await f.service.progress(); await f.service.progress();
+  const reply = f.room().messages[1];
+  assert.equal(reply.status, 'completed');
+  assert.equal(reply.text, '报告已生成');
+  assert.match(reply.deliveryError || '', /附件名称无效/);
+  assert.deepEqual(reply.attachments, []);
+  assert.deepEqual(await readdir(f.root), []);
+  assert.equal(f.launched.length, 1);
+});
+
+test('failed storage records a retryable receipt without persisting the submitted bytes', async t => {
+  const f = await deliveryFixture(t);
+  const input = { ...f.receipt, files: f.files };
+  await f.complete(await stageChatDelivery({ ...input, attachmentRoot: undefined }));
+  const original = f.room().messages[1];
+  assert.match(original.deliveryError || '', /附件存储/);
+  assert.ok(!JSON.stringify(original).includes(f.files[0].data));
+  await f.complete(await stageChatDelivery(input));
+  assert.deepEqual(f.room().messages[1], original);
+  await assert.rejects(stageChatDelivery({ ...input, files: [] }), { statusCode: 409 });
+  assert.deepEqual(await readdir(f.root), []);
+});
+
+test('only the claiming device may deliver files and old connectors or explicit collection errors remain visible', async t => {
+  const f = await fileFixture(t), operator = await addOperator(f);
+  const center = createTaskCenter({ database: f.database, tenantId: f.tenantId, history: { catalog: async () => ({ sessions: [], providers: [] }) } });
+  const project = { id: 'codex', agent: 'codex', name: '项目', cwd: '/repo' };
+  await center.command({ action: 'heartbeat', deviceId: 'remote', name: '研发机', agents: ['codex'], sessions: [], codexProjects: [project] }, f.actor);
+  const execution = createCodexExecution({ database: f.database, tenantId: f.tenantId, attachmentRoot: f.root, workspace: () => process.cwd(),
+    runnerFactory: () => ({ projects: async () => [], close() {} }) });
+  const service = createGroupChats({ ...f.options, execution });
+  t.after(async () => { service.close(); await execution.close(); });
+  const { id } = await service.create({ requestId: randomUUID(), participants: [{ name: '远端', deviceId: 'remote', projectId: project.id }] }, f.actor);
+  const room = () => service.detail(id).room;
+  for (const [report, expected] of [[{}, /升级/], [{ chatDeliveryError: 'limit' }, /超出限制/], [{ chatDeliveryError: 'invalid' }, /隐藏文件/]] as const) {
+    service.send(id, { message: '@远端 生成文件', requestId: randomUUID(), revision: room().revision }, f.actor);
+    await service.progress();
+    const executionId = room().messages.at(-1)!.executionId!;
+    await execution.action({ action: 'claim', executionId }, f.actor);
+    const request = { action: 'report', executionId, report: { status: 'completed', output: '已执行', ...report } };
+    await assert.rejects(execution.action({ ...request, report: { status: 'completed', chatFiles: f.files } }, operator), { statusCode: 403 });
+    await assert.rejects(execution.action({ ...request, report: { status: 'completed', chatDeliveryError: 'unexpected' } }, f.actor), { statusCode: 400 });
+    assert.equal(room().messages.at(-1)?.attachments, undefined);
+    await execution.action(request, f.actor);
+    await execution.action(request, f.actor);
+    await service.progress();
+    const reply = room().messages.at(-1)!;
+    assert.equal(reply.status, 'completed');
+    assert.match(reply.deliveryError || '', expected);
+    assert.deepEqual(reply.attachments, []);
+  }
+  assert.deepEqual(await readdir(f.root), []);
+});
+
+test('messages snapshot referenced Agent and human files, with uploads, preserving provenance and idempotency', async t => {
+  const f = await deliveryFixture(t);
+  await f.complete(await stageChatDelivery({ ...f.receipt, files: f.files }));
+  await f.service.progress();
+  const agentFile = f.room().messages[1].attachments![0];
+  await f.send({ requestId: randomUUID(), revision: f.room().revision, attachments: [f.files[1]] });
+  const humanFile = f.room().messages[2].attachments![0];
+  const input = {
+    requestId: randomUUID(), revision: f.room().revision, message: '@同事 2 汇总',
+    attachments: [{ name: '补充.md', data: 'YQ==' }], attachmentIds: [agentFile.id, humanFile.id]
+  };
+  for (const attachmentIds of [null, 'invalid', ['../escape'], [agentFile.id, agentFile.id], Array.from({ length: 10 }, () => randomUUID())]) {
+    await assert.rejects(f.send({ ...input, attachmentIds }), { statusCode: 400 });
+  }
+  await assert.rejects(f.send({ ...input, attachmentIds: [randomUUID()] }), { statusCode: 404 });
+  const tooBig = { name: 'data', data: Buffer.alloc(5 * 1024 * 1024).toString('base64') };
+  await assert.rejects(f.send({ ...input, attachments: [tooBig, tooBig] }), { statusCode: 413 });
+  await Promise.all([f.send(input), f.send(input)]);
+  const copies = f.room().messages[3].attachments!;
+  assert.deepEqual(copies.map(item => item.sourceId), [undefined, agentFile.id, humanFile.id]);
+  assert.notEqual(copies[1].id, agentFile.id);
+  assert.equal((await readdir(f.root)).length, 3);
+  await assert.rejects(f.send({ ...input, attachmentIds: [humanFile.id, agentFile.id] }), { statusCode: 409 });
+  await assert.rejects(f.send({ ...input, attachmentIds: [], attachments: [...input.attachments, ...f.files] }), { statusCode: 409 });
+  const folder = (await readdir(f.root)).find(item => item.endsWith(agentFile.id))!;
+  await writeFile(path.join(f.root, folder, '1-文档.txt'), 'tampered');
+  await f.send(input);
+  await assert.rejects(f.send({ requestId: randomUUID(), revision: f.room().revision, attachmentIds: [agentFile.id] }), /完整性/);
+  assert.deepEqual(await f.service.attachment(f.id, copies[1].id), f.files[0]);
+  await f.service.progress();
+  const job = f.launched[1];
+  assert.deepEqual(job.attachments?.map(file => file.name), ['补充.md', '文档.txt', '文档.txt']);
+  assert.equal(await readFile(job.attachments![1].path, 'utf8'), '附件测试');
+});
+
+test('authorized Agent replies route once across workers, forwarding only the original files and immediate sender’s delivery', async t => {
+  const f = await fileFixture(t), other = createGroupChats(f.options);
+  t.after(() => other.close());
+  const [one, two] = f.room().participants;
+  const input = {
+    requestId: randomUUID(), revision: 1, message: '@同事 1 编写报告并请同事评审', attachments: [f.files[0]],
+    participantIds: [one.id], agentMentionIds: [one.id, two.id]
+  };
+  await f.send(input);
+  await f.service.progress();
+  await f.send({ requestId: randomUUID(), revision: f.room().revision, message: '另一话题', attachments: [{ name: '无关.txt', data: '' }] });
+  await f.reply('报告已完成。\n@同事 2 请评审报告', [{ name: '报告.md', data: 'YQ==' }]);
+  await advance(f.service, other);
+  assert.deepEqual(f.launched.map(job => job.agent), ['codex', 'claude']);
+  const review = f.launched[1];
+  assert.match(review.prompt, /你受邀参与本轮任务/);
+  assert.match(review.prompt, /可邀请一位同伴.*同事 1/);
+  assert.match(review.prompt, /请评审报告/);
+  assert.doesNotMatch(review.prompt, /另一话题|无关.txt/);
+  assert.deepEqual(review.attachments?.map(file => file.name), ['文档.txt', '报告.md']);
+  assert.equal(await readFile(review.attachments![1].path, 'utf8'), 'a');
+  await f.send(input);
+  await assert.rejects(f.send({ ...input, agentMentionIds: undefined }), { statusCode: 409 });
+  await f.reply('评审完毕。\n@同事 1：请修订', [{ name: '意见.md', data: 'Yg==' }]);
+  await advance(other, f.service);
+  assert.deepEqual(f.launched.map(job => job.agent), ['codex', 'claude', 'codex']);
+  assert.match(f.launched[2].prompt, /本轮已无可用的协作邀请/);
+  assert.deepEqual(f.launched[2].attachments?.map(file => file.name), ['文档.txt', '意见.md']);
+  assert.equal(await readFile(f.launched[2].attachments![1].path, 'utf8'), 'b');
+  await f.reply('@同事 2 请再次评审');
+  await advance(f.service, other);
+  await f.send(input);
+  const room = f.room(), agents = room.messages.filter(message => message.role === 'agent');
+  assert.equal(room.round?.status, 'completed');
+  assert.equal(agents.length, 3);
+  assert.match(agents.at(-1)?.mentionNote || '', /重复/);
+  assert.ok(agents.every(message => message.roundId === input.requestId));
+  assert.deepEqual(agents.map(message => message.replyToId), [undefined, agents[0].id, agents[1].id]);
+  assert.deepEqual(agents.map(message => message.executionId), f.launched.map(job => job.id));
+  assert.equal(f.database.readTaskCenter(f.tenantId).tasks.length, 3);
+});
+
+test('a directly queued recipient keeps its message identity and remains part of the original request on replay', async t => {
+  const f = await fileFixture(t);
+  const ids = f.room().participants.map(item => item.id);
+  const input = { requestId: randomUUID(), revision: 1, message: '@同事 1 起草，@同事 2 评审', participantIds: ids, agentMentionIds: ids };
+  await f.send(input);
+  const [, source, pending] = f.room().messages;
+  await f.service.progress();
+  await f.reply('@同事 2 请检查草稿', f.files);
+  await advance(f.service);
+  assert.equal(f.launched[1].requestId, pending.id);
+  assert.equal(f.room().messages[2].replyToId, source.id);
+  assert.equal(f.launched[1].attachments?.length, 2);
+  await f.reply('评审通过');
+  await advance(f.service);
+  await f.send(input);
+  await assert.rejects(f.send({ ...input, participantIds: [ids[0]] }), { statusCode: 409 });
+  assert.equal(f.room().round?.status, 'completed');
+  assert.equal(f.room().messages.length, 3);
+  assert.equal(f.launched.length, 2);
+});
+
+test('Agent mentions require explicit authorization and a standalone, single-recipient final instruction', async t => {
+  const f = await fileFixture(t);
+  await f.service.addParticipant(f.id, { requestId: randomUUID(), revision: 1, participant: { ...f.input.participants[0], name: '同事 3' } }, f.actor);
+  const [one, two, three] = f.room().participants.map(item => item.id);
+  const task = { requestId: randomUUID(), revision: 2, message: '@同事 1 起草' };
+  await assert.rejects(f.send({ ...task, message: '普通消息', agentMentionIds: [one, two] }), { statusCode: 400 });
+  await assert.rejects(f.send({ ...task, agentMentionIds: [two, three] }), { statusCode: 400 });
+  await assert.rejects(f.send({ ...task, message: '@同事 1 @同事 3 起草', agentMentionIds: [one, two] }), { statusCode: 400 });
+  await f.send(task);
+  await f.service.progress();
+  await f.reply('@同事 2 请评审');
+  await advance(f.service);
+  assert.equal(f.room().round?.status, 'completed');
+  await assert.rejects(f.send({ ...task, agentMentionIds: [one, two] }), { statusCode: 409 });
+  const outputs = [
+    '已咨询 @同事 2 请评审', '@同事 2 请评审\n这里只是示例', '示例\n```text\n@同事 2 请评审',
+    '@同事 2 @同事 1 请评审', '@同事 2', '@同事 2，昨日完成。', '@同事 1 请复查', '@同事 3 请评审'
+  ];
+  for (const output of outputs) {
+    const input = { ...task, requestId: randomUUID(), revision: f.room().revision, agentMentionIds: [one, two] };
+    await f.send(input);
+    await f.service.progress();
+    await f.reply(output);
+    await advance(f.service);
+    assert.equal(f.room().round?.status, 'completed', output);
+    assert.equal(f.room().messages.filter(message => message.roundId === input.requestId).length, 2, output);
+    await assert.rejects(f.send({ ...input, agentMentionIds: [one, three] }), { statusCode: 409 });
+  }
+  assert.equal(f.launched.length, outputs.length + 1);
+});
+
+test('one round allows at most six Agent handoffs even across distinct directed pairs', async t => {
+  const f = await fileFixture(t);
+  for (const name of ['同事 3', '同事 4']) {
+    await f.service.addParticipant(f.id, { requestId: randomUUID(), revision: f.room().revision, participant: { ...f.input.participants[0], name } }, f.actor);
+  }
+  await f.send({ requestId: randomUUID(), revision: f.room().revision, message: '@同事 1 组织评审', agentMentionIds: f.room().participants.map(item => item.id) });
+  await f.service.progress();
+  for (const recipient of [2, 3, 1, 3, 2, 1, 4]) {
+    await f.reply(`@同事 ${recipient} 请继续`);
+    await advance(f.service);
+  }
+  assert.equal(f.room().round?.status, 'completed');
+  assert.match(f.room().messages.at(-1)?.mentionNote || '', /上限/);
+  assert.deepEqual(f.launched.map(job => job.agentLabel), [1, 2, 3, 1, 3, 2, 1].map(n => `同事 ${n}`));
+});
+
+test('a tampered Agent delivery blocks the requested follow-up without launching a file-less replacement', async t => {
+  const f = await fileFixture(t);
+  await f.send({ requestId: randomUUID(), revision: 1, message: '@同事 1 起草', agentMentionIds: f.room().participants.map(item => item.id) });
+  await f.service.progress();
+  await f.reply('@同事 2 请评审', f.files);
+  await writeFile(path.join(f.root, (await readdir(f.root))[0], '1-文档.txt'), Buffer.alloc(Buffer.byteLength('附件测试')));
+  await advance(f.service);
+  assert.equal(f.room().round?.status, 'blocked');
+  assert.match(f.room().messages.at(-1)?.detail || '', /完整性/);
+  assert.equal(f.launched.length, 1);
+});
+
+test('stopped rounds, incomplete deliveries, changed devices and uncertain replies cannot launch a mentioned Agent', async t => {
+  const f = await fileFixture(t);
+  const start = async () => {
+    const requestId = randomUUID();
+    await f.send({ requestId, revision: f.room().revision, message: '@同事 1 起草', agentMentionIds: f.room().participants.map(item => item.id) });
+    await f.service.progress();
+    return requestId;
+  };
+  const output = '@同事 2 请评审';
+  const roundId = await start();
+  await f.reply(output);
+  await f.service.stop(f.id, { roundId }, f.actor);
+  await advance(f.service);
+  assert.equal(f.room().round?.status, 'stopped');
+  assert.equal(f.launched.length, 1);
+  await start();
+  await f.complete(await stageChatDelivery({ ...f.options, executionId: f.launched.at(-1)!.id, deliveryError: '连接器待升级' }), output);
+  await advance(f.service);
+  assert.match(f.room().messages.at(-1)?.mentionNote || '', /回传/);
+  assert.equal(f.launched.length, 2);
+  await start();
+  await f.reply(output);
+  const { projects } = await f.execution.targets();
+  f.setProjects(projects.map(item => item.agent === 'claude' ? { ...item, online: false } : item));
+  await advance(f.service);
+  assert.equal(f.room().round?.status, 'blocked');
+  assert.equal(f.launched.length, 3);
+  f.setProjects(projects);
+  await start();
+  f.finish('unknown', output);
+  await advance(f.service);
+  assert.equal(f.room().round?.status, 'blocked');
+  assert.equal(f.launched.length, 4);
+});
 
 test('chat files survive restart and duplicate or conflicting sends leave only committed files', async t => {
   const f = await fileFixture(t);
@@ -276,6 +606,7 @@ test('already queued discussion rounds never become execution requests after an 
   });
   await f.service.progress();
   assert.match(f.launched[0].prompt, /只讨论并输出观点，不修改文件或执行命令/);
+  assert.equal(f.launched[0].chatDelivery, undefined);
   assert.match(f.launched[0].prompt, /请讨论计划/);
 });
 
@@ -295,7 +626,7 @@ test('adding an Agent rechecks revision after target discovery and rejects inval
 test('only the member who added a remote Agent can use their external directory grant', async t => {
   const f = await fixture(t), { service, database, actor, id, tenantId } = f;
   const member = await addOperator(f);
-  f.setProjects([{ id: 'codex', agent: 'codex', deviceId: 'remote', cwd: '/repo', online: true }]);
+  f.setProjects([...(await f.execution.targets()).projects, { id: 'codex', agent: 'codex', deviceId: 'remote', cwd: '/repo', online: true }]);
   const grant = { id: randomUUID(), deviceId: 'remote', projectId: 'codex', requestedBy: member.id, cwd: '/selected', status: 'completed' as const, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
   database.mutateTaskCenter(tenantId, data => { data.directoryRequests = [grant]; });
   const participant = { name: '远端', deviceId: grant.deviceId, projectId: grant.projectId, directoryRequestId: grant.id, cwd: grant.cwd };
@@ -306,6 +637,8 @@ test('only the member who added a remote Agent can use their external directory 
   await assert.rejects(service.addParticipant(id, add, actor), { statusCode: 409 });
   const send = { revision: 2, requestId: randomUUID(), message: '@远端 检查项目' };
   assert.throws(() => service.send(id, send, actor), { statusCode: 403 });
+  const delegate = { ...send, message: '@同事 1 起草', agentMentionIds: [service.detail(id).room.participants[0].id, added.participant.id] };
+  await assert.rejects(async () => service.send(id, delegate, actor), { statusCode: 403 });
   assert.equal(service.detail(id).room.messages.length, 0);
   service.send(id, send, member);
   await service.progress();
@@ -317,6 +650,15 @@ test('only the member who added a remote Agent can use their external directory 
   service.send(id, { revision: revision(), requestId: randomUUID(), message: '@项目内 检查' }, actor);
   await service.progress();
   assert.equal(f.launched[1].directoryRequestId, undefined);
+  f.finish(); await service.progress();
+  await service.send(id, { ...delegate, requestId: randomUUID(), revision: revision() }, member);
+  await service.progress();
+  f.finish('completed', '@远端 请检查');
+  database.mutateTaskCenter(tenantId, data => { data.directoryRequests = []; });
+  await advance(service);
+  assert.equal(service.detail(id).room.round?.status, 'blocked');
+  assert.match(service.detail(id).room.messages.at(-1)?.detail || '', /目录/);
+  assert.equal(f.launched.length, 3);
 });
 
 test('group chat persists an idempotent round and agents read preceding replies in order', async t => {

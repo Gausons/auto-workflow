@@ -321,9 +321,9 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
       sendJson(res, 200, resolveUnknownExecution(database, tenant.id, requestIdentity.getStore()!.user.id, input)); return;
     }
     if (url.pathname === '/api/task-center/execution-action') {
-      const input = await readDeviceCommand(8_000_000), actor = requestIdentity.getStore()!.user;
+      const input = await readDeviceCommand(16_000_000), actor = requestIdentity.getStore()!.user;
       const target = connectorActionAllowed(url.pathname, input.action) ? workFor(input.action === 'report' ? 'report' : 'execution', input.executionId, actor) : { services: deviceServices, actor };
-      sendJson(res, 200, await target.services.execution.action(input, target.actor)); return;
+      sendJson(res, 200, await target.services.execution.action(input, { ...target.actor, connectorDeviceId: requestIdentity.getStore()?.connectorDeviceId })); return;
     }
     if (url.pathname === '/api/task-center') {
       const principal = requestIdentity.getStore()!;
@@ -856,7 +856,8 @@ async function ensureBugAttachmentsLoaded(bug: RuntimeIssue) {
       try {
         const job = database.readTaskCenter(target.tenantId).executions?.find(item => item.id === input.executionId);
         if (!job || job.deviceId !== deviceId) throw httpError(403, '执行不属于此设备');
-        await target.services.execution.action({ ...input, action: 'report', report: input.report as Parameters<typeof codexExecution.action>[0]['report'] }, target.actor);
+        await target.services.execution.action({ ...input, action: 'report', report: input.report as Parameters<typeof codexExecution.action>[0]['report'] },
+          { ...target.actor, connectorDeviceId: principal.connectorDeviceId });
       } catch (error) {
         status = error instanceof Error && 'statusCode' in error && typeof error.statusCode === 'number' ? error.statusCode : 500;
         throw error;
@@ -883,7 +884,7 @@ async function ensureBugAttachmentsLoaded(bug: RuntimeIssue) {
       deviceControl.close();
       for (const done of gitWaits) done();
       await vectorSearch.close();
-      clearInterval(conversationTimer); conversations.close(); codexExecution.close(); configureScheduler(false); assignmentJobSeq++; await persistIssueState(); closing = true;
+      clearInterval(conversationTimer); conversations.close(); await codexExecution.close(); configureScheduler(false); assignmentJobSeq++; await persistIssueState(); closing = true;
     }
   };
 }

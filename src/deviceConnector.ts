@@ -349,6 +349,10 @@ async function runAuthenticatedConnector({ environment, once, renewable, signal,
   let feedback: SendExecutionFeedback | undefined, wakeControls = () => {};
   const workerRequest: Request = async (method, body, endpoint) => {
     if (!shuttingDown && method === 'POST' && endpoint === '/api/task-center/execution-action' && record(body).action === 'report') {
+      // Delivery files can total 10 MiB before base64 encoding, above the
+      // WebSocket frame limit. Send the original receipt once over HTTP.
+      const files = record(record(body).report).chatFiles;
+      if (Array.isArray(files) && files.length) return request(method, body, endpoint);
       if (!feedback) throw new Error('WebSocket 尚未连接，执行回报保留待重试');
       return feedback(body as ExecutionFeedback);
     }

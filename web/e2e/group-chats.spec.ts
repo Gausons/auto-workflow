@@ -66,10 +66,36 @@ test('team members share files, read long Markdown replies and run tasks only wi
   };
   const { id: roomId, link } = await createRoom();
   const detail = async () => (await (await request.get(`/api/workspaces/chats/${roomId}`, { headers })).json() as { room: GroupChatRoom }).room;
+  const messagePath = `/api/workspaces/chats/${roomId}/messages`;
+  const nextMessage = () => page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith(messagePath));
+  const browserFiles: string[] = [];
+  page.on('request', req => {
+    if (req.method() === 'GET' && new URL(req.url()).pathname.startsWith(`/api/workspaces/chats/${roomId}/attachments/`)) browserFiles.push(req.url());
+  });
+  page.on('download', download => browserFiles.push(download.suggestedFilename()));
+  const action = async (executionId: string, action: 'claim' | 'attachments' | 'report', report?: object) => {
+    const response = await request.post('/api/task-center/execution-action', { headers: deviceHeaders, data: { action, executionId, report } });
+    expect(response.ok(), await response.text()).toBeTruthy();
+    return response;
+  };
+  const claim = async (index: number) => {
+    let executionId = '';
+    await expect.poll(async () => {
+      const room = await detail();
+      const agents = room.messages.filter(item => item.roundId === room.round?.id && item.role === 'agent');
+      executionId = agents[index]?.executionId || '';
+      return executionId;
+    }, { timeout: 10_000 }).not.toBe('');
+    const { job } = await (await action(executionId, 'claim')).json() as { job: Execution };
+    expect(job.id).toBe(executionId);
+    expect(job.chatDelivery).toBe(true);
+    return job;
+  };
   await expect(page.getByRole('heading', { name: '聊天室 1', exact: true })).toBeVisible();
   const composer = page.getByLabel('聊天消息', { exact: true });
   const send = page.getByRole('button', { name: '发送', exact: true });
   const log = page.getByRole('log', { name: '聊天记录' });
+  const allowMentions = page.getByRole('checkbox', { name: '允许 Agent 互相 @' });
   const opening = '今天先确认灰度发布的范围。';
   await composer.fill(opening);
   await send.click();
@@ -119,6 +145,7 @@ test('team members share files, read long Markdown replies and run tasks only wi
   await expect(reviewer).toBeVisible();
   await expect(composer).toHaveValue('');
   await composer.fill('先在测试环境验证。');
+  await expect(allowMentions).toBeHidden();
   await send.click();
   await expect(log).toContainText('先在测试环境验证。');
   expect((await detail()).messages.map(message => message.role)).toEqual(['user', 'user', 'user']);
@@ -126,6 +153,7 @@ test('team members share files, read long Markdown replies and run tasks only wi
   await page.getByLabel('聊天附件', { exact: true }).setInputFiles(taskFile);
   await expect(page.getByRole('button', { name: `移除 ${taskFile.name}`, exact: true })).toBeVisible();
   await composer.fill('@方案设计师 @安全评审员 请编写并检查发布清单');
+  await expect(allowMentions).not.toBeChecked();
   await send.click();
   const stop = page.getByRole('button', { name: '停止执行', exact: true });
   await expect(stop).toBeVisible();
@@ -138,33 +166,30 @@ test('team members share files, read long Markdown replies and run tasks only wi
     { width: 390, title: '发布方案', summary: '建议先灰度发布并准备回滚方案。' },
     { width: 1440, title: '安全评审', summary: '同意灰度，发布前补充权限隔离检查。' }
   ];
+  const artifact = { name: '灰度发布与回滚方案.html', data: Buffer.from('<h1>回滚步骤</h1>').toString('base64') };
   const bottomGap = () => log.evaluate(element => element.scrollHeight - element.scrollTop - element.clientHeight);
   for (const [index, { width, title, summary }] of replies.entries()) {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 778 });
-    let executionId = '';
-    await expect.poll(async () => { executionId = (await detail()).messages.filter(message => message.role === 'agent')[index]?.executionId || ''; return Boolean(executionId); }).toBe(true);
-    const claimed = await request.post('/api/task-center/execution-action', { headers: deviceHeaders, data: { action: 'claim', executionId } });
-    expect(claimed.ok()).toBeTruthy();
-    const job = (await claimed.json() as { job: Execution }).job;
+    const job = await claim(index);
     expect(job.deviceId).toBe(devices[index].deviceId);
     expect(job.agent).toBe(index ? 'claude' : 'codex');
     expect(job.cwd).toBe(index ? '/fixture/repo/review' : '/fixture/selected-project');
     expect(job.prompt).toContain(opening);
     expect(job.prompt).toContain('请编写并检查发布清单');
     expect(job.attachments).toMatchObject([{ name: taskFile.name, size: taskFile.buffer.length }]);
-    const files = await request.post('/api/task-center/execution-action', { headers: deviceHeaders, data: { action: 'attachments', executionId } });
-    expect(files.ok()).toBeTruthy();
+    const files = await action(job.id, 'attachments');
     expect(await files.json()).toEqual({ files: [{ name: taskFile.name, data: taskFile.buffer.toString('base64') }] });
     if (!index) expect(job.directoryRequestId).toBe(directoryRequestId);
     if (index) expect(job.prompt).toContain('建议先灰度发布并准备回滚方案。');
     const output = longReply(title, summary);
-    const reported = await request.post('/api/task-center/execution-action', { headers: deviceHeaders, data: { action: 'report', executionId, report: { status: 'completed', output, message: '测试 Agent 回复完成', sessionId: `group-chat-fixture-${index}` } } });
-    expect(reported.ok()).toBeTruthy();
+    await action(job.id, 'report', {
+      status: 'completed', output, message: '测试 Agent 回复完成', sessionId: `group-chat-fixture-${index}`, chatFiles: index ? [] : [artifact]
+    });
     const heading = log.getByRole('heading', { name: title, exact: true });
     const reply = log.getByRole('article').filter({ has: page.getByRole('heading', { name: title, exact: true }) });
     await expect(heading).toBeVisible();
     await expect(reply).toContainText(summary);
-    await expect(reply.getByRole('listitem')).toHaveCount(2);
+    await expect(reply.locator('.history-markdown').getByRole('listitem')).toHaveCount(2);
     await expect(reply.locator('li strong')).toHaveText('灰度范围');
     await expect(reply.locator('li code')).toHaveText('release.json');
     await expect(reply.locator('p code')).toHaveText('./docs/release.md');
@@ -187,9 +212,58 @@ test('team members share files, read long Markdown replies and run tasks only wi
     );
     await jump.click();
     await expect.poll(bottomGap).toBeLessThan(2);
+    if (!index) {
+      await expect(reply.getByRole('button', { name: `下载 ${artifact.name}` })).toBeInViewport();
+      await expect(reply.getByRole('button', { name: `引用 ${artifact.name}` })).toBeInViewport();
+      await page.screenshot({ path: testInfo.outputPath('agent-delivery-mobile.png'), fullPage: true });
+    }
   }
   await expect(stop).toBeHidden();
   await expect(page.getByLabel('完成通知').getByRole('button', { name: /关闭完成通知/ })).toHaveCount(0);
+  await test.step('a member authorizes one round of Agent mentions and delivery forwarding', async () => {
+    const participants = (await detail()).participants.map(item => item.id);
+    await designer.click();
+    await expect(composer).toHaveValue(/@方案设计师/);
+    await composer.fill(`${await composer.inputValue()} 请生成灰度核查表并交给评审员核对`);
+    await expect(allowMentions).not.toBeChecked();
+    await allowMentions.check();
+    const sent = nextMessage();
+    await send.click();
+    const body = (await sent).postDataJSON() as { requestId: string; participantIds: string[]; agentMentionIds: string[] };
+    expect(body.participantIds).toEqual([participants[0]]);
+    expect(body.agentMentionIds).toEqual(participants);
+    await expect(stop).toBeVisible();
+
+    const checklist = { name: '灰度核查表.csv', data: Buffer.from('阶段,比例\n试运行,10%').toString('base64') };
+    const first = await claim(0);
+    expect(first.deviceId).toBe(devices[0].deviceId);
+    const delivered = { status: 'completed', output: '核查表已生成。\n@安全评审员 请检查交付文件', chatFiles: [checklist] };
+    await action(first.id, 'report', delivered);
+    await action(first.id, 'report', delivered); // A lost acknowledgment must not enqueue a second review.
+    const review = await claim(1);
+    expect(review.deviceId).toBe(devices[1].deviceId);
+    expect(review.prompt).toContain('请检查交付文件');
+    expect(await (await action(review.id, 'attachments')).json()).toEqual({ files: [checklist] });
+    await action(review.id, 'report', { status: 'completed', output: '核查表已复核。\n@方案设计师 请更新核查表', chatFiles: [] });
+    const source = log.getByRole('article').filter({ hasText: '核查表已复核。' }).getByLabel('协作来源');
+    await expect(source).toContainText('由 @方案设计师 发起');
+    await expect(source).toContainText(checklist.name);
+    const revision = await claim(2);
+    expect(revision.deviceId).toBe(devices[0].deviceId);
+    expect(revision.prompt).toContain('请更新核查表');
+    await action(revision.id, 'report', { status: 'completed', output: '核查表已修订。\n@安全评审员 请再次检查', chatFiles: [] });
+    await expect(stop).toBeHidden();
+    await expect(log.getByLabel('协作提示')).toContainText('未重复执行');
+    const room = await detail();
+    expect(room.round).toMatchObject({ id: body.requestId, status: 'completed' });
+    expect(room.messages.filter(item => item.roundId === body.requestId && item.role === 'agent')
+      .map(item => item.executionId)).toEqual([first.id, review.id, revision.id]);
+    expect(browserFiles).toEqual([]);
+    await page.screenshot({ path: testInfo.outputPath('agent-mentions.png'), fullPage: true });
+    await composer.fill('@安全评审员 请复核');
+    await expect(allowMentions).not.toBeChecked();
+    await composer.clear();
+  });
   const second = await createRoom();
   expect(second.id).not.toBe(roomId);
   // A link opened from the member's personal space should preserve the intended
@@ -203,6 +277,36 @@ test('team members share files, read long Markdown replies and run tasks only wi
   await page.goto(link);
   await expect(designer).toHaveAttribute('title', /\/fixture\/selected-project/);
   await expect(log).toContainText('同意灰度，发布前补充权限隔离检查。');
+  const original = log.getByRole('article').filter({ has: page.getByRole('heading', { name: '发布方案', exact: true }) });
+  await original.getByRole('button', { name: `引用 ${artifact.name}` }).click();
+  await expect(page.getByRole('button', { name: `移除 ${artifact.name}` })).toBeVisible();
+  await original.getByRole('button', { name: '交给 @安全评审员', exact: true }).click();
+  await expect(composer).toHaveValue(/@安全评审员/);
+  await composer.fill(`${await composer.inputValue()} 请核对回滚步骤`);
+  await expect(allowMentions).not.toBeChecked();
+  await page.screenshot({ path: testInfo.outputPath('agent-delivery-desktop.png'), fullPage: true });
+  const reference = nextMessage();
+  await send.click();
+  const submission = (await reference).postDataJSON() as { attachmentIds: string[]; attachments?: unknown; agentMentionIds?: string[] };
+  await expect(stop).toBeVisible();
+  const current = await detail();
+  const source = current.messages.find(item => item.role === 'agent' && item.attachments?.length)!.attachments![0];
+  expect(submission.attachmentIds).toEqual([source.id]);
+  expect(submission.attachments).toBeUndefined();
+  expect(submission.agentMentionIds ?? []).toEqual([]);
+  expect(current.messages.at(-2)?.attachments).toMatchObject([{ sourceId: source.id, name: artifact.name }]);
+  expect(current.messages.filter(message => message.roundId === current.round?.id && message.role === 'agent').map(message => message.authorName)).toEqual(['安全评审员']);
+  await expect.poll(bottomGap).toBeLessThan(2);
+  const next = await claim(0);
+  expect(next.deviceId).toBe(devices[1].deviceId);
+  expect(await (await action(next.id, 'attachments')).json()).toEqual({ files: [artifact] });
+  expect(browserFiles).toEqual([]);
+  const stopped = page.waitForResponse(response => response.url().endsWith(`/api/workspaces/chats/${roomId}/stop`) && response.request().method() === 'POST');
+  await stop.click();
+  const stopResponse = await stopped;
+  expect(stopResponse.ok(), await stopResponse.text()).toBeTruthy();
+  await expect(composer).toBeEnabled();
+  await expect.poll(async () => (await detail()).round?.status).toBe('stopped');
   const attachment = page.waitForResponse(response => response.request().method() === 'GET'
     && new URL(response.url()).pathname.startsWith(`/api/workspaces/chats/${roomId}/attachments/`));
   const downloading = page.waitForEvent('download');
@@ -211,20 +315,11 @@ test('team members share files, read long Markdown replies and run tasks only wi
   const download = await downloading;
   expect(download.suggestedFilename()).toBe(sharedFile.name);
   expect(await readFile(await download.path())).toEqual(sharedFile.buffer);
-  await reviewer.click();
-  await expect(composer).toHaveValue(/@安全评审员/);
-  await composer.fill(`${await composer.inputValue()} 请核对回滚步骤`);
-  await send.click();
-  await expect(stop).toBeVisible();
-  const current = await detail();
-  expect(current.messages.filter(message => message.roundId === current.round?.id && message.role === 'agent').map(message => message.authorName)).toEqual(['安全评审员']);
-  await expect.poll(bottomGap).toBeLessThan(2);
-  const stopped = page.waitForResponse(response => response.url().endsWith(`/api/workspaces/chats/${roomId}/stop`) && response.request().method() === 'POST');
-  await stop.click();
-  const stopResponse = await stopped;
-  expect(stopResponse.ok(), await stopResponse.text()).toBeTruthy();
-  await expect(composer).toBeEnabled();
-  await expect.poll(async () => (await detail()).round?.status).toBe('stopped');
+  const agentDownload = page.waitForEvent('download');
+  await original.getByRole('button', { name: `下载 ${artifact.name}` }).click();
+  const delivered = await agentDownload;
+  expect(delivered.suggestedFilename()).toBe(artifact.name);
+  expect(await readFile(await delivered.path())).toEqual(Buffer.from(artifact.data, 'base64'));
   await page.getByRole('button', { name: '查看执行' }).first().click();
   await expect(page).toHaveURL(/\/tasks$/);
   await expect(page.getByRole('heading', { name: '聊天室 1 · 方案设计师', exact: true, level: 2 })).toBeVisible();

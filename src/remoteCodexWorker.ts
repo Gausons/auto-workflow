@@ -1,8 +1,9 @@
 import path from 'node:path';
 import { attachmentPrompt, decodeAttachments, saveAttachments } from './taskWorkspace.js';
+import { collectChatDelivery, discardChatDelivery, prepareChatDelivery, type ChatDelivery, type ChatDeliveryReport } from './chatDelivery.js';
 import type { PreparedContextBrief } from '../shared/contextBriefTypes.js';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, readdir, writeFile, rename, realpath, stat } from 'node:fs/promises';
+import { mkdir, readFile, readdir, writeFile, rename, realpath, rm, stat } from 'node:fs/promises';
 import { CodexRunner, pickNativeDirectory } from './codexExecution.js';
 import { boundedOutput } from './executionOutput.js';
 import { syncRemoteGit, type GitReadClaim, type GitSnapshot } from './remoteGitWorker.js';
@@ -33,9 +34,12 @@ interface RemoteJob {
   contextCoverage?: ContextCoverage;
   contextBrief?: PreparedContextBrief;
   attachments?: Array<{ path: string; name?: string; size?: number; sha256?: string }>;
+  chatDelivery?: true;
   contextEvents?: unknown[];
   contextEvidenceError?: string;
 }
+type ChatReceipt = { digest: string } | { acknowledged: true };
+type JournalEntry = RemoteJob & { chatReceipt?: ChatReceipt & { reported: boolean } };
 type Request = (method: string, body?: unknown, endpoint?: string) => unknown;
 interface RemoteRunner {
   projects(root: string): Promise<AgentProject[]>;
@@ -76,6 +80,8 @@ export class RemoteCodexWorker {
   signal?: AbortSignal;
   private invoked = new Set<string>();
   private selections = new Set<string>();
+  private deliveries = new Map<string, ChatDelivery>();
+  private chatReceipts = new Map<string, ChatReceipt>();
 
   constructor({ request, signal, onPending, deviceId, directory, workspace, runnerFactory, directoryPicker = root => pickNativeDirectory(root, signal), contextSource, environment = process.env }: WorkerOptions) {
     this.request = request; this.deviceId = deviceId; this.directory = directory; this.workspace = workspace; this.directoryPicker = directoryPicker; this.contextSource = contextSource;
@@ -102,11 +108,51 @@ export class RemoteCodexWorker {
     })()) as RemoteRunner;
     this.update = update;
   }
-  async persist(job: RemoteJob) {
+  async persist(job: RemoteJob, reported = false) {
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     const file = path.join(this.directory, job.id + '.json');
-    await writeFile(file + '.pending', JSON.stringify(job), { mode: 0o600 });
+    const delivery = this.deliveries.get(job.id);
+    if (delivery && job.status === 'completed') {
+      // Freeze the first completion before publishing it. Later release updates
+      // and retries reuse those bytes without retaining every file in memory.
+      this.deliveries.delete(job.id);
+      const bytes = JSON.stringify(await collectChatDelivery(delivery));
+      await writeFile(file + '.delivery.pending', bytes, { mode: 0o600 });
+      await rename(file + '.delivery.pending', file + '.delivery');
+      this.chatReceipts.set(job.id, { digest: createHash('sha256').update(bytes).digest('hex') });
+    } else if (delivery && ['interrupted', 'failed', 'blocked'].includes(job.status || '')) {
+      this.deliveries.delete(job.id);
+      await discardChatDelivery(delivery);
+    }
+    const receipt = this.chatReceipts.get(job.id);
+    const journal: JournalEntry = receipt ? { ...job, chatReceipt: { ...receipt, reported } } : job;
+    await writeFile(file + '.pending', JSON.stringify(journal), { mode: 0o600 });
     await rename(file + '.pending', file);
+  }
+  private async readChatReceipt(id: string): Promise<ChatDeliveryReport | undefined> {
+    const receipt = this.chatReceipts.get(id);
+    if (receipt && 'acknowledged' in receipt) return;
+    if (receipt) {
+      try {
+        const bytes = await readFile(path.join(this.directory, id + '.json.delivery'), 'utf8');
+        if (createHash('sha256').update(bytes).digest('hex') === receipt.digest) return JSON.parse(bytes) as ChatDeliveryReport;
+      } catch { /* A missing receipt must never trigger a fresh directory scan. */ }
+    }
+    return { chatDeliveryError: 'read' };
+  }
+  private async removeChatReceipt(id: string) {
+    try { await rm(path.join(this.directory, id + '.json.delivery'), { force: true }); }
+    catch { console.warn(`执行 ${id} 的文件已送达，临时副本清理失败，连接器重启时将重试`); }
+  }
+  private async acknowledgeChat(report: RemoteJob) {
+    // A release/control update may have been journaled while uploading. Keep
+    // that newer status pending, but never upload the acknowledged bytes again.
+    const current = this.pending.get(report.id);
+    if (!current) return;
+    const previous = this.chatReceipts.get(report.id);
+    this.chatReceipts.set(report.id, { acknowledged: true });
+    await this.persist(current, current === report);
+    if (previous && 'digest' in previous) await this.removeChatReceipt(report.id);
   }
   private projectDiscovery = 0;
   private gitRoots?: { at: number; projects: Pick<AgentProject, 'id' | 'cwd'>[] };
@@ -133,6 +179,7 @@ export class RemoteCodexWorker {
       const source = (await this.contextSource.catalog()).sessions.find(item => item.agent === 'codex' && item.sessionId === job.resumeThreadId);
       if (!source || source.archived || await realpath(source.cwd) !== await realpath(job.cwd)) throw new Error('原会话不存在、已归档或工作目录不匹配；未发送消息');
     }
+    return cwd;
   }
   async originalContext(meta: RemoteContextHandoff, conversationId: string, sourceId: string) {
     if (!/^[a-f0-9]{64}$/.test(meta.sourceFreezeId)) throw new Error('远端来源快照标识无效');
@@ -232,8 +279,15 @@ export class RemoteCodexWorker {
         if (wire[field]) wire[field] = boundedOutput(wire[field], 2000);
       }
       if (!wire.conversationId && wire.output) wire.output = boundedOutput(wire.output);
+      const completedDelivery = report.chatDelivery === true && report.status === 'completed';
+      if (completedDelivery) Object.assign(wire, await this.readChatReceipt(id));
       try {
         await this.request('POST', { action: 'report', executionId: id, report: wire, controlAck: wire.controlAck, controlError: wire.controlError }, '/api/task-center/execution-action');
+        if (completedDelivery) {
+          this.queue = this.queue.then(() => this.acknowledgeChat(report)).catch((error: unknown) => { this.storageError = error; });
+          await this.queue;
+          if (this.storageError) throw this.storageError;
+        }
       } catch (error) {
         const rejected = error as { status?: number; statusCode?: number };
         const status = rejected?.status ?? rejected?.statusCode;
@@ -260,7 +314,8 @@ export class RemoteCodexWorker {
   private async loadOnce() {
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     if (!this.loaded) {
-      for (const file of await readdir(this.directory)) {
+      const files = new Set(await readdir(this.directory));
+      for (const file of files) {
         if (/^control-[a-f0-9-]{36}\.json$/.test(file)) {
           const receipt: unknown = JSON.parse(await readFile(path.join(this.directory, file), 'utf8'));
           if (!receipt || typeof receipt !== 'object' || !('id' in receipt) || typeof receipt.id !== 'string' || !/^[a-f0-9-]{36}$/.test(receipt.id)) throw new Error('控制操作回执无效');
@@ -270,10 +325,18 @@ export class RemoteCodexWorker {
         if (!/^[a-f0-9-]{36}\.json$/.test(file)) continue;
         const parsed: unknown = JSON.parse(await readFile(path.join(this.directory, file), 'utf8'));
         if (!isRemoteJob(parsed)) continue;
-        const job = parsed;
+        const { chatReceipt, ...job } = parsed as JournalEntry;
         if (job.id + '.json' !== file || job.deviceId !== this.deviceId) continue;
         if (typeof job.status === 'string' && ['launching', 'running', 'waiting'].includes(job.status)) { job.status = 'unknown'; job.request = null; job.message = '连接器已重启，请核对原 Agent 会话，不会重复执行'; }
-        this.saved.set(job.id, job); this.pending.set(job.id, job);
+        this.saved.set(job.id, job);
+        if (job.chatDelivery === true && chatReceipt) {
+          if ('acknowledged' in chatReceipt && chatReceipt.acknowledged === true) {
+            this.chatReceipts.set(job.id, { acknowledged: true });
+            if (files.has(file + '.delivery')) await this.removeChatReceipt(job.id);
+            if (chatReceipt.reported === true) continue;
+          } else if ('digest' in chatReceipt) this.chatReceipts.set(job.id, { digest: chatReceipt.digest });
+        }
+        this.pending.set(job.id, job);
       }
       this.loaded = true;
     }
@@ -424,8 +487,17 @@ export class RemoteCodexWorker {
         }
         let prepared: RemoteJob;
         try {
-          await this.validateTarget(claimed, snapshot); prepared = await this.prepareAttachments(await this.prepareContext(claimed));
-          if (this.saved.get(job.id)?.status === 'interrupted' || this.signal?.aborted) continue;
+          const cwd = await this.validateTarget(claimed, snapshot);
+          prepared = await this.prepareAttachments(await this.prepareContext(claimed));
+          const delivery = claimed.chatDelivery === true ? await prepareChatDelivery(cwd) : undefined;
+          if (this.saved.get(job.id)?.status === 'interrupted' || this.signal?.aborted) {
+            await discardChatDelivery(delivery);
+            continue;
+          }
+          if (delivery) {
+            this.deliveries.set(job.id, delivery);
+            prepared = { ...prepared, prompt: [prepared.prompt, delivery.prompt].filter(Boolean).join('\n\n') };
+          }
           this.update(prepared); await this.queue; if (this.storageError) throw this.storageError;
         }
         catch (caught: unknown) {
@@ -447,7 +519,7 @@ export class RemoteCodexWorker {
     await this.syncControls();
   }
   async shutdown() {
-    this.runner.close();
+    this.close();
     for (const job of this.saved.values()) if (['launching', 'running', 'waiting'].includes(job.status || '')) {
       this.update({ ...job, status: 'unknown', request: null, message: '连接器已退出，请核对原 Agent 会话；不会自动重复执行' });
     }
@@ -457,5 +529,11 @@ export class RemoteCodexWorker {
       this.selections.delete(requestId);
     }
   }
-  close() { this.runner.close(); }
+  close() {
+    this.runner.close();
+    this.queue = this.queue.then(async () => {
+      for (const delivery of this.deliveries.values()) await discardChatDelivery(delivery);
+      this.deliveries.clear();
+    });
+  }
 }

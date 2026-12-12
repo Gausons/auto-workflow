@@ -248,6 +248,8 @@ export interface Execution {
   controlError?: string | null;
   contextEvents?: unknown[];
   contextEvidenceError?: string;
+  /** The execution is bound to an Agent message and may return explicitly delivered files. */
+  chatDelivery?: true;
   attachments?: Array<{ path: string; name?: string; sha256?: string; size?: number }>;
   desktopMessage?: string;
   desktopOpened?: boolean;

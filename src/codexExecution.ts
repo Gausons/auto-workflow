@@ -3,6 +3,8 @@ import { parsePreparedContextBrief } from '../shared/contextBriefTypes.js';
 import { agentDisplayName } from '../shared/agentLabels.js';
 import { taskContent } from '../shared/taskContent.js';
 import { readGitBranchState, validateGitReadMode, switchGitBranch, decodeAttachments, saveAttachments, attachmentPrompt } from './taskWorkspace.js';
+import { collectChatDelivery, discardChatDelivery, prepareChatDelivery, type ChatDelivery } from './chatDelivery.js';
+import { stageChatDelivery } from './groupChatAttachments.js';
 import { readFile, realpath, stat, rm } from 'node:fs/promises';
 import { randomUUID, createHash } from 'node:crypto';
 import { codexProviderError } from './agentExecutionError.js';
@@ -70,7 +72,7 @@ interface HistoryService {
   detail(id: string, query: URLSearchParams): Promise<{ session: import('../shared/taskTypes.js').Session }>;
   resolveSource(id: string): Promise<unknown>;
 }
-interface Actor { id?: string; sharedDeviceId?: string }
+interface Actor { id?: string; sharedDeviceId?: string; connectorDeviceId?: string }
 type TargetProject = AgentProject & { deviceId: string; deviceName: string; online: boolean; commonDirectories: string[] };
 interface GitInput { deviceId?: string; projectId?: string; cwd?: string; action?: string; branch?: unknown; refsOnly?: unknown }
 interface DirectoryInput { deviceId?: string; projectId?: string; requestId?: string; action?: string; cwd?: string; cancelled?: boolean; message?: unknown }
@@ -97,6 +99,22 @@ function checkControlState(job: Execution, action?: string) {
   if (job.manualResolution && action !== 'report') throw httpError(409, '该执行已人工核对并关闭');
   if (action === 'reconcile' && job.status !== 'unknown') throw httpError(409, '只能核对结果未知的执行');
   if (action === 'stop' && (!active.has(job.status) || job.status === 'unknown')) throw httpError(409, '执行已结束或结果待核对，无法停止');
+}
+function reportingDevice(data: TaskCenterData, job: Execution, actor: Actor) {
+  const device = data.devices.find(item => item.id === job.deviceId);
+  if (!device || !actor.id || device.owner !== actor.id || (device.sharedFromPersonal && actor.sharedDeviceId !== device.id) ||
+      (job.sharedDeviceMemberId && (actor.id !== job.sharedDeviceMemberId || actor.sharedDeviceId !== job.deviceId))) {
+    throw httpError(403, '只有该设备的连接器账号可以领取和回报执行');
+  }
+  return device;
+}
+function deliveryIssue(code: unknown) {
+  switch (code) {
+    case 'limit': return '交付文件超出限制，最多 10 个文件，单个不超过 5 MB，合计不超过 10 MB。';
+    case 'invalid': return '交付目录含隐藏文件、链接、子目录或其他不支持的内容，本次未上传文件。';
+    case 'read': return '执行设备无法读取交付目录，请在原设备核对文件。';
+    default: throw httpError(400, '文件回传状态无效');
+  }
 }
 const inside = (root: string, target: string) => target === root || target.startsWith(root + path.sep);
 const gitRoot = async (cwd: string) => (await promisify(execFile)('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { timeout: 10000 })).stdout.trim();
@@ -428,6 +446,8 @@ export function recordExecution(data: TaskCenterData, job: RunnerJob) {
       const saved = data.executions?.find((item) => item.id === job.id); if (!saved) return;
       if (saved.manualResolution || (saved.deviceId === 'local' && !active.has(saved.status) && saved.status !== job.status)) return;
       const previous = saved.status;
+      // The per-run delivery instruction belongs only to the runner.
+      if (saved.chatDelivery) job = { ...job, prompt: saved.prompt };
       Object.assign(saved, job);
       const task = data.tasks.find((item) => item.id === saved.taskId); if (!task) return;
       const nativeSessionId = job.sessionId || job.threadId;
@@ -470,8 +490,43 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
   let localProjectCache: { at: number; root: string; projects: TargetProject[] } = { at: 0, root: '', projects: [] };
   const localBranchChanges = new Map<string, ReturnType<typeof switchGitBranch>>();
   const localControls = new Set<string>();
+  type LocalDelivery = { target: ChatDelivery; completed?: RunnerJob; pending?: Promise<void>; published?: boolean };
+  const deliveries = new Map<string, LocalDelivery>();
+  async function finishDelivery(id: string, state: LocalDelivery) {
+    const report = await collectChatDelivery(state.target);
+    const delivery = await stageChatDelivery({ database, tenantId, attachmentRoot, executionId: id,
+      ...('chatFiles' in report ? { files: report.chatFiles } : { deliveryError: deliveryIssue(report.chatDeliveryError) }) });
+    try {
+      database.mutateTaskCenter(tenantId, data => {
+        recordExecution(data, state.completed!);
+        delivery.commit(data);
+      });
+      state.published = true;
+    } finally {
+      await delivery.cleanup();
+    }
+  }
   const update = (job: RunnerJob) => {
-    if (!closing) database.mutateTaskCenter(tenantId, (data) => recordExecution(data, job));
+    if (closing) return;
+    const state = deliveries.get(job.id);
+    if (state && !state.published && job.status === 'completed') {
+      // Completion, desktop status and connection release can arrive together.
+      // Publish the latest receipt with a single immutable snapshot of the files.
+      state.completed = job;
+      state.pending ??= finishDelivery(job.id, state).catch(() => {
+        database.mutateTaskCenter(tenantId, data => {
+          const saved = data.executions.find(item => item.id === job.id);
+          if (saved && active.has(saved.status)) recordExecution(data, { ...saved, status: 'unknown',
+            message: '执行已返回，但无法确认聊天室文件回传结果，请核对原执行。', updatedAt: timestamp() });
+        });
+      }).finally(() => deliveries.delete(job.id));
+      return;
+    }
+    if (state && !state.pending && !active.has(job.status)) {
+      deliveries.delete(job.id);
+      void discardChatDelivery(state.target);
+    }
+    database.mutateTaskCenter(tenantId, data => recordExecution(data, job));
   };
   const runnerEnvironment = localAgentEnvironment(environment, 'codex');
   const canExecuteLocally = localExecutionEnabled(runnerEnvironment);
@@ -512,9 +567,16 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
       await localBranchChanges.get(repo)?.catch(() => {});
     }
     if (closing) return;
+    let target: ChatDelivery | undefined;
+    if (job.chatDelivery) {
+      requireLocalExecution();
+      const queued = database.readTaskCenter(tenantId).executions.find(item => item.id === job.id);
+      if (!queued?.chatDelivery || queued.status !== 'queued' || queued.deviceId !== 'local') return;
+      target = await prepareChatDelivery(resolveLocalDirectory(workspace(), queued.cwd));
+    }
     // Claim only after all asynchronous preparation. A queued cancellation or
     // a duplicate launcher must win or lose the same atomic state transition.
-    const claimed = database.mutateTaskCenter(tenantId, data => {
+    const claim = () => database.mutateTaskCenter(tenantId, data => {
       const saved = data.executions.find(item => item.id === job.id);
       if (!saved || saved.deviceId !== 'local' || saved.status !== 'queued') return;
       requireLocalExecution();
@@ -522,7 +584,19 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
       recordExecution(data, { ...saved, cwd, status: 'launching', message: '工作台正在启动 Agent', updatedAt: timestamp() });
       return structuredClone(saved);
     });
-    if (claimed) await runner.start!(claimed);
+    try {
+      if (closing) return;
+      const claimed = claim();
+      if (!claimed) return;
+      if (target) {
+        deliveries.set(job.id, { target });
+        claimed.prompt += '\n\n' + target.prompt;
+        target = undefined;
+      }
+      await runner.start!(claimed);
+    } finally {
+      if (target) await discardChatDelivery(target);
+    }
   }
   return {
     launch(job: RunnerJob) {
@@ -708,8 +782,10 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
       return { executions, execution: job?.status === 'failed' && /already has an active writer/i.test(job.message || '') ? { ...job, status: 'blocked', errorCode: 'CODEX_THREAD_BUSY', message: writerConflictMessage } : job || null };
     },
     async action(input: ActionInput, actor: Actor = {}) {
-      const job = database.readTaskCenter(tenantId).executions?.find((item) => item.id === input.executionId);
+      const snapshot = database.readTaskCenter(tenantId);
+      const job = snapshot.executions?.find((item) => item.id === input.executionId);
       if (!job) throw httpError(404, '执行不存在');
+      if (actor.connectorDeviceId !== undefined && actor.connectorDeviceId !== job.deviceId) throw httpError(403, '执行不属于此设备');
       checkControlState(job, input.action);
       const sharedReceipt = input.action === 'report' && actor.id && actor.sharedDeviceId === job.deviceId && job.sharedDeviceMemberId === actor.id
         ? createHash('sha256').update(JSON.stringify([input.report, input.controlAck, input.controlError])).digest('hex') : undefined;
@@ -739,10 +815,9 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
       }
       if (job.deviceId !== 'local') {
         if (['claim', 'report'].includes(input.action || '')) {
-          return database.mutateTaskCenter(tenantId, (data) => {
+          const commit = (delivery?: Awaited<ReturnType<typeof stageChatDelivery>>) => database.mutateTaskCenter(tenantId, (data) => {
             const saved = data.executions.find((item) => item.id === job.id)!;
-            const device = data.devices.find((item) => item.id === saved.deviceId);
-            if (!device || !actor.id || device.owner !== actor.id || (device.sharedFromPersonal && actor.sharedDeviceId !== device.id)) throw httpError(403, '只有该设备的连接器账号可以领取和回报执行');
+            const device = reportingDevice(data, saved, actor);
             if (saved.manualResolution) {
               if (input.action === 'report') return { executionId: saved.id };
               throw httpError(409, '该执行已人工核对并关闭');
@@ -829,9 +904,24 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
             if (JSON.stringify(report.request || null).length > 64000) throw httpError(400, '交互请求过大');
             if (sharedReceipt) saved.sharedDeviceReportDigest = sharedReceipt;
             recordExecution(data, { ...saved, ...patch, status: reportStatus, request: report.request as InteractionRequest || null, desktopOpened: Boolean(report.desktopOpened), updatedAt: timestamp() });
+            delivery?.commit(data);
             if (saved.control?.id === input.controlAck) { saved.control = null; saved.controlError = input.controlError ? String(input.controlError).slice(0, 2000) : null; }
             return { executionId: saved.id };
           });
+          const files = input.report?.chatFiles, error = input.report?.chatDeliveryError;
+          const reported = files !== undefined || error !== undefined;
+          if (input.action !== 'report' || !job.chatDelivery || input.report?.status !== 'completed') {
+            if (reported) throw httpError(400, '只有已完成的聊天室任务可回传文件');
+            return commit();
+          }
+          reportingDevice(snapshot, job, actor);
+          if (job.manualResolution || job.status === 'queued' || (!reported && job.status === 'completed')) return commit();
+          if (files !== undefined && error !== undefined) throw httpError(400, '文件回传状态冲突');
+          const deliveryError = error !== undefined ? deliveryIssue(error) :
+            !reported ? '此设备未回报交付文件，请升级并重启连接器后再使用文件回传。' : undefined;
+          const delivery = await stageChatDelivery({ database, tenantId, attachmentRoot, executionId: job.id, files, deliveryError });
+          try { return commit(delivery); }
+          finally { await delivery.cleanup(); }
         }
         if (!['stop', 'respond', 'reconcile'].includes(input.action || '')) throw httpError(400, '操作无效');
         return database.mutateTaskCenter(tenantId, (data) => {
@@ -854,6 +944,10 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
       } finally { localControls.delete(job.id); }
       return { executionId: job.id };
     },
-    close() { closing = true; runner.close(); }
+    async close() {
+      closing = true; runner.close();
+      await Promise.all([...deliveries.values()].map(state => state.pending ?? discardChatDelivery(state.target)));
+      deliveries.clear();
+    }
   };
 }

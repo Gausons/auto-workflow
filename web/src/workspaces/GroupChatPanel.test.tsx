@@ -12,6 +12,7 @@ const chats = '/api/workspaces/chats';
 const path = `${chats}/${roomId}`;
 const link = `${location.origin}/space?view=chats&room=${roomId}&workspace=team-1`;
 const button = (name: string) => screen.getByRole('button', { name });
+const collaboration = '允许 Agent 互相 @';
 afterEach(() => { cleanup(); clients.forEach(client => client.clear()); clients.length = 0; vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 function setup(options: { viewer?: boolean; empty?: boolean; failure?: boolean; running?: boolean; local?: boolean; directoryStatus?: string; pendingDirectory?: boolean; authentication?: boolean; claudeFirst?: boolean } = {}) {
@@ -92,6 +93,7 @@ it('lets the first human message add and mention an Agent from an empty room', a
   await user.click(button('加入聊天室'));
   const input = await screen.findByLabelText('聊天消息');
   expect(input).toHaveProperty('value', '@Codex ');
+  expect(screen.queryByLabelText(collaboration)).toBeNull();
   expect(button('发送')).toHaveProperty('disabled', true);
   await user.type(input, '检查构建');
   await user.click(button('发送'));
@@ -218,6 +220,208 @@ it('lets viewers request a file from this room and reports an incomplete downloa
   expect(fetchMock.mock.calls.some(([url]) => url === `${path}/attachments/file-1`)).toBe(true);
   expect(download).toHaveProperty('disabled', false);
   expect(screen.queryByLabelText('聊天附件')).toBeNull();
+});
+
+const report = { id: 'returned', name: '报告.md', size: 3, sha256: 'report-digest' };
+const source = { id: 'shared', name: '数据.csv', size: 8, sha256: 'input-digest' };
+
+it('offers other Agents beside a referenced file and only fills the draft until the member sends it', async () => {
+  const { room, fetchMock, requests } = setup(); const user = userEvent.setup();
+  room.messages[1].attachments = [report];
+  const input = await screen.findByLabelText('聊天消息');
+  await user.click(button('引用 报告.md'));
+  const files = within(screen.getByLabelText('消息附件'));
+  expect(files.queryByRole('button', { name: '交给 @codex' })).toBeNull();
+  await user.click(files.getByRole('button', { name: '交给 @claude' }));
+  expect(input).toHaveProperty('value', '@claude ');
+  expect(document.activeElement).toBe(input);
+  expect(button('发送')).toHaveProperty('disabled', true);
+  expect(files.queryByRole('button', { name: '交给 @claude' })).toBeNull();
+  expect(requests).toHaveLength(0);
+  expect(screen.getByRole('checkbox', { name: collaboration })).toHaveProperty('checked', false);
+  await user.type(input, '复核{Enter}');
+  await waitFor(() => expect(requests[0].body).toMatchObject({
+    message: '@claude 复核', participantIds: ['claude'], attachmentIds: [report.id]
+  }));
+  expect(requests[0].body.agentMentionIds).toBeUndefined();
+  expect(fetchMock.mock.calls.some(([url]) => url.includes('/attachments/'))).toBe(false);
+});
+
+it('adds a file recipient without replacing a selection in the existing draft or duplicating mentions', async () => {
+  const { room, requests } = setup(); const user = userEvent.setup();
+  room.messages[0].attachments = [source];
+  const input = await screen.findByLabelText('聊天消息');
+  await user.type(input, '@codex 核对数据{Control>}a{/Control}');
+  await user.click(button('引用 数据.csv'));
+  expect(screen.queryByRole('button', { name: '交给 @codex' })).toBeNull();
+  await user.click(button('交给 @claude'));
+  expect(input).toHaveProperty('value', '@codex 核对数据 @claude ');
+  expect(screen.queryByLabelText('选择接收附件的 Agent')).toBeNull();
+  expect(requests).toHaveLength(0);
+});
+
+it('keeps the agreed Agent list fixed when another joins and resets consent after sending', async () => {
+  const { room, client, requests } = setup(); const user = userEvent.setup();
+  const input = await screen.findByLabelText('聊天消息');
+  expect(screen.queryByLabelText(collaboration)).toBeNull();
+  await user.type(input, '@claude 设计');
+  await user.click(screen.getByLabelText(collaboration));
+  const scope = screen.getByLabelText('本轮协作范围');
+  for (const word of ['@codex', '@claude', '原消息附件', '交付文件']) expect(scope.textContent).toContain(word);
+  room.participants.push({ ...room.participants[0], id: 'new', name: '小李' });
+  room.revision++;
+  await act(async () => { await client.invalidateQueries({ queryKey: ['group-chats'] }); });
+  await screen.findByRole('button', { name: '@小李' });
+  expect(screen.getByLabelText('本轮协作范围').textContent).not.toContain('小李');
+  await user.click(button('发送'));
+  await waitFor(() => expect(requests[0].body).toMatchObject({
+    participantIds: ['claude'], agentMentionIds: ['codex', 'claude'], revision: 2
+  }));
+  await waitFor(() => expect(screen.queryByLabelText(collaboration)).toBeNull());
+  await user.click(button('@codex'));
+  expect(screen.getByLabelText(collaboration)).toHaveProperty('checked', false);
+});
+
+it('clears consent when addressing an Agent outside the list or clearing the draft', async () => {
+  const { room, client, requests } = setup(); const user = userEvent.setup();
+  const input = await screen.findByLabelText('聊天消息');
+  await user.type(input, '@claude 核对');
+  await user.click(screen.getByLabelText(collaboration));
+  room.participants.push({ ...room.participants[0], id: 'new', name: '小李' });
+  await act(async () => { await client.invalidateQueries({ queryKey: ['group-chats'] }); });
+  await user.click(await screen.findByRole('button', { name: '@小李' }));
+  expect(screen.getByLabelText(collaboration)).toHaveProperty('checked', false);
+  await user.click(screen.getByLabelText(collaboration));
+  await user.clear(input);
+  await user.type(input, '普通消息{Enter}');
+  await waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0].body.agentMentionIds).toBeUndefined();
+});
+
+it('keeps collaboration on explicit retries and changes the request ID after revocation', async () => {
+  const { requests } = setup({ failure: true }); const user = userEvent.setup();
+  await user.type(await screen.findByLabelText('聊天消息'), '@codex 检查');
+  await user.click(screen.getByLabelText(collaboration));
+  await user.click(button('发送'));
+  await screen.findByRole('alert');
+  expect(requests[0].body.agentMentionIds).toEqual(['codex', 'claude']);
+  await user.click(button('发送'));
+  await waitFor(() => expect(requests[1]).toEqual(requests[0]));
+  await screen.findByRole('alert');
+  await user.click(screen.getByLabelText(collaboration));
+  await user.click(button('发送'));
+  await waitFor(() => expect(requests).toHaveLength(3));
+  expect(requests[2].body.agentMentionIds).toBeUndefined();
+  expect(requests[2].body.requestId).not.toEqual(requests[0].body.requestId);
+});
+
+it('shows the requesting Agent, their delivered files and a safe collaboration note to viewers', async () => {
+  const { room } = setup({ viewer: true });
+  room.messages[1].attachments = [report];
+  room.messages.push({
+    id: 'message-3', role: 'agent', roundId: 'round-1', authorId: 'claude', authorName: 'claude', text: '已复核',
+    status: 'completed', createdAt: '', replyToId: 'message-2', mentionNote: '无法继续 <img src=x>'
+  });
+  const origin = await screen.findByLabelText('协作来源');
+  expect(origin.textContent).toContain('由 @codex 发起');
+  expect(origin.textContent).toContain('报告.md');
+  expect(screen.getByLabelText('协作提示').textContent).toContain('无法继续 <img src=x>');
+  expect(screen.getByRole('log').querySelector('img')).toBeNull();
+  expect(screen.queryByLabelText(collaboration)).toBeNull();
+});
+
+it('shows ordinary filenames in full and keeps the extension and accessible name of long files', async () => {
+  const { room } = setup(); const user = userEvent.setup();
+  const name = '灰度发布与回滚方案.html';
+  const long = `灰度发布-${'历史记录'.repeat(20)}-2026.tar.gz`;
+  room.messages[1].attachments = [{ ...report, name }, { ...source, name: long }];
+  const files = within(await screen.findByLabelText('消息附件'));
+  expect(files.getByText(name)).toBeTruthy();
+  expect(files.getByTitle(long).textContent).toMatch(/^灰度发布-.*….*-2026\.tar\.gz$/);
+  expect(button(`下载 ${long}`)).toBeTruthy();
+  await user.click(button(`引用 ${long}`));
+  const pending = within(screen.getByLabelText('待发送附件'));
+  expect(pending.getByTitle(long).textContent).toBe(files.getByTitle(long).textContent);
+  expect(button(`移除 ${long}`)).toBeTruthy();
+});
+
+it('lets viewers download Agent files and shows delivery issues separately from task status', async () => {
+  const { room, fetchMock } = setup({ viewer: true }); const user = userEvent.setup();
+  room.messages[1].attachments = [report];
+  room.messages[1].deliveryError = '连接器不支持回传 <script>示例</script>';
+  const download = await screen.findByRole('button', { name: '下载 报告.md' });
+  expect(screen.getByText('已完成')).toBeTruthy();
+  expect(screen.getByText(/连接器不支持回传 <script>示例<\/script>/)).toBeTruthy();
+  expect(document.querySelector('script')).toBeNull();
+  expect(screen.queryByRole('button', { name: '引用 报告.md' })).toBeNull();
+  fetchMock.mockResolvedValueOnce(Response.json({ message: '附件已失效' }, { status: 409 }));
+  await user.click(download);
+  expect(await screen.findByText('附件已失效')).toBeTruthy();
+  expect(fetchMock.mock.calls.some(([url]) => url === `${path}/attachments/returned`)).toBe(true);
+});
+
+it('references room files alongside new uploads without downloading them or changing the task', async () => {
+  const { room, fetchMock, requests } = setup(); const user = userEvent.setup();
+  room.messages[0].attachments = [source];
+  room.messages[1].attachments = [report];
+  const input = await screen.findByLabelText('聊天消息');
+  await user.click(button('@claude'));
+  await user.click(button('引用 报告.md'));
+  expect(button('引用 报告.md')).toHaveProperty('disabled', true);
+  await user.click(button('引用 报告.md'));
+  await user.upload(screen.getByLabelText('聊天附件'), new File(['new'], '备注.txt'));
+  await user.click(button('引用 数据.csv'));
+  const pending = within(screen.getByLabelText('待发送附件'));
+  expect(pending.getAllByRole('button').map(item => item.getAttribute('aria-label'))).toEqual(['移除 备注.txt', '移除 报告.md', '移除 数据.csv']);
+  await user.click(button('移除 数据.csv'));
+  expect(button('引用 数据.csv')).toHaveProperty('disabled', false);
+  expect(button('发送')).toHaveProperty('disabled', true);
+  await user.type(input, '核对报告{Enter}');
+  await waitFor(() => expect(requests[0]).toMatchObject({ path: `${path}/messages`, body: {
+    message: '@claude 核对报告', participantIds: ['claude'], attachmentIds: [report.id], attachments: [{ name: '备注.txt', data: btoa('new') }]
+  } }));
+  await waitFor(() => expect(screen.queryByLabelText('待发送附件')).toBeNull());
+  expect(button('引用 报告.md')).toHaveProperty('disabled', false);
+  expect(fetchMock.mock.calls.some(([url]) => url.includes('/attachments/'))).toBe(false);
+});
+
+it('sends references alone and preserves their order and request ID until the draft changes', async () => {
+  const { room, requests } = setup({ failure: true }); const user = userEvent.setup();
+  room.messages[0].attachments = [source];
+  room.messages[1].attachments = [report];
+  await user.click(await screen.findByRole('button', { name: '引用 报告.md' }));
+  await user.click(button('引用 数据.csv'));
+  await user.click(button('发送'));
+  await screen.findByRole('alert');
+  expect(requests[0].body).toMatchObject({ message: '', participantIds: [], attachmentIds: [report.id, source.id] });
+  expect(requests[0].body.attachments).toBeUndefined();
+  await user.click(button('发送'));
+  await waitFor(() => expect(requests[1]).toEqual(requests[0]));
+  await screen.findByRole('alert');
+  await user.click(button('移除 报告.md'));
+  await user.click(button('发送'));
+  await waitFor(() => expect(requests[2].body.attachmentIds).toEqual([source.id]));
+  expect(requests[2].body.requestId).not.toBe(requests[0].body.requestId);
+});
+
+it('counts referenced files and uploads together against size and quantity limits', async () => {
+  const { room, requests } = setup(); const user = userEvent.setup();
+  const mb = 1024 * 1024;
+  room.messages[1].attachments = [{ ...report, size: 5 * mb }, { ...source, size: 5 * mb }];
+  const picker = await screen.findByLabelText('聊天附件');
+  await user.click(button('引用 报告.md'));
+  await user.upload(picker, new File(['a'], '备注.txt'));
+  await user.click(button('引用 数据.csv'));
+  expect(screen.getByRole('alert').textContent).toContain('总计不超过 10 MB');
+  expect(button('发送')).toHaveProperty('disabled', true);
+  expect(screen.queryByRole('button', { name: '移除 数据.csv' })).toBeNull();
+  await user.click(button('移除 备注.txt'));
+  await user.click(button('引用 数据.csv'));
+  expect(button('发送')).toHaveProperty('disabled', false);
+  await user.upload(picker, Array.from({ length: 9 }, () => new File([], '空文件')));
+  expect(screen.getByRole('alert').textContent).toContain('最多 10 个附件');
+  expect(within(screen.getByLabelText('待发送附件')).getAllByRole('listitem')).toHaveLength(2);
+  expect(requests).toHaveLength(0);
 });
 
 it('completes a typed @, previews the actual targets, deduplicates and preserves mention order', async () => {

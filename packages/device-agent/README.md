@@ -94,6 +94,12 @@ export ACP_AGENTS=pi,deepseekharness
 
 还可按需添加 `gemini`、`opencode`、`qwen`、`kimi` 和 `copilot`，详见 [Agent 配置](https://autoworkflow.top/docs/devices#agents)。共享设备时，团队中有执行权限的成员也能使用这些执行目标。
 
+### 群聊文件交付
+
+在群组聊天室中被 @ 的 Agent 可以把本轮成品放入工作目录下独立的 `.agentflow-delivery-*` 目录。执行成功后，连接器会把其中的普通文件附在 Agent 回复中，团队成员可以下载。每次最多 10 个文件，单个最多 5 MB，合计最多 10 MB。含隐藏文件、链接或子目录时，整批文件都不会上传。
+
+连接中断时，连接器保留本次回传的临时副本供重试。工作台确认后删除临时副本，工作目录中的成品保留。此功能独立于历史同步，已有设备需更新并重启连接器。旧任务中的文件不会自动补传。
+
 ### 历史同步范围
 
 默认扫描所有工作区。若只想同步一个仓库，请在启动前同时设置 `CODEX_WORKSPACE_DIR` 为仓库绝对路径、`IDE_HISTORY_SCOPE=workspace`。直接接入团队空间时，已同步的历史对该空间成员可见。

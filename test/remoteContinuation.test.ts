@@ -316,7 +316,7 @@ test('stop during preparation cancels before sending an Agent instruction and su
   const entered = new Promise<void>(resolve => { enter = resolve; });
   const prepared = new Promise<void>(resolve => { release = resolve; });
   const validate = worker.validateTarget.bind(worker);
-  worker.validateTarget = async (job, snapshot) => { enter(); await prepared; await validate(job, snapshot); };
+  worker.validateTarget = async (job, snapshot) => { enter(); await prepared; return validate(job, snapshot); };
   const busy = worker.sync(); await entered;
   try {
     await f.service.action({ action: 'stop', executionId });

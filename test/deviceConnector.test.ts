@@ -7,6 +7,39 @@ import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { deviceConnectorDefaults, deviceStateDirectory, resolveDeviceStateDirectory } from '../scripts/device-sync.js';
 import { runDeviceConnector, syncDeviceOnce } from '../src/deviceConnector.js';
+import { RemoteCodexWorker } from '../src/remoteCodexWorker.js';
+
+test('large chat deliveries use authenticated HTTP without waiting for a WebSocket connection', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'device-chat-transport-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const stop = new AbortController();
+  const data = Buffer.alloc(3 * 1024 * 1024).toString('base64');
+  const report = { status: 'completed', chatFiles: ['first', 'second'].map(name => ({ name, data })) };
+  const command = { action: 'report', executionId: 'fixture', report };
+  const endpoint = '/api/task-center/execution-action';
+  const requests: RequestInit[] = [];
+  t.mock.method(console, 'log', () => {});
+  t.mock.method(globalThis, 'WebSocket', function () { return Object.assign(new EventTarget(), { close() {} }); });
+  t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
+    if (url.pathname === '/api/auth/session') return Response.json({ tenant: { id: 'team' }, user: { id: 'owner' }, permissions: ['work.execute'] });
+    if (url.pathname === endpoint) requests.push(init);
+    return Response.json({ executions: [], sessions: [], handoffs: [], gitRequests: [] });
+  });
+  t.mock.method(RemoteCodexWorker.prototype, 'projects', async () => []);
+  t.mock.method(RemoteCodexWorker.prototype, 'sync', async function (this: RemoteCodexWorker) {
+    try { await this.request('POST', command, endpoint); }
+    finally { stop.abort(); }
+  });
+  await runDeviceConnector({ signal: stop.signal, environment: {
+    WORKBENCH_URL: 'http://fixture.invalid', WORKBENCH_TOKEN: 'test-token', WORKBENCH_DEVICE_DIR: root,
+    ACP_ENABLED: 'false', CODEX_EXECUTABLE: path.join(root, 'missing-codex'),
+    IDE_HISTORY_CODEX_DIR: root, IDE_HISTORY_CLAUDE_DIR: root
+  } });
+  assert.equal(requests.length, 1);
+  assert.equal(new Headers(requests[0].headers).get('Authorization'), 'Bearer test-token');
+  assert.equal(requests[0].method, 'POST');
+  assert.equal(requests[0].body, JSON.stringify(command));
+});
 
 test('device heartbeats advertise collaboration support only when execution is enabled', async t => {
   const outputDir = await mkdtemp(path.join(tmpdir(), 'device-capabilities-'));
