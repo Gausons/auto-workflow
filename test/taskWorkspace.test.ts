@@ -8,6 +8,22 @@ import path from 'node:path';
 import { gitBranches, switchGitBranch, decodeAttachments, saveAttachments } from '../src/taskWorkspace.js';
 import { permissionForRoute } from '../src/rbac.js';
 const exec = promisify(execFile);
+test('refs-only reads show the branch even when the worktree status cannot be read', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'git-refs-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const git = (...args: string[]) => exec('git', ['-C', dir, ...args]);
+  await git('init', '-b', 'main');
+  await git('-c', 'user.email=test@example.com', '-c', 'user.name=Test', 'commit', '--allow-empty', '-m', 'first');
+  await git('branch', 'feature/work');
+  await git('tag', 'main');
+  await writeFile(path.join(dir, 'untracked'), 'new');
+  const refs = { repository: true, current: 'main', branches: ['feature/work', 'main'] };
+  assert.deepEqual(await gitBranches(dir), { ...refs, changes: 1 });
+  await writeFile(path.join(dir, '.git', 'index'), 'invalid index');
+  await assert.rejects(gitBranches(dir));
+  assert.deepEqual(await gitBranches(dir, true), { ...refs, changes: null });
+});
+
 test('branches create and switch without destroying conflicting uncommitted work', async t => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'task-git-')); t.after(() => rm(dir, { recursive: true, force: true }));
   const git = (...args: string[]) => exec('git', ['-C', dir, ...args]);

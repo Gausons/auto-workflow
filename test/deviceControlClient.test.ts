@@ -234,9 +234,11 @@ test('Git notifications bypass blocked execution and controls and serialize repe
   const finished = calls; await delay(10); assert.equal(calls, finished);
 });
 
-test('Git-only notifications leave the work, controls and heartbeat loops asleep', { timeout: 5000 }, async t => {
-  const stop = new AbortController(), ready = deferred(), gitHandled = deferred();
-  let work = 0, controls = 0, heartbeat = 0, git = 0;
+test('Git notifications only target valid read IDs and leave the other loops asleep', { timeout: 5000 }, async t => {
+  const stop = new AbortController(), ready = deferred();
+  const id = '58f44d45-d418-4fc0-8b7e-70cf823004d0';
+  const reads: Array<string | undefined> = [];
+  let work = 0, controls = 0, heartbeat = 0, gitHandled = deferred();
   let socket!: ServerSocket;
   const url = await socketServer(t, connected => {
     socket = connected;
@@ -244,13 +246,66 @@ test('Git-only notifications leave the work, controls and heartbeat loops asleep
   });
   const running = runDeviceControl({ signal: stop.signal, pollMs: 60_000, heartbeatMs: 60_000,
     async work() { work++; }, async controls() { controls++; }, async heartbeat() { heartbeat++; },
-    async git() { git++; if (git === 2) ready.resolve(); if (git === 3) gitHandled.resolve(); },
+    async git(readId) { reads.push(readId); if (reads.length === 2) ready.resolve(); else gitHandled.resolve(); },
     subscribe: (wake, signal) => connectDeviceUpdates({ url, token: 'fixture-token', deviceId: 'remote', signal, wake }),
     onError(error) { throw error; } });
   try {
     await ready.promise;
-    socket.send(JSON.stringify({ type: 'device-control', version: 1, scope: 'git' }));
-    await gitHandled.promise;
-    assert.deepEqual({ work, controls, heartbeat, git }, { work: 2, controls: 2, heartbeat: 2, git: 3 });
+    for (const readId of [undefined, id, 'invalid', [id], id.toUpperCase()]) {
+      gitHandled = deferred();
+      socket.send(JSON.stringify({ type: 'device-control', version: 1, scope: 'git', readId }));
+      await gitHandled.promise;
+    }
+    assert.deepEqual(reads, [undefined, undefined, undefined, id, undefined, undefined, undefined]);
+    assert.deepEqual({ work, controls, heartbeat }, { work: 2, controls: 2, heartbeat: 2 });
+  } finally { stop.abort(); await running; }
+});
+
+test('coalesced Git wakes only use the fast path for a single unambiguous read', { timeout: 5000 }, async () => {
+  const stop = new AbortController(), a = 'a'.repeat(36), b = 'b'.repeat(36);
+  const batches = [[a, a], [a, b, a], [a, undefined], [undefined, b], [b]];
+  const steps = Array.from({ length: batches.length + 1 }, () => ({ entered: deferred(), release: deferred() }));
+  const reads: Array<string | undefined> = [];
+  let wake!: (scope?: 'git' | 'control', readId?: string) => void;
+  const running = runDeviceControl({ signal: stop.signal, pollMs: 60_000, heartbeatMs: 60_000,
+    async work() {}, async controls() {}, async heartbeat() {},
+    async git(readId) {
+      const step = steps[reads.length];
+      reads.push(readId); step.entered.resolve(); await step.release.promise;
+    },
+    async subscribe(notify, signal) { wake = notify; await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })); },
+    onError(error) { throw error; } });
+  try {
+    await steps[0].entered.promise;
+    for (const [index, batch] of batches.entries()) {
+      for (const readId of batch) wake('git', readId);
+      steps[index].release.resolve();
+      await steps[index + 1].entered.promise;
+    }
+    assert.deepEqual(reads, [undefined, a, undefined, undefined, undefined, b]);
+    wake('git', a);
+  } finally { stop.abort(); for (const step of steps) step.release.resolve(); await running; }
+  assert.equal(reads.length, steps.length, 'stopping discards a queued Git wake');
+});
+
+test('targeted Git reads do not postpone periodic full reconciliation or narrow a control wake', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const stop = new AbortController(), id = 'b'.repeat(36);
+  const reads: Array<string | undefined> = [];
+  let wake!: (scope?: 'git' | 'control', readId?: string) => void;
+  const running = runDeviceControl({ signal: stop.signal, pollMs: 3000,
+    async work() {}, async controls() {}, async heartbeat() {},
+    async git(readId) { reads.push(readId); },
+    async subscribe(notify, signal) { wake = notify; await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })); },
+    onError(error) { throw error; } });
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  try {
+    await settle();
+    t.mock.timers.tick(2500); wake('git', id); await settle();
+    assert.deepEqual(reads, [undefined, id]);
+    t.mock.timers.tick(500); await settle();
+    assert.deepEqual(reads, [undefined, id, undefined]);
+    wake('git', id); wake('control', id); await settle();
+    assert.deepEqual(reads, [undefined, id, undefined, undefined]);
   } finally { stop.abort(); await running; }
 });

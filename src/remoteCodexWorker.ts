@@ -5,8 +5,8 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, readdir, writeFile, rename, realpath, stat } from 'node:fs/promises';
 import { CodexRunner, pickNativeDirectory } from './codexExecution.js';
 import { boundedOutput } from './executionOutput.js';
-import { syncRemoteGit } from './remoteGitWorker.js';
-import { resolveRemoteDirectory } from './remoteDirectory.js';
+import { syncRemoteGit, type GitReadClaim, type GitSnapshot } from './remoteGitWorker.js';
+import { insideRemoteDirectory, resolveRemoteDirectory } from './remoteDirectory.js';
 import { localAgentEnvironment } from './localExecution.js';
 import { isAdditionalAcpAgent } from '../shared/acpAgents.js';
 import { AcpPreferredRunner, AcpTaskRunner, AgentRunnerSet, configuredAcpAgents } from './acpAgent.js';
@@ -108,7 +108,19 @@ export class RemoteCodexWorker {
     await writeFile(file + '.pending', JSON.stringify(job), { mode: 0o600 });
     await rename(file + '.pending', file);
   }
-  async projects() { return this.runner.projects(this.workspace); }
+  private projectDiscovery = 0;
+  private gitRoots?: { at: number; projects: Pick<AgentProject, 'id' | 'cwd'>[] };
+  async projects() {
+    const discovery = ++this.projectDiscovery;
+    try {
+      const projects = await this.runner.projects(this.workspace);
+      if (discovery === this.projectDiscovery) this.gitRoots = { at: Date.now(), projects: projects.map(({ id, cwd }) => ({ id, cwd })) };
+      return projects;
+    } catch (error) {
+      if (discovery === this.projectDiscovery) this.gitRoots = undefined;
+      throw error;
+    }
+  }
   async validateTarget(job: RemoteJob, snapshot: TaskCenterData) {
     const project = (await this.projects()).find(item => item.id === job.projectId && (item.agent || 'codex') === (job.agent || 'codex'));
     const selection = snapshot.directoryRequests?.find(item => item.id === job.directoryRequestId);
@@ -310,21 +322,50 @@ export class RemoteCodexWorker {
     await this.flush();
   }
   private gitSync: Promise<void> | null = null;
-  syncGit(): Promise<void> {
-    if (!this.gitSync) this.gitSync = this.syncGitOnce().finally(() => { this.gitSync = null; });
+  syncGit(readId?: string): Promise<void> {
+    if (!this.gitSync) this.gitSync = this.syncGitOnce(readId).finally(() => { this.gitSync = null; });
     return this.gitSync;
   }
-  private async syncGitOnce() {
+  private async syncGitOnce(readId?: string) {
+    if (readId) {
+      const started = Date.now();
+      let snapshot: GitSnapshot;
+      try {
+        snapshot = await this.request('POST', { action: 'claim-read', deviceId: this.deviceId, requestId: readId }, '/api/task-center/git-action') as GitSnapshot;
+      } catch (error) {
+        // The pending read may have been superseded, claimed or revoked.
+        if (error instanceof Error && 'status' in error && (error.status === 409 || error.status === 404)) return;
+        throw error;
+      }
+      return this.processGit(snapshot, { id: readId, started });
+    }
     const params = new URLSearchParams({ deviceId: this.deviceId, scope: 'git' });
     const snapshot = await this.request('GET', undefined, `/api/task-center/device-state?${params}`) as TaskCenterData;
-    await syncRemoteGit({ request: this.request, deviceId: this.deviceId, directory: this.directory, projects: () => this.projects() }, snapshot);
+    await this.processGit(snapshot);
+  }
+  private processGit(snapshot: GitSnapshot, claim?: GitReadClaim) {
+    return syncRemoteGit({ request: this.request, deviceId: this.deviceId, directory: this.directory, projects: async request => {
+      // Reuse only this worker's own recent discovery, never a root supplied by
+      // the server alone. Mutations and execution always rediscover targets.
+      const recent = this.gitRoots;
+      if (request.action === 'list' && recent && Date.now() - recent.at < 60_000) {
+        const published = snapshot.devices?.find(d => d.id === this.deviceId)?.codexProjects;
+        const project = recent.projects.find(p => p.id === request.projectId);
+        if (project && published?.some(p => p.id === project.id && p.cwd === project.cwd)) {
+          const [root, cwd] = await Promise.all([realpath(this.workspace), realpath(project.cwd)]);
+          if (cwd !== project.cwd || !insideRemoteDirectory(root, cwd)) throw new Error('分支工作目录未经目标设备授权');
+          return [project];
+        }
+      }
+      return this.projects();
+    } }, snapshot, claim);
   }
   private async syncOnce(includeGit: boolean) {
     await this.load();
     await this.flush();
     await this.syncControls();
     const snapshot = await this.request('GET') as TaskCenterData;
-    if (includeGit) await syncRemoteGit({ request: this.request, deviceId: this.deviceId, directory: this.directory, projects: () => this.projects() }, snapshot);
+    if (includeGit) await this.processGit(snapshot);
     for (const job of snapshot.executions.filter(candidate => candidate.contextSourceDeviceId === this.deviceId && candidate.deviceId !== this.deviceId && candidate.status === 'queued' && candidate.remoteContext && !this.published.has(candidate.id))) {
       if (!job.conversationId) continue;
       try {

@@ -3,7 +3,8 @@ import { realtimeEvent, realtimeMaxPayload, realtimeProtocol, realtimeUrl, type 
 import { createDeviceReconnectBackoff } from './deviceReconnect.js';
 import { openDeviceSocket } from './deviceTransport.js';
 
-type WakeDevice = (scope?: 'control' | 'git') => void;
+type WakeDevice = (scope?: 'control' | 'git', readId?: string) => void;
+const gitReadId = (value: unknown) => typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value) ? value : undefined;
 
 export async function connectDeviceUpdates(options: {
   url: URL; token: string; deviceId: string; signal: AbortSignal; wake: WakeDevice;
@@ -67,7 +68,8 @@ export async function connectDeviceUpdates(options: {
         }
         const notification = realtimeEvent(input);
         if (notification.type !== 'device-control') throw new Error('设备实时订阅不匹配');
-        options.wake(notification.scope === 'git' ? 'git' : 'control');
+        if (notification.scope === 'git') options.wake('git', gitReadId(notification.readId));
+        else options.wake('control');
       } catch (error) { finish(error instanceof Error ? error : new Error('设备实时消息无效')); }
     };
     const failed = () => finish(new Error('设备 WebSocket 连接失败'));
@@ -104,16 +106,28 @@ export async function watchDeviceUpdates(options: Parameters<typeof connectDevic
 
 function createWake(signal: AbortSignal, interval: number) {
   let dirty = true, release: (() => void) | undefined;
+  let pendingRead: string | undefined, nextPoll: number | undefined;
   return {
-    wake() { dirty = true; release?.(); },
+    wake(readId?: string) {
+      // Only identical hints can share a targeted read. Any unscoped wake or
+      // a second distinct ID requires the full snapshot.
+      if (!dirty) pendingRead = readId;
+      else if (pendingRead !== readId) pendingRead = undefined;
+      dirty = true; release?.();
+    },
     async wait() {
       if (signal.aborted) return;
+      const deadline = nextPoll ?? Date.now() + interval;
       if (!dirty) await new Promise<void>(resolve => {
         const finish = () => { clearTimeout(timer); signal.removeEventListener('abort', finish); release = undefined; resolve(); };
-        const timer = setTimeout(finish, interval);
+        const timer = setTimeout(finish, Math.max(0, deadline - Date.now()));
         release = finish; signal.addEventListener('abort', finish, { once: true });
       });
-      dirty = false;
+      // Frequent hints must not postpone periodic reconciliation of missed work.
+      const readId = Date.now() < deadline ? pendingRead : undefined;
+      nextPoll = readId ? deadline : undefined;
+      dirty = false; pendingRead = undefined;
+      return readId;
     }
   };
 }
@@ -123,7 +137,7 @@ function createWake(signal: AbortSignal, interval: number) {
 export async function runDeviceControl(options: {
   signal: AbortSignal; work: () => Promise<void>; controls: () => Promise<void>; heartbeat: () => Promise<void>;
   subscribe: (wake: WakeDevice, signal: AbortSignal) => Promise<void>; onError: (error: unknown) => void;
-  git?: () => Promise<void>;
+  git?: (readId?: string) => Promise<void>;
   pollMs?: number; heartbeatMs?: number; onControlsWake?: (wake: () => void) => void;
 }) {
   const stop = new AbortController(), signal = stop.signal;
@@ -134,16 +148,16 @@ export async function runDeviceControl(options: {
   const git = createWake(signal, options.pollMs ?? 3000);
   const heartbeat = createWake(signal, options.heartbeatMs ?? 30_000);
   options.onControlsWake?.(() => controls.wake());
-  const loop = async (wake: ReturnType<typeof createWake>, action: () => Promise<void>) => {
+  const loop = async (wake: ReturnType<typeof createWake>, action: (readId?: string) => Promise<void>) => {
     while (!signal.aborted) {
-      await wake.wait(); if (signal.aborted) return;
-      try { await action(); } catch (error) { if (!signal.aborted) options.onError(error); }
+      const readId = await wake.wait(); if (signal.aborted) return;
+      try { await action(readId); } catch (error) { if (!signal.aborted) options.onError(error); }
     }
   };
   const loops = [loop(work, options.work), loop(controls, options.controls), loop(heartbeat, options.heartbeat),
     ...(options.git ? [loop(git, options.git)] : []),
-    options.subscribe(scope => {
-      git.wake();
+    options.subscribe((scope, readId) => {
+      git.wake(scope === 'git' ? gitReadId(readId) : undefined);
       if (scope === 'git') return;
       work.wake(); controls.wake();
       if (scope === undefined) heartbeat.wake(); // Reconnect immediately restores presence.

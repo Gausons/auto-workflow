@@ -7,7 +7,8 @@ export async function waitForRemoteRequest<T extends { status: string }>(client:
   initial: T, read: (waitMs: number) => Promise<T>, timeoutMs: number, signal?: AbortSignal, longPoll = false): Promise<T> {
   const fingerprint = () => JSON.stringify(client.getQueryData<TaskCenterData>(['task-center', 'snapshot'])?.[collection]?.find(item => item.id === id));
   const deadline = Date.now() + timeoutMs;
-  const interval = 3000;
+  // One short wait also reconciles quickly when a connector's result notification is missed.
+  let interval = longPoll ? 400 : 3000;
   let nextReadAt = Date.now() + (longPoll ? 0 : interval);
   let result = initial, seen: string | undefined;
   while (['pending', 'running', 'selecting'].includes(result.status)) {
@@ -35,6 +36,7 @@ export async function waitForRemoteRequest<T extends { status: string }>(client:
     // A new server waits within the GET. Older servers return immediately,
     // leaving the remaining interval for push notifications or reconciliation.
     nextReadAt = (longPoll ? startedAt : Date.now()) + interval;
+    interval = 3000;
   }
   return result;
 }

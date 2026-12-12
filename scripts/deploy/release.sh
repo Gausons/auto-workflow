@@ -69,6 +69,25 @@ docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --securit
 [[ $(docker inspect --format '{{.State.Health.Status}}' auto-workflow-postgres) == healthy ]]
 docker network inspect auto-workflow > /dev/null
 
+# Estimate the uncompressed backup before stopping either deployment type.
+# Use available blocks, excluding filesystem space reserved for root.
+database_kib=$(docker exec -u postgres auto-workflow-postgres psql -X -At -v ON_ERROR_STOP=1 -U postgres -d auto_workflow \
+  -c 'SELECT (pg_database_size(current_database()) + 1023) / 1024')
+files_kib=$(du -skc "$data/runtime" "$data/tenants" /etc/auto-workflow/auto-workflow.env | awk 'END {print $1}')
+available_kib=$(df -Pk "$base/backups" | awk 'END {print $4}')
+# Accept decimal values only and keep the sum within signed shell arithmetic.
+kib_pattern='^(0|[1-9][0-9]{0,16})$'
+if [[ ! $database_kib =~ $kib_pattern || $database_kib == 0 || ! $files_kib =~ $kib_pattern || ! $available_kib =~ $kib_pattern ]]; then
+  echo 'Invalid backup size or free space measurement.' >&2
+  exit 1
+fi
+required_kib=$((database_kib + files_kib))
+if (( available_kib <= required_kib )); then
+  printf 'Insufficient backup space in %s/backups (available %s KiB, estimated backup %s KiB).\n' \
+    "$base" "$available_kib" "$required_kib" >&2
+  exit 1
+fi
+
 backup=$(mktemp -d "$base/backups/$(date -u +%Y%m%dT%H%M%SZ)-${revision}.XXXXXX")
 if docker container inspect auto-workflow > /dev/null 2>&1; then
   previous_policy=$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}}' auto-workflow)

@@ -4,7 +4,8 @@ import pg from 'pg';
 import type { PostgresConfig } from './postgres.js';
 import type { SqlValue, SqlRow } from './connection.js';
 
-const { config, port, signal } = workerData as { config: PostgresConfig; port: MessagePort; signal: Int32Array };
+const { config, port, signal, reconnect } = workerData as { config: PostgresConfig; port: MessagePort; signal: Int32Array; reconnect: boolean };
+const schemaVersion = 14;
 let client: pg.Client | undefined;
 let transaction = false;
 let broken = false;
@@ -25,7 +26,8 @@ function number(value: string) {
 async function initialize() {
   client = new pg.Client({ ...config, connectionTimeoutMillis: 10000, statement_timeout: 20000,
     types: { getTypeParser: (oid, format) => oid === 20 ? number : pg.types.getTypeParser(oid, format) } });
-  client.on('error', () => { broken = true; });
+  // Expose idle disconnects before the next synchronous request is dispatched.
+  client.on('error', () => { broken = true; Atomics.store(signal, 1, 1); });
   await client.connect();
   await client.query("SET lock_timeout = '10s'");
   const extension = await client.query("SELECT 1 FROM pg_extension WHERE extname = 'vector'");
@@ -33,13 +35,21 @@ async function initialize() {
   if (config.initializeSchema === false) return;
   const schema = config.schema || 'public';
   if (config.schema) await client.query(`SET search_path TO "${config.schema}", public`);
+  const versionSql = `SELECT MAX(version) AS version FROM "${schema}".schema_migrations`;
+  if (reconnect) {
+    // Migrations belong to startup. Never initialize a missing or incompatible
+    // schema behind an already running application.
+    const versions = await client.query(versionSql);
+    if (Number(versions.rows[0].version) !== schemaVersion) throw new Error('SCHEMA_VERSION_UNSUPPORTED');
+    return;
+  }
   await client.query('BEGIN');
   try {
     await client.query('SELECT pg_advisory_xact_lock(710042, 1)');
     await client.query(`CREATE TABLE IF NOT EXISTS "${schema}".schema_migrations (version INT PRIMARY KEY)`);
-    const versions = await client.query(`SELECT MAX(version) AS version FROM "${schema}".schema_migrations`);
+    const versions = await client.query(versionSql);
     const version = Number(versions.rows[0].version || 0);
-    if (version > 13) throw new Error('SCHEMA_VERSION_UNSUPPORTED');
+    if (version > schemaVersion) throw new Error('SCHEMA_VERSION_UNSUPPORTED');
     if (!version) {
       await client.query(readFileSync(new URL('../../migrations/postgres/001_initial.sql', import.meta.url), 'utf8').replaceAll('CREATE TABLE IF NOT EXISTS ', `CREATE TABLE IF NOT EXISTS "${schema}".`));
       await client.query(`INSERT INTO "${schema}".schema_migrations VALUES (1)`);
@@ -91,6 +101,10 @@ async function initialize() {
     if (version < 13) {
       await client.query(readFileSync(new URL('../../migrations/postgres/013_context_manifest_versions.sql', import.meta.url), 'utf8'));
       await client.query(`INSERT INTO "${schema}".schema_migrations VALUES (13)`);
+    }
+    if (version < 14) {
+      await client.query(readFileSync(new URL('../../migrations/postgres/014_git_read_refs_only.sql', import.meta.url), 'utf8'));
+      await client.query(`INSERT INTO "${schema}".schema_migrations VALUES (14)`);
     }
     await client.query('COMMIT');
   } catch (error) { await client.query('ROLLBACK'); throw error; }

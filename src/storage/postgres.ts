@@ -13,20 +13,24 @@ export function postgresConfig(env: Record<string, string | undefined>): Postgre
   return { host, port, user, password, database, ...(schema ? { schema } : {}) };
 }
 
-// Keep existing synchronous transaction callbacks on one dedicated connection.
-// No retry: a lost reply may mean a mutation was already committed.
-export function openPostgres(config: PostgresConfig): Connection {
+// Each backend owns its port and signal. A late reply must never wake a new session.
+function connect(config: PostgresConfig, reconnect = false) {
   const { port1, port2 } = new MessageChannel();
-  const signal = new Int32Array(new SharedArrayBuffer(4));
+  const signal = new Int32Array(new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT));
   const worker = new Worker(new URL('./postgres-worker.mjs', import.meta.url), {
-    workerData: { config, port: port2, signal }, transferList: [port2], execArgv: [],
+    workerData: { config, port: port2, signal, reconnect }, transferList: [port2], execArgv: [],
   });
-  worker.on('error', () => { /* The bounded RPC reports startup/connection failure without credentials. */ });
+  let terminated = false;
+  function terminate() {
+    if (terminated) return;
+    terminated = true;
+    port1.close();
+    void worker.terminate();
+  }
+  worker.on('error', terminate);
+  worker.on('exit', terminate);
   worker.unref(); port1.unref();
-  let closed = false;
-  function terminate() { closed = true; port1.close(); void worker.terminate(); }
   function call(operation: string, sql = '', params: SqlValue[] = []): unknown {
-    if (closed) throw new Error('PostgreSQL 连接已关闭，需重启服务后核对未确认的操作');
     Atomics.store(signal, 0, 0);
     port1.postMessage({ operation, sql, params });
     const deadline = performance.now() + 30000;
@@ -48,6 +52,42 @@ export function openPostgres(config: PostgresConfig): Connection {
     return response.result;
   }
   try { call('initialize'); } catch (error) { terminate(); throw error; }
+  return { call, terminate, broken: () => terminated || Atomics.load(signal, 1) !== 0 };
+}
+
+export function openPostgres(config: PostgresConfig): Connection {
+  let session = connect(config);
+  let closed = false;
+  let transaction = false;
+  let reconnectAfter = 0;
+  function call(operation: 'query' | 'exec', sql: string, params: SqlValue[] = []): unknown {
+    if (closed) throw new Error('PostgreSQL 连接已关闭');
+    if (session.broken()) {
+      session.terminate();
+      // The original backend held the transaction and its advisory lock. Only
+      // the caller's rollback can release this scope after the backend is lost.
+      if (transaction) {
+        if (operation === 'exec' && sql === 'ROLLBACK') { transaction = false; return; }
+        throw new Error('PostgreSQL 事务连接已中断，请核对操作结果');
+      }
+      // Pollers share this synchronous connection. Limit blocking attempts during an outage.
+      if (performance.now() < reconnectAfter) throw new Error('PostgreSQL 暂时无法连接，请稍后再试');
+      try { session = connect(config, true); }
+      catch (error) { reconnectAfter = performance.now() + 5000; throw error; }
+    }
+    // Never replay a dispatched operation, even when the reply was lost.
+    try {
+      const result = session.call(operation, sql, params);
+      if (operation === 'exec') transaction = sql === 'BEGIN';
+      return result;
+    } catch (error) {
+      if (operation === 'exec' && sql === 'ROLLBACK') {
+        session.terminate();
+        transaction = false;
+      }
+      throw error;
+    }
+  }
   return {
     prepare: (sql) => ({
       get: (...params) => (call('query', sql, params) as SqlRow[])[0],
@@ -55,6 +95,11 @@ export function openPostgres(config: PostgresConfig): Connection {
       run: (...params) => call('query', sql, params),
     }),
     exec: (sql) => { call('exec', sql); },
-    close: () => { if (!closed) { try { call('close'); } finally { terminate(); } } },
+    close: () => {
+      if (closed) return;
+      closed = true;
+      try { if (!session.broken()) session.call('close'); }
+      finally { session.terminate(); }
+    },
   };
 }

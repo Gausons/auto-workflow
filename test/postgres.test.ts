@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import pg from 'pg';
 import { databaseEnvironment, openDatabase, rawDatabase } from '../scripts/testing/database.js';
@@ -52,7 +53,7 @@ test('PostgreSQL initializes new schemas, upgrades version 1, preserves data and
   assert.equal(upgraded.getTenant('default')?.id, 'default');
   upgraded.close();
   const check = rawDatabase(key);
-  assert.equal(Number(check.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()?.version), 13);
+  assert.equal(Number(check.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()?.version), 14);
   assert.equal(check.prepare("SELECT to_regclass(current_schema() || '.import_receipts') AS table_name").get()?.table_name, null);
   assert.equal(Number(check.prepare('SELECT count(*) AS count FROM remote_session_history').get()?.count), 0);
   assert.equal(Number(check.prepare('SELECT count(*) AS count FROM remote_session_images').get()?.count), 0);
@@ -123,6 +124,32 @@ test('version 13 keeps v3 manifest bytes from version 12 and permits only one se
   assert.throws(insertSecond, { code: '23505' });
   assert.throws(() => old.prepare('UPDATE context_transfer_manifests SET schema_version = 5').run(), { code: '23514' });
   assert.deepEqual(row(), before);
+});
+
+test('version 14 preserves full Git reads and persists refs-only reads across connections', t => {
+  const key = randomUUID(), db = openDatabase(key);
+  const now = new Date().toISOString();
+  const full = { id: randomUUID(), deviceId: 'remote', projectId: 'project', requestedBy: 'owner', cwd: '/repo',
+    action: 'list' as const, status: 'pending' as const, createdAt: now, updatedAt: now };
+  try {
+    db.createTenant({ id: 'default', token: randomUUID() });
+    db.remoteGitReads.submit('default', full.id, undefined, stored => stored, () => full);
+    assert.deepEqual(db.remoteGitReads.get('default', full.id), full);
+  } finally { db.close(); }
+  const old = rawDatabase(key);
+  try {
+    old.prepare('ALTER TABLE remote_git_reads DROP COLUMN refs_only').run();
+    old.prepare('DELETE FROM schema_migrations WHERE version >= 14').run();
+  } finally { old.close(); }
+  const upgraded = openDatabase(key);
+  t.after(() => upgraded.close());
+  assert.deepEqual(upgraded.remoteGitReads.pending('default', full.deviceId), [full]);
+  const refs = { ...full, id: randomUUID(), refsOnly: true };
+  upgraded.remoteGitReads.submit('default', refs.id, undefined, stored => stored, () => refs);
+  const peer = openDatabase(key);
+  t.after(() => peer.close());
+  assert.deepEqual(peer.remoteGitReads.get('default', refs.id), refs);
+  assert.deepEqual(peer.remoteGitReads.pending('default', full.deviceId).find(read => read.id === refs.id), refs);
 });
 
 test('version 3 extracts inline previews once while preserving legacy excerpts, tenant scope and message order', () => {
@@ -197,7 +224,7 @@ test('version 5 upgrades existing task snapshots without inventing prior change 
   } finally { upgraded.close(); }
 });
 
-test('PostgreSQL serializes competing processes and recovers from a terminated connection without retries', async () => {
+test('PostgreSQL serializes competing processes and replaces a disconnected idle session', async t => {
   const key = randomUUID(), environment = databaseEnvironment(key);
   const db = openDatabase(key);
   db.createTenant({ id: 'default', token: 'b'.repeat(43) });
@@ -214,17 +241,63 @@ test('PostgreSQL serializes competing processes and recovers from a terminated c
   `;
   await Promise.all([1, 2].map(() => promisify(execFile)(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', increment], { env: { ...process.env, ...environment }, timeout: 20000 })));
   const raw = rawDatabase(key);
+  t.after(() => raw.close());
   assert.equal(JSON.parse(String(raw.prepare('SELECT config FROM tenant_settings WHERE tenant_id = ?').get('default')?.config)).count, 2);
-  const doomed = rawDatabase(key), pid = Number(doomed.prepare('SELECT pg_backend_pid() AS pid').get()?.pid);
+  const state = raw.prepare('SELECT pg_backend_pid() AS pid, current_schema() AS schema, count(*) AS tenants FROM tenants');
+  const store = t.mock.method(Atomics, 'store');
+  const pid = state.get()?.pid;
+  const signal = store.mock.calls[0].arguments[0];
+  store.mock.restore();
+  assert.ok(signal instanceof Int32Array);
   const admin = new pg.Client(postgresConfig(environment));
   await admin.connect();
-  try { await admin.query('SELECT pg_terminate_backend($1)', [pid]); } finally { await admin.end(); }
-  assert.throws(() => doomed.prepare('SELECT 1').get(), /PostgreSQL/);
-  assert.throws(() => doomed.prepare('SELECT 1').get(), /连接已关闭/);
-  doomed.close();
-  const recovered = rawDatabase(key);
-  assert.equal(Number(recovered.prepare('SELECT 1 AS ok').get()?.ok), 1);
-  recovered.close(); raw.close();
+  try { await admin.query('SELECT pg_terminate_backend($1, 3000)', [pid]); } finally { await admin.end(); }
+  // Backend exit and delivery of the idle socket error to the worker are asynchronous.
+  const deadline = performance.now() + 3000;
+  while (!Atomics.load(signal, 1) && performance.now() < deadline) await delay(10);
+  assert.equal(Atomics.load(signal, 1), 1);
+  const recovered = state.get();
+  assert.notEqual(recovered?.pid, pid);
+  assert.equal(recovered?.schema, environment.PGSCHEMA);
+  assert.equal(recovered?.tenants, 1);
+  raw.close();
+  assert.throws(() => state.get(), /连接已关闭/);
+});
+
+test('a failed reconnect backs off, never runs migrations and recovers after the schema is restored', t => {
+  const key = randomUUID(), db = rawDatabase(key), peer = rawDatabase(key);
+  t.after(() => { db.close(); peer.close(); });
+  const version = peer.prepare('SELECT MAX(version) AS version FROM schema_migrations');
+  const current = Number(version.get()?.version);
+  peer.prepare('DELETE FROM schema_migrations WHERE version = ?').run(current);
+  assert.throws(() => db.prepare('SELECT pg_terminate_backend(pg_backend_pid())').get(), /PostgreSQL/);
+  const probe = db.prepare('SELECT 1 AS ok');
+  const now = performance.now.bind(performance);
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => now() + elapsed);
+  assert.throws(() => probe.get(), /PostgreSQL/);
+  assert.equal(version.get()?.version, current - 1);
+  peer.prepare('INSERT INTO schema_migrations VALUES (?)').run(current);
+  assert.throws(() => probe.get(), /暂时无法连接/);
+  elapsed += 5000;
+  assert.equal(probe.get()?.ok, 1);
+});
+
+test('a lost PostgreSQL transaction cannot continue or commit on a different backend', t => {
+  const db = rawDatabase(randomUUID());
+  t.after(() => db.close());
+  db.prepare('CREATE TABLE transaction_fixture (id INT)').run();
+  const insert = db.prepare('INSERT INTO transaction_fixture VALUES (?)');
+  db.exec('BEGIN');
+  insert.run(1);
+  assert.throws(() => db.prepare('SELECT pg_terminate_backend(pg_backend_pid())').get(), /PostgreSQL/);
+  assert.throws(() => insert.run(2), /事务/);
+  assert.throws(() => db.exec('COMMIT'), /事务/);
+  db.exec('ROLLBACK');
+  db.exec('BEGIN');
+  insert.run(3);
+  db.exec('COMMIT');
+  assert.deepEqual(db.prepare('SELECT id FROM transaction_fixture').all(), [{ id: 3 }]);
 });
 
 test('pgvector persists vectors, orders cosine neighbors, supports HNSW and filters tenants', () => {

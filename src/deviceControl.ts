@@ -56,24 +56,30 @@ export function createDeviceControl(database: ReturnType<typeof openDatabase>, t
     const state = controlState(deviceId, userId, boundDevice, params.get('scope') === 'git');
     return { ...state, gitRequests: [...(state.gitRequests || []), ...database.remoteGitReads.pending(tenantId, deviceId)] };
   };
-  function subscribe(params: URLSearchParams, userId: string, send: (version: number, scope?: 'git') => void, onError: (error: unknown) => void,
+  function subscribe(params: URLSearchParams, userId: string, send: (version: number, scope?: 'git', readId?: string) => void, onError: (error: unknown) => void,
     boundDevice?: string | (() => string | undefined)) {
     const deviceId = requestDeviceId(params);
+    const binding = () => typeof boundDevice === 'function' ? boundDevice() : boundDevice;
     let key: string | undefined, version = 0;
     let pending = new Set<string>();
     const newReads = () => {
-      const requests = database.remoteGitReads.pending(tenantId, deviceId);
-      const ids = new Set(requests.filter(item => item.status === 'pending').map(item => item.id));
-      const added = [...ids].some(id => !pending.has(id));
-      pending = ids;
+      const requests = database.remoteGitReads.pending(tenantId, deviceId).filter(item => item.status === 'pending');
+      const added = requests.filter(item => !pending.has(item.id));
+      pending = new Set(requests.map(item => item.id));
       return added;
     };
+    const sendReads = (added: GitRequest[], bound: string | undefined) => {
+      if (!added.length) return;
+      const single = added.length === 1 && (bound === undefined || bound === deviceId) ? added[0] : undefined;
+      send(version, 'git', single?.action === 'list' && single.refsOnly === true ? single.id : undefined);
+    };
     const check = () => {
-      const state = controlState(deviceId, userId, typeof boundDevice === 'function' ? boundDevice() : boundDevice, false);
+      const bound = binding();
+      const state = controlState(deviceId, userId, bound, false);
       const next = controlKey(state, deviceId), added = newReads();
       version = state.syncVersion || 0;
       if (key !== next) { key = next; send(version); }
-      else if (added) send(version, 'git');
+      else sendReads(added, bound);
     };
     const unsubscribe = database.subscribeTaskCenter(tenantId, (updated, changes) => {
       // Independent server processes can advance the version without calling this listener.
@@ -82,13 +88,18 @@ export function createDeviceControl(database: ReturnType<typeof openDatabase>, t
       }
       try { check(); } catch (error) { onError(error); }
     });
-    const unsubscribeGit = database.remoteGitReads.subscribe(tenantId, deviceId, () => {
+    const wakeGit = (shared: boolean, readId?: string) => {
       try {
+        const bound = binding();
+        if (shared && bound !== undefined && bound !== deviceId) return;
         if (database.readDeviceOwner(tenantId, deviceId) !== userId) throw httpError(403, '只有目标设备连接器账号可以读取控制状态');
-        if (newReads()) send(version, 'git');
+        if (shared) send(version, 'git', readId);
+        else sendReads(newReads(), bound);
       } catch (error) { onError(error); }
-    });
-    const close = () => { unsubscribe(); unsubscribeGit(); };
+    };
+    const unsubscribeGit = database.remoteGitReads.subscribe(tenantId, deviceId, () => wakeGit(false));
+    const unsubscribeShared = database.remoteGitReads.subscribeShared(userId, deviceId, readId => wakeGit(true, readId));
+    const close = () => { unsubscribe(); unsubscribeGit(); unsubscribeShared(); };
     try { check(); } catch (error) { close(); throw error; }
     return { check, close };
   }

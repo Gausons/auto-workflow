@@ -31,10 +31,10 @@ it('immediately asks for the list result and limits polling when an older server
   const loading = requestGitBranches(client, project, '/repo');
   await vi.advanceTimersByTimeAsync(0);
   const { requestId } = JSON.parse(fetch.mock.calls[0]![1].body);
-  expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/api/task-center/git', `/api/task-center/git?requestId=${requestId}&waitMs=3000`]);
-  await vi.advanceTimersByTimeAsync(2999);
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/api/task-center/git', `/api/task-center/git?requestId=${requestId}&waitMs=400`]);
+  await vi.advanceTimersByTimeAsync(399);
   expect(fetch).toHaveBeenCalledTimes(2);
   await vi.advanceTimersByTimeAsync(1);
   await expect(loading).resolves.toMatchObject({ current: 'feature' });
-  expect(fetch.mock.calls[2]![0]).toBe(fetch.mock.calls[1]![0]);
+  expect(fetch.mock.calls[2]![0]).toBe(`/api/task-center/git?requestId=${requestId}&waitMs=3000`);
 });

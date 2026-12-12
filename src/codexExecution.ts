@@ -2,7 +2,7 @@ import path from 'node:path';
 import { parsePreparedContextBrief } from '../shared/contextBriefTypes.js';
 import { agentDisplayName } from '../shared/agentLabels.js';
 import { taskContent } from '../shared/taskContent.js';
-import { gitBranches, switchGitBranch, decodeAttachments, saveAttachments, attachmentPrompt } from './taskWorkspace.js';
+import { readGitBranchState, validateGitReadMode, switchGitBranch, decodeAttachments, saveAttachments, attachmentPrompt } from './taskWorkspace.js';
 import { readFile, realpath, stat, rm } from 'node:fs/promises';
 import { randomUUID, createHash } from 'node:crypto';
 import { codexProviderError } from './agentExecutionError.js';
@@ -72,7 +72,7 @@ interface HistoryService {
 }
 interface Actor { id?: string; sharedDeviceId?: string }
 type TargetProject = AgentProject & { deviceId: string; deviceName: string; online: boolean; commonDirectories: string[] };
-interface GitInput { deviceId?: string; projectId?: string; cwd?: string; action?: string; branch?: unknown }
+interface GitInput { deviceId?: string; projectId?: string; cwd?: string; action?: string; branch?: unknown; refsOnly?: unknown }
 interface DirectoryInput { deviceId?: string; projectId?: string; requestId?: string; action?: string; cwd?: string; cancelled?: boolean; message?: unknown }
 interface ExecuteInput {
   attachments?: unknown; deviceId?: string; projectId?: string; cwd?: string; instruction?: string;
@@ -552,6 +552,7 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
     },
     async git(input: GitInput) {
       if (input.deviceId && input.deviceId !== 'local') throw httpError(422, '远端设备暂不支持网页分支管理');
+      validateGitReadMode(input.action, input.refsOnly);
       const project = (await localProjects()).find((item) => item.id === input.projectId);
       if (!project) throw httpError(400, '请选择本地执行目标');
       if (input.cwd !== undefined && (typeof input.cwd !== 'string' || input.cwd.length > 2000)) throw httpError(400, '工作目录无效');
@@ -560,7 +561,7 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
       if (!repo && input.action === 'list') return { repository: false, current: '', branches: [], changes: 0 };
       if (!repo) throw httpError(400, '工作目录不在可用的 Git 仓库中');
       resolveLocalDirectory(workspace(), repo);
-      if (input.action === 'list') return gitBranches(cwd);
+      if (input.action === 'list') return readGitBranchState(cwd, input.refsOnly === true);
       if (!['switch', 'create'].includes(input.action || '')) throw httpError(400, '分支操作无效');
       if (localBranchChanges.has(repo)) throw httpError(409, '此仓库正在处理分支操作，请稍后重试');
       const change = (async () => {

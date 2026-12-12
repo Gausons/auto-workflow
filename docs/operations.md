@@ -114,10 +114,23 @@ docker exec auto-workflow-local node scripts/deploy/container-health.mjs
 
 1. **升级前**，确认当前镜像或提交版本、数据库版本和未结束的 Agent 执行。停止应用写入，用 `pg_dump -Fc` 备份数据库，并保存环境文件、租户配置、上下文文件、附件和远端连接器状态。保护这些备份，避免提交凭据、数据库、会话记录或日志。
 2. **启动时**，[数据库工作线程](../src/storage/postgres-worker.ts)使用事务和 advisory lock，按[迁移编号](../migrations/postgres/)应用缺失的变更。版本 2 删除历史导入回执表。应用拒绝打开高于自身支持版本的数据库。
-3. **验证时**，检查 `GET /api/health` 是否返回 200，再核对登录、空间切换、任务状态、设备连接及历史记录。数据库不可用时健康检查返回 503。同步数据库接口单次等待上限为 30 秒，连接失效后不会自动重放写入。排除故障后重启服务，核对未确认的操作。
+3. **验证时**，检查 `GET /api/health` 是否返回 200，再核对登录、空间切换、任务状态、设备连接及历史记录。数据库不可用时健康检查返回 503。同步数据库接口单次等待上限为 30 秒。连接失效后，下一次独立操作会尝试重连并校验数据库版本。若重连失败，至少间隔 5 秒才会再次尝试。已发送的操作不会自动重放，中断的事务不能在新连接上继续。恢复后请核对未确认的写入和执行。
 4. **需要恢复时**，先停服并核对备份时间、应用版本和数据库兼容性。用 `pg_restore` 在隔离环境验证备份，再决定恢复范围。应用回退不会回退数据库。新库开始接收写入后，不要直接切回旧库。若执行结果不确定，先[核对原执行](https://autoworkflow.top/docs/troubleshooting#unknown)，不要重发 Agent 指令。
 
 升级到数据库版本 13 时，迁移会保留已有 v3 清单，并约束每个空间的每次执行只能封存一份 v3 或 v4 清单。变更主键需要锁定清单表，请预留维护时间。先升级工作台，再升级并重启来源和目标连接器。验证一次含图片的跨设备交接，并检查旧任务的读取和待核对状态。保留原连接器状态目录，避免丢失未完成的上传或执行回报。
+
+数据库版本 14 为远端分支读取记录增加 `refs_only` 字段，已有请求保留完整统计。升级前请备份，旧版工作台无法直接使用版本 14 的数据库。先升级工作台，再更新并重启连接器，才能在远端跳过首次工作区扫描。
+
+## 分支读取性能验证
+
+安装 Playwright Chromium 后，单独运行以下测试，避免与其他高负载测试争用资源。
+
+```bash
+pnpm build:client
+node --import tsx scripts/testing/run.ts node scripts/testing/gitBranchLatency.ts
+```
+
+测试使用临时 PostgreSQL、两个本地分支和已连接的测试设备。它在首次心跳时模拟 700 毫秒的项目探测，再分别模拟 0、120、200 毫秒的设备网络往返延迟。浏览器与工作台在同一台机器上。每次重新加载「新建任务」后，从浏览器发出分支请求到显示当前分支应少于 1 秒。另行输出页面加载到显示分支的总耗时。首次设备连接、网络重连和展开菜单后的改动统计不计入读取耗时。
 
 ## 持续集成与发布条件
 
@@ -179,7 +192,7 @@ install -o root -g root -m 0755 scripts/deploy/ssh-entrypoint.sh /usr/local/bin/
 
 1. 推送到 `main`，或在 [Actions → CI / CD](https://github.com/Gausons/auto-workflow/actions/workflows/ci-cd.yml) 选择 **Run workflow → main**。CI 用[多阶段 Dockerfile](../Dockerfile) 构建镜像，验证页面、资源、认证边界和重启。[构建上下文](../.dockerignore)只包含指定源码和构建文件，排除环境文件和运行数据。
 2. CI 推送同一镜像到 `ghcr.io/gausons/auto-workflow:<commit SHA>` 并导出 `release.tar.gz`。若服务器声明 `registry-v1`，通过 SSH 发送提交 SHA 和不可变 digest，由服务器直接拉取。旧助手使用同次构建的压缩包。确认服务器连续成功使用新模式后，再考虑移除旧协议和压缩包导出。
-3. 服务器取得文件锁，检查镜像的提交标记、`linux/amd64` 平台和模块加载能力。随后停止旧应用、备份并启动新容器。首次从 systemd 迁移时，验证成功后禁用旧服务的开机启动。后续由 Docker 的 `unless-stopped` 策略管理重启。
+3. 服务器取得文件锁，检查镜像的提交标记、`linux/amd64` 平台和模块加载能力。停服前，发布脚本用数据库大小、运行目录、租户目录和环境文件的占用估算备份空间。若无法取得有效读数，或备份盘可用空间不大于估算值，发布会中止，旧应用继续运行。检查通过后才会停止旧应用、备份并启动新容器。首次从 systemd 迁移时，验证成功后禁用旧服务的开机启动。后续由 Docker 的 `unless-stopped` 策略管理重启。
 4. [容器健康检查](../scripts/deploy/container-health.mjs)通过后，CI 请求 [公网设备页](https://www.autoworkflow.top/devices)，最多跟随 5 次 HTTPS 跳转，验证证书有效期、域名和信任链。该检查始终启用，无需 `DEPLOY_VERIFY_PUBLIC_HTTPS`。
 5. 公网检查通过后，CI 才将已验证镜像提升为 `ghcr.io/gausons/auto-workflow:latest`。可以用 `docker pull ghcr.io/gausons/auto-workflow:latest` 获取该镜像。正式发布和故障定位用提交 SHA 或 digest 锁定版本。
 
@@ -212,6 +225,19 @@ systemctl list-timers auto-workflow-cert-renew.timer
 
 修改宿主机上的配置后，核对运行中的任务并安排维护时间，执行 `docker restart auto-workflow` 使配置生效，再重复健康检查。
 
+### 健康检查持续返回 503
+
+先检查数据库容器状态和宿主机磁盘。若 PostgreSQL 日志出现 `No space left on device`，确认数据、备份与 Docker 是否共用同一分区。
+
+```bash
+docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' auto-workflow-postgres
+df -h /var/lib/auto-workflow-postgres /opt/auto-workflow/backups /var/lib/docker
+df -i /var/lib/auto-workflow-postgres
+du -sh /opt/auto-workflow/backups
+```
+
+优先扩容或将旧备份转存到独立存储，核实保留的恢复点后再按备份策略清理。不要删除 PostgreSQL 数据文件或 WAL。确认数据库恢复健康后，再检查 `/api/health`。若旧版工作台仍提示“需重启服务”，核对运行中的任务后只重启工作台容器。下一次发布前，为新备份、镜像及数据库增长预留空间。
+
 ### 发布失败与恢复
 
 | 失败位置 | 当前状态和处置 |
@@ -223,6 +249,8 @@ systemctl list-timers auto-workflow-cert-renew.timer
 每次生产发布在 `/opt/auto-workflow/backups/` 下建立独立备份目录，保存 `postgres.dump`、`auto-workflow.env` 和 `runtime-and-tenants.tar.gz`。`PREVIOUS_IMAGE` 记录上一镜像，首次迁移时 `PREVIOUS_RELEASE` 记录旧服务目录。`/opt/auto-workflow/DOCKER_IMAGE` 记录通过容器检查的版本。
 
 备份含敏感数据，仅供 root 访问，不上传到 GitHub。远端连接器状态需要在开发机另行保存。旧容器会停机并关闭自动重启，旧镜像、容器和备份保留在服务器，需定期检查磁盘与备份可恢复性。
+
+已有部署需要[更新服务器上的发布脚本](#配置-github-与受限-ssh)才能启用容量检查。估算使用压缩前的磁盘占用，实际转储大小和备份期间其他进程的写入量可能不同。脚本不会自动清理历史备份。
 
 ## 连接器 npm 发布
 

@@ -9,6 +9,8 @@ import { realtimeProtocol } from '../shared/realtime.js';
 import type { TaskCenterData, AgentProject, GitRequest } from '../shared/taskTypes.js';
 import path from 'node:path';
 import { createApp, openDatabase, rawDatabase } from '../scripts/testing/database.js';
+import { createDeviceControl } from '../src/deviceControl.js';
+import { createRemoteGit } from '../src/remoteGit.js';
 
 interface Member { id: string; username: string; role: string; enabled: number; updatedAt: string }
 interface Data { id: string; token: string; deploymentToken: string; user: Member; tenant: { id: string }; members: Member[]; invitations: { id: string }[]; workspaces: { id: string }[]; tasks: { id: string }[]; task: { id: string }; message: string }
@@ -134,6 +136,51 @@ test('version 9 upgrades existing personal identities without moving data and su
   try { const newSession = await reopened.loginPersonal('migration-owner', password); assert.equal(reopened.workspaces(reopened.authenticateSession(newSession.token)!).workspaces.length, 2); } finally { reopened.close(); }
 });
 
+test('a team branch read immediately wakes only the personal connector with the active share', async t => {
+  const db = openDatabase();
+  t.after(() => db.close());
+  db.createTenant({ id: 'default', token: 'x'.repeat(32) });
+  const account = await db.registerPersonal({ username: 'shared-git', password });
+  const personal = db.authenticateSession(account.token)!;
+  const { id: team } = db.createWorkspace(personal, { name: '共享设备', requestId: randomUUID() });
+  const session = db.switchWorkspace({ ...personal, token: account.token }, { tenantId: team });
+  const member = db.authenticateSession(session.token)!;
+  const deviceId = 'laptop', projectId = 'repo';
+  const other = db.authenticateSession((await db.registerPersonal({ username: 'unrelated-git', password })).token)!;
+  const notifications: Array<{ owner: string; id: string; bound: string; scope?: 'git'; readId?: string }> = [];
+  for (const owner of [personal, other]) {
+    db.mutateTaskCenter(owner.tenant.id, data => {
+      for (const id of [deviceId, 'second']) data.devices.push({ id, owner: owner.user.id, name: id, agents: ['codex'],
+        lastSeen: new Date().toISOString(), transport: 'connector', capabilities: { gitBranches: true },
+        codexProjects: [{ id: projectId, name: '项目', cwd: '/fixture' }] });
+    });
+    const control = createDeviceControl(db, owner.tenant.id);
+    for (const [id, bound] of [[deviceId, deviceId], ['second', 'second'], [deviceId, 'second']]) {
+      const subscription = control.subscribe(new URLSearchParams({ deviceId: id }), owner.user.id,
+        (_version, scope, readId) => notifications.push({ owner: owner.user.id, id, bound, scope, readId }), error => { throw error; }, bound);
+      t.after(subscription.close);
+    }
+  }
+  db.workspaceDevices.setShared(member, { deviceId }, true);
+  notifications.length = 0;
+  const target = { owner: personal.user.id, id: deviceId, bound: deviceId, scope: 'git' };
+  const git = createRemoteGit(db, team), input = { action: 'list', deviceId, projectId, requestId: randomUUID(), refsOnly: true };
+  const request = git.submit(input, member.user);
+  assert.ok(request.workerId && request.workerId !== request.id);
+  assert.deepEqual(notifications, [{ ...target, readId: request.workerId }], 'wake on commit using the connector receipt ID');
+  assert.equal(git.submit(input, member.user).workerId, request.workerId);
+  git.submit({ action: 'list', deviceId, projectId, requestId: randomUUID() }, member.user);
+  assert.deepEqual(notifications, [{ ...target, readId: request.workerId }, { ...target, readId: undefined }]);
+  db.workspaceDevices.setShared(member, { deviceId }, false);
+  assert.equal(git.status(request.id, member.user).status, 'failed');
+  assert.throws(() => git.submit({ ...input, requestId: randomUUID() }, member.user), { statusCode: 404 });
+  assert.equal(notifications.length, 2, 'duplicate requests and revocation do not wake the connector');
+  notifications.length = 0;
+  createRemoteGit(db, personal.tenant.id).submit(input, personal.user);
+  assert.deepEqual(notifications, [{ ...target, readId: input.requestId }, { ...target, bound: 'second', readId: undefined }],
+    'a connector bound to a different device never receives a read ID');
+});
+
 test('members share personal connectors without enrolling again and team work uses the original connection', async t => {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), 'workspace-devices-'));
   const app = createApp({ rootDir, environment: { LOCAL_EXECUTION_ENABLED: 'false', ACP_ENABLED: 'false', CODEX_EXECUTABLE: '/nonexistent/fixture' } });
@@ -198,7 +245,7 @@ test('members share personal connectors without enrolling again and team work us
   assert.ok(!(await checked<TaskCenterData>(secondConnector, stateUrl)).executions.length);
   const requestId = randomUUID(), git = center + '/git', gitAction = center + '/git-action';
   const list = { deviceId: id, projectId: 'codex', action: 'list', requestId };
-  const teamRead = await checked<GitRequest>(founder.token, git, 'POST', list);
+  const teamRead = await checked<GitRequest>(founder.token, git, 'POST', { ...list, refsOnly: true });
   await checked(member.token, git, 'POST', list);
   assert.ok(teamRead.workerId && teamRead.workerId !== requestId);
   for (const suffix of ['', '&scope=git']) {
@@ -210,14 +257,19 @@ test('members share personal connectors without enrolling again and team work us
     if (suffix) assert.deepEqual(state.executions, []);
   }
   assert.equal((await api(secondConnector, gitAction, 'POST', { action: 'claim', requestId: teamRead.workerId })).status, 404);
+  assert.equal((await api(secondConnector, gitAction, 'POST', { action: 'claim-read', requestId: teamRead.workerId, deviceId: id })).status, 403);
   for (const [workerId, current] of [[teamRead.workerId, 'team'], [requestId, 'personal']]) {
-    const claimed = await checked<GitRequest>(personalConnector, gitAction, 'POST', { action: 'claim', requestId: workerId });
+    const claimed = current === 'team'
+      ? (await checked<TaskCenterData>(personalConnector, gitAction, 'POST', { action: 'claim-read', requestId: workerId, deviceId: id })).gitRequests![0]
+      : await checked<GitRequest>(personalConnector, gitAction, 'POST', { action: 'claim', requestId: workerId });
     assert.equal(claimed.id, workerId);
+    assert.equal(claimed.refsOnly, current === 'team' ? true : undefined);
     await checked(personalConnector, gitAction, 'POST', { action: 'verify', requestId: workerId });
     await checked(personalConnector, gitAction, 'POST', { action: 'report', requestId: workerId, status: 'completed',
-      result: { repository: true, current, changes: 0, branches: [current] } });
+      result: { repository: true, current, changes: claimed.refsOnly ? null : 0, branches: [current] } });
   }
-  assert.equal((await checked<GitRequest>(founder.token, git + '?requestId=' + requestId)).result?.current, 'team');
+  assert.deepEqual((await checked<GitRequest>(founder.token, git + '?requestId=' + requestId)).result,
+    { repository: true, current: 'team', changes: null, branches: ['team'] });
   assert.equal((await checked<GitRequest>(member.token, git + '?requestId=' + requestId)).result?.current, 'personal');
   const action = center + '/execution-action', claim = { action: 'claim', executionId };
   assert.equal((await api(outsider.token, action, 'POST', claim)).status, 404);

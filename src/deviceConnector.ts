@@ -415,7 +415,7 @@ async function runAuthenticatedConnector({ environment, once, renewable, signal,
     }
     if (renewable) loops.push(renewLoop());
     if (worker) {
-      loops.push(runDeviceControl({ signal: stopping.signal, work: () => worker.sync(false), git: () => worker.syncGit(), controls: () => worker.syncControls(), heartbeat,
+      loops.push(runDeviceControl({ signal: stopping.signal, work: () => worker.sync(false), git: readId => worker.syncGit(readId), controls: () => worker.syncControls(), heartbeat,
         onControlsWake: wake => { wakeControls = wake; },
         onError: reportError,
         subscribe: (wake, signal) => watchDeviceUpdates({ url: new URL('/api/realtime', base), token, deviceId, signal, wake,

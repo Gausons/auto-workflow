@@ -14,7 +14,7 @@ function setup(permissions = ['work.execute'], failExecute = false, remote = fal
   location.hash = '#new-task';
   sessionStorage.setItem('bugflow.sessionToken', 'test-token');
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  client.setQueryData(['app', 'bootstrap'], { tenant: { id: 'tenant-1' }, user: { id: 'user-1', username: 'owner' } });
+  client.setQueryData(['app', 'bootstrap'], { tenant: { id: 'tenant-1' }, user: { id: 'user-1', username: 'owner' }, permissions });
   const completeGit = (id: string) => client.setQueryData(['task-center', 'snapshot'], { ...snapshot, gitRequests: [{ id, status: 'completed' }] });
   const fetchMock = vi.fn().mockImplementation((path: string, init?: RequestInit) => {
     const body = init?.body ? JSON.parse(String(init.body)) : {};
@@ -241,11 +241,20 @@ describe('NewTaskPage', () => {
     expect(screen.getByRole('button', { name: '创建并发送任务' })).toHaveProperty('disabled', true);
   });
 
-  it('denies viewers a create action', async () => {
+  it('starts branch loading with the app permissions without duplicating bootstrap', async () => {
+    const fetchMock = setup();
+    await screen.findByText('main');
+    expect(fetchMock.mock.calls.some(([path]) => path === '/api/bootstrap')).toBe(false);
+  });
+
+  it('denies viewers a create action and does not expose the branch menu', async () => {
     const fetchMock = setup(['read']);
     expect(await screen.findByText('当前账号没有创建任务权限。')).toBeTruthy();
     expect(screen.getByRole('button', { name: '创建并发送任务' })).toHaveProperty('disabled', true);
     expect(screen.getByRole('button', { name: '添加文件或模式' })).toHaveProperty('disabled', true);
+    await screen.findByRole('button', { name: '执行位置' });
+    expect(screen.queryByLabelText('Git 分支')).toBeNull();
+    expect(fetchMock.mock.calls.some(([path]) => path === '/api/bootstrap')).toBe(false);
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
   });
 
@@ -284,8 +293,8 @@ describe('NewTaskPage', () => {
     fireEvent.change(screen.getByLabelText('工作目录'), { target: { value: '/repo/work' } });
     expect(await screen.findByText('feature/work')).toBeTruthy();
     const lists = fetchMock.mock.calls.filter(([path]) => path === '/api/task-center/git').map(([, init]) => JSON.parse(String(init?.body)));
-    expect(lists).toContainEqual({ action: 'list', projectId: 'project-1', deviceId: 'local', cwd: '' });
-    expect(lists).toContainEqual({ action: 'list', projectId: 'project-1', deviceId: 'local', cwd: '/repo/work' });
+    expect(lists).toContainEqual({ action: 'list', refsOnly: true, projectId: 'project-1', deviceId: 'local', cwd: '' });
+    expect(lists).toContainEqual({ action: 'list', refsOnly: true, projectId: 'project-1', deviceId: 'local', cwd: '/repo/work' });
   });
 
   it('switches known directories immediately and reuses fresh per-directory branches', async () => {

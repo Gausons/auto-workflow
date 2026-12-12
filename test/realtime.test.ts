@@ -144,6 +144,42 @@ test('a branch read wakes only its connector and is available in full and Git-on
   }
 });
 
+test('a refs hint allows one authorized claim with its project and directory grant', { timeout: 20_000 }, async t => {
+  const f = await fixture(t), deviceId = 'remote', requestId = randomUUID(), cwd = '/selected';
+  f.db.mutateTaskCenter('default', state => {
+    state.devices[0].capabilities = { gitBranches: true };
+    state.devices[0].codexProjects = [{ id: 'p', cwd: f.rootDir, name: 'Codex' }, { id: 'other', cwd: '/unrelated', name: 'Other' }];
+    const now = new Date().toISOString();
+    state.directoryRequests = [f.owner.id, f.connector.id].map(requestedBy => ({ id: randomUUID(), deviceId, projectId: 'p', cwd,
+      requestedBy, status: 'completed', createdAt: now, updatedAt: now }));
+    state.directoryRequests.push({ ...state.directoryRequests[0], id: randomUUID(), cwd: '/another-selection' });
+  });
+  const device = await f.connect({ type: 'subscribe', channel: 'device-control', deviceId, token: f.tokens.connector });
+  await device.next('ready');
+  const post = (path: string, token: string, body: object) => fetch(f.base + '/api/task-center/' + path, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const submit = await post('git', f.tokens.owner, { deviceId, projectId: 'p', action: 'list', requestId, cwd, refsOnly: true });
+  assert.equal(submit.status, 200); await submit.json();
+  assert.deepEqual(await device.next('device-control'), {
+    type: 'device-control', scope: 'git', version: f.db.readTaskCenterVersion('default'), readId: requestId
+  });
+  const claim = (token = f.tokens.connector, target = deviceId) => post('git-action', token, { action: 'claim-read', deviceId: target, requestId });
+  for (const [token, target, status] of [
+    [f.tokens.owner, deviceId, 403], [f.tokens.viewer, deviceId, 403], [f.tokens.other, deviceId, 403],
+    [f.tokens.connector, 'another-device', 409], [f.tokens.connector, 'local', 400]
+  ] as const) {
+    const response = await claim(token, target);
+    assert.equal(response.status, status); await response.json();
+  }
+  const replies = await Promise.all([claim(), claim()]);
+  assert.deepEqual(replies.map(reply => reply.status).sort(), [200, 409]);
+  const snapshot = await replies.find(reply => reply.ok)!.json() as import('../src/remoteGitWorker.js').GitSnapshot;
+  assert.deepEqual(snapshot.gitRequests?.map(r => [r.id, r.action, r.refsOnly, r.status]), [[requestId, 'list', true, 'running']]);
+  assert.deepEqual(snapshot.directoryRequests?.map(r => r.requestedBy), [f.owner.id]);
+  assert.deepEqual(snapshot.devices[0].codexProjects, [{ id: 'p', cwd: f.rootDir }]);
+  assert.equal('executions' in snapshot, false);
+});
+
 test('branch result wait returns on report and rechecks the caller after waiting', { timeout: 20_000 }, async t => {
   const f = await fixture(t);
   f.db.mutateTaskCenter('default', state => {

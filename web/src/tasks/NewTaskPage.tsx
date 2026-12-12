@@ -14,8 +14,7 @@ import { TaskDirectoryMenu, useTaskDirectoryPicker } from './TaskDirectoryMenu.j
 import type { AgentProject, TaskCenterData } from '../../../shared/taskTypes.js';
 import { ModelEffortMenu } from './ModelEffortMenu.js';
 import { ExecutionTargetPicker } from './ExecutionTargetPicker.js';
-import { DismissibleDetails } from '../components/DismissibleDetails.js';
-import { useGitBranchQuery, requestGitBranches } from './gitBranches.js';
+import { GitBranchMenu } from './GitBranchMenu.js';
 import { useTaskCenterUpdates } from './taskCenterUpdates.js';
 
 interface Targets { projects: AgentProject[]; localError?: string | null; localExecutionEnabled?: boolean }
@@ -49,17 +48,12 @@ export function NewTaskPage() {
   const setModel = (value: string) => setConfig(previous => ({ ...previous, model: value }));
   const setEffort = (value: string) => setConfig(previous => ({ ...previous, effort: value }));
   const [branchCwd, setBranchCwd] = useState(() => cwd.trim());
-  const [branchActionError, setBranchActionError] = useState('');
   const [branchMutating, setBranchMutating] = useState(false);
-  const [branchSearch, setBranchSearch] = useState('');
-  const [newBranch, setNewBranch] = useState('');
   const [error, setError] = useState('');
   const [created, setCreated] = useState<{ taskId: string; content: string; executed: boolean }[]>([]);
   const fileInput = useRef<HTMLInputElement>(null);
   const messageInput = useRef<HTMLTextAreaElement>(null);
   const queryClient = useQueryClient();
-  const actions = useRef(new AbortController());
-  useEffect(() => { actions.current = new AbortController(); return () => actions.current.abort(); }, [active]);
   useEffect(() => {
     const update = () => setActive(route());
     const fromSession = (event: Event) => {
@@ -73,7 +67,10 @@ export function NewTaskPage() {
   const targets = useQuery({ queryKey: ['task-center', 'targets'], queryFn: ({ signal }) => apiRequest<Targets>('/api/task-center/codex', { signal }), enabled: active && hasSessionToken(), retry: false });
   const snapshot = useQuery({ queryKey: ['task-center', 'snapshot'], queryFn: ({ signal }) => apiRequest<TaskCenterData>('/api/task-center', { signal }), enabled: active && hasSessionToken() });
   useTaskCenterUpdates(active, snapshot.data?.syncVersion);
-  const identity = useQuery({ queryKey: ['task-center', 'identity'], queryFn: ({ signal }) => apiRequest<{ permissions: string[] }>('/api/bootstrap', { signal }), enabled: active && hasSessionToken() });
+  const identity = useQuery({
+    queryKey: ['app', 'bootstrap'], queryFn: ({ signal }) => apiRequest<{ permissions?: string[] }>('/api/bootstrap', { signal }),
+    enabled: active && hasSessionToken(), refetchOnMount: query => !query.state.data?.permissions
+  });
   const appliedDevice = useRef(false);
   const projects = targets.data?.projects || [];
   const savedProjectIndex = projects.findIndex(item => item.id === config.projectId && (item.deviceId || 'local') === config.deviceId);
@@ -98,13 +95,8 @@ export function NewTaskPage() {
     else setError('该设备暂未提供可执行项目，请先检查连接器。');
   }, [targets.data]);
   const project = targets.data?.projects[projectIndex];
-  const canEdit = identity.data?.permissions.includes('work.execute') === true;
-  const branchDirectoryPending = cwd.trim() !== branchCwd;
+  const canEdit = identity.data?.permissions?.includes('work.execute') === true;
   function selectDirectory(value: string) { setCwd(value); setBranchCwd(value.trim()); }
-  const { branchKey, branchQuery } = useGitBranchQuery(project, branchCwd, active && canEdit && project?.online !== false && !branchDirectoryPending);
-  const branch = branchDirectoryPending ? undefined : branchQuery.data;
-  const branchBusy = branchDirectoryPending || (!branch && branchQuery.isFetching) || branchMutating;
-  const branchError = branchDirectoryPending ? '' : branchActionError || (branchQuery.error ? errorMessage(branchQuery.error) : '');
   const { picking, chooseDirectory } = useTaskDirectoryPicker(project, selectDirectory, setError);
   const busy = branchMutating || picking;
   const create = useMutation({
@@ -145,21 +137,9 @@ export function NewTaskPage() {
     const timer = setTimeout(() => setBranchCwd(cwd.trim()), 300);
     return () => clearTimeout(timer);
   }, [cwd]);
-  useEffect(() => { setBranchActionError(''); setBranchSearch(''); }, [project?.id, project?.deviceId, cwd]);
-  async function loadBranches(action: 'switch' | 'create', name: string) {
-    if (!project || branchMutating || branchDirectoryPending) return;
-    setBranchMutating(true); setBranchActionError('');
-    try {
-      await queryClient.cancelQueries({ queryKey: branchKey });
-      const result = await requestGitBranches(queryClient, project, cwd, action, name, actions.current.signal);
-      queryClient.setQueryData(branchKey, result);
-      if (action === 'create') setNewBranch('');
-    } catch (failure) { setBranchActionError(errorMessage(failure)); }
-    finally { setBranchMutating(false); }
-  }
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!create.isPending && !busy && !(projects.length && !project) && identity.data?.permissions.includes('work.execute')) { setError(''); create.mutate(); }
+    if (!create.isPending && !busy && !(projects.length && !project) && canEdit) { setError(''); create.mutate(); }
   }
   if (!active) return null;
   const blocked = create.isPending || busy;
@@ -174,9 +154,7 @@ export function NewTaskPage() {
         {targets.isPending ? <p className="tc-create-hint" role="status">正在读取运行配置…</p> : targets.isError ? <p role="alert">{errorMessage(targets.error)}</p> : project ? <>
           <TaskDirectoryMenu project={project} cwd={cwd} disabled={blocked} onChange={setCwd} onSelect={selectDirectory} onPick={chooseDirectory} />
           <ExecutionTargetPicker projects={projects} project={project} disabled={blocked} onSelect={selectProject} />
-          {<DismissibleDetails className="tc-config-menu tc-branch-menu" name="create-config" onToggle={event => { if (event.currentTarget.open && !branchBusy && !branchQuery.isFetching && project.online !== false) void branchQuery.refetch(); }}><summary aria-label="Git 分支">⑂ <span>{project.online === false ? '设备离线' : branch?.repository ? branch.current || '分离 HEAD' : branchBusy ? '读取分支…' : branchError ? '分支读取失败' : branch ? '非 Git 目录' : 'Git 分支'}</span><span aria-hidden="true">⌄</span></summary><div className="tc-config-panel">
-            {project.online === false ? <p className="tc-create-hint">设备连接后可读取和管理分支。</p> : <>{branchError && <p role="alert">{branchActionError || !branch ? branchError : `分支刷新失败：${branchError}；当前显示上次读取结果。`}</p>}{!branchBusy && branch && branchQuery.isFetching && <p className="tc-create-hint" role="status">正在刷新分支…</p>}{branchBusy ? <p role="status">{branchMutating ? '正在切换分支…' : '正在读取分支…'}</p> : branchActionError ? null : branch?.repository ? <><input aria-label="搜索分支" value={branchSearch} onChange={event => setBranchSearch(event.target.value)} placeholder="搜索分支" /><p className="tc-create-hint">当前：{branch.current || '分离 HEAD'} · 未提交：{branch.changes} 项</p><div className="tc-branch-options">{branch.branches.filter(name => name.toLowerCase().includes(branchSearch.toLowerCase())).map(name => <button key={name} type="button" disabled={blocked} aria-pressed={name === branch.current} onClick={() => void loadBranches('switch', name)}>{name}{name === branch.current ? ' ✓' : ''}</button>)}</div><label className="tc-create-setting">新分支<input aria-label="新分支名称" value={newBranch} onChange={event => setNewBranch(event.target.value)} maxLength={200} /></label><button type="button" className="button secondary" disabled={blocked || !newBranch.trim()} onClick={() => void loadBranches('create', newBranch.trim())}>创建并切换</button></> : branch && !branchError ? <p className="tc-create-hint">当前目录不是 Git 仓库。</p> : null}</>}
-          </div></DismissibleDetails>}
+          {canEdit && <GitBranchMenu project={project} cwd={cwd} branchCwd={branchCwd} disabled={blocked} mutating={branchMutating} setMutating={setBranchMutating} />}
         </> : projects.length ? <><p className="tc-create-hint" role="status">上次选择的执行位置已不可用，请重新选择。</p><ExecutionTargetPicker projects={projects} disabled={blocked} onSelect={selectProject} /></> : targets.data?.localExecutionEnabled === false ? <p className="tc-create-hint" role="status">请先连接开发机；也可先创建任务。<a href="/devices">连接设备</a></p> : <p className="tc-create-hint" role="alert">{targets.data?.localError || '未发现可用 Agent，仍可创建任务。'}</p>}
       </div>
       {project?.online === false && <p className="tc-create-hint" role="status">所选设备离线，任务提交后将等待连接器上线。<a href="/devices">查看设备</a></p>}

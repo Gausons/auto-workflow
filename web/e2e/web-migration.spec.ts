@@ -476,18 +476,23 @@ test('remote branch selector creates through the connector queue while its cache
     if (route.request().method() === 'POST') {
       const body = route.request().postDataJSON();
       expect(body.deviceId).toBe('remote');
-      if (body.action === 'list' && ++lists > 1) refreshId = body.requestId;
+      if (body.action === 'list' && ++lists === 1) expect(body.refsOnly).toBe(true);
+      else {
+        expect(body.refsOnly).toBeUndefined();
+        if (body.action === 'list') refreshId = body.requestId;
+      }
       if (body.action === 'create') current = body.branch;
       return route.fulfill({ json: { id: body.requestId, status: 'pending' } });
     }
     if (new URL(route.request().url()).searchParams.get('requestId') === refreshId) return route.fulfill({ json: { status: 'running' } });
-    return route.fulfill({ json: { status: 'completed', result: { repository: true, current, changes: 0, branches: ['main', ...(current !== 'main' ? [current] : [])] } } });
+    return route.fulfill({ json: { status: 'completed', result: { repository: true, current, changes: current === 'main' ? null : 0, branches: ['main', ...(current !== 'main' ? [current] : [])] } } });
   });
   await login(page);
   await page.getByRole('link', { name: '新建任务', exact: true }).click();
   await expect(page.getByLabel('Git 分支')).toContainText('main');
   await page.getByLabel('Git 分支').click();
   await expect(page.getByText('正在刷新分支…')).toBeVisible();
+  await expect(page.getByText('当前：main · 未提交：统计中…')).toBeVisible();
   await expect(page.getByRole('button', { name: 'main ✓', exact: true })).toBeEnabled();
   await page.getByLabel('新分支名称').fill('feature/remote');
   await page.getByRole('button', { name: '创建并切换' }).click();

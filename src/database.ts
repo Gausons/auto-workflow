@@ -69,6 +69,7 @@ export function openDatabase(environment: Record<string, string | undefined>) {
   }
 
   const deviceControl = createDeviceControlState(db, readTaskCenter);
+  const remoteGitReads = createRemoteGitReadStore(db, transaction);
 
   function transaction<T>(fn: () => T): T {
     db.exec('BEGIN');
@@ -168,12 +169,22 @@ export function openDatabase(environment: Record<string, string | undefined>) {
     return { tenantId, version, changes };
   }
   function mutateTaskCenter<T>(tenantId: string, update: (data: TaskCenterData) => T): T {
+    const sharedReads = new Map<string, { accountId: string; readId?: string }>();
     const { result, data, events } = transaction(() => {
       const data = readTaskCenter(tenantId), before = taskCenterState(data), historyIds = new Set<string>();
       pendingHistoryIds = historyIds;
       let result: T;
       try { result = update(data); } finally { pendingHistoryIds = null; }
       const changes = changedTaskCenterIds(before, data, historyIds);
+      // Shared requests live in the team queue, but their connector subscribes
+      // in the personal space. Resolve the grant here and wake only after commit.
+      if (changes.gitRequests) for (const request of data.gitRequests || []) {
+        if (!request.workerId || request.action !== 'list' || request.status !== 'pending' || !changes.gitRequests.includes(request.id)) continue;
+        const existing = sharedReads.get(request.deviceId);
+        if (existing) { existing.readId = undefined; continue; } // Reconcile a batch via the normal snapshot.
+        const accountId = workspaceDevices.sharedDeviceAccount(tenantId, request.deviceId);
+        if (accountId) sharedReads.set(request.deviceId, { accountId, readId: request.refsOnly === true ? request.workerId : undefined });
+      }
       const events = [saveChange(tenantId, data, changes)];
       // Publish device metadata and the team delta in the heartbeat transaction.
       const teams = new Map<string, string[]>();
@@ -190,6 +201,7 @@ export function openDatabase(environment: Record<string, string | undefined>) {
       return { result, data, events };
     });
     deviceControl.committed(tenantId, data, events[0]!.changes);
+    for (const [deviceId, { accountId, readId }] of sharedReads) remoteGitReads.notifyShared(accountId, deviceId, readId);
     for (const event of events) for (const listener of taskCenterListeners.get(event.tenantId) || []) listener(event.version, event.changes);
     return result;
   }
@@ -395,7 +407,7 @@ export function openDatabase(environment: Record<string, string | undefined>) {
     },
     isTeamWorkspace: (tenantId: string) => Boolean(db.prepare('SELECT 1 FROM team_workspaces WHERE tenant_id = ?').get(tenantId)),
     readTaskCenter,
-    remoteGitReads: createRemoteGitReadStore(db, transaction),
+    remoteGitReads,
     readDeviceOwner: deviceControl.readDeviceOwner,
     readDeviceGitState: deviceControl.readDeviceGitState,
     readLegacyGitRequest: deviceControl.readLegacyGitRequest,

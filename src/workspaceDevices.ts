@@ -44,6 +44,11 @@ export function createWorkspaceDevices(db: Connection, readDevices: (tenantId: s
     'SELECT 1 FROM workspace_device_shares WHERE tenant_id = ? AND device_id = ?').get(team, deviceId));
   return {
     destinations, reserved,
+    sharedDeviceAccount(tenantId: string, deviceId: string) {
+      const row = db.prepare(`SELECT s.account_id ${membership} ${grant}
+        WHERE s.tenant_id = ? AND s.device_id = ? AND s.active AND ${enabled}`).get(tenantId, deviceId);
+      return row && String(row.account_id);
+    },
     revokeForUser(userId: string) {
       const rows = db.prepare(`UPDATE workspace_device_shares s SET active = FALSE FROM workspace_memberships m
         WHERE s.tenant_id = m.tenant_id AND s.account_id = m.account_id AND s.active AND (m.member_id = ? OR m.account_id = ?)

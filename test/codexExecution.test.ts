@@ -104,6 +104,9 @@ test('git operations reuse the recently discovered local target', async t => {
 
   await service.targets();
   assert.equal((await service.git({ action: 'list', deviceId: 'local', projectId: 'project' })).repository, true);
+  assert.equal((await service.git({ action: 'list', projectId: 'project', refsOnly: true })).changes, null);
+  await assert.rejects(service.git({ action: 'list', projectId: 'project', refsOnly: 'true' }), { statusCode: 400 });
+  await assert.rejects(service.git({ action: 'create', projectId: 'project', branch: 'blocked', refsOnly: true }), { statusCode: 400 });
   assert.equal(discoveries, 1, 'branch reads should not restart Agent project discovery');
   await assert.rejects(service.git({ action: 'list', deviceId: 'local', projectId: 'unknown' }), /请选择本地执行目标/);
 });

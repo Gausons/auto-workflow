@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm, writeFile, readFile, mkdir, symlink } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, readFile, mkdir, realpath, symlink } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import os from 'node:os';
@@ -17,7 +17,7 @@ import { RemoteCodexWorker } from '../src/remoteCodexWorker.js';
 import { gitBranches, switchGitBranch } from '../src/taskWorkspace.js';
 
 async function fixture(t: import('node:test').TestContext) {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'remote-git-'));
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'remote-git-')));
   const git = (...args: string[]) => promisify(execFile)('git', ['-C', root, ...args]);
   await git('init', '-b', 'main'); await git('config', 'user.name', 'Test'); await git('config', 'user.email', 'test@example.com');
   await writeFile(path.join(root, 'file.txt'), 'main'); await git('add', '.'); await git('commit', '-m', 'init');
@@ -60,6 +60,100 @@ test('remote branches list, create and switch, preserving dirty files on conflic
   assert.equal(await readFile(path.join(f.root, 'file.txt'), 'utf8'), 'unsaved');
 });
 
+test('refs-only remote reads preserve request identity and accept full results from older connectors', async t => {
+  const f = await fixture(t), input = { ...f.input(), refsOnly: true };
+  const read = f.service.submit(input, f.actor);
+  assert.equal(f.service.submit(input, f.actor).refsOnly, true);
+  assert.throws(() => f.service.submit({ ...input, refsOnly: false }, f.actor), { statusCode: 409 });
+  assert.throws(() => f.service.submit({ ...f.input('create', 'invalid'), refsOnly: true }, f.actor), { statusCode: 400 });
+  assert.throws(() => f.service.submit({ ...f.input(), refsOnly: 'true' }, f.actor), { statusCode: 400 });
+  assert.throws(() => f.service.status(read.id, f.owner), { statusCode: 403 });
+  assert.throws(() => createRemoteGit(f.db, 'other').status(read.id, f.actor), { statusCode: 404 });
+  f.loseReport(); await assert.rejects(f.sync(), /network lost/);
+  await f.git('branch', 'after-lost-report');
+  await f.sync();
+  const result = { repository: true, current: 'main', branches: ['main'], changes: null };
+  assert.deepEqual(f.service.status(read.id, f.actor).result, result, 'replay the saved read receipt');
+  for (const refsOnly of [true, false]) {
+    const { id: requestId } = f.service.submit({ ...f.input(), refsOnly }, f.actor);
+    f.service.action({ requestId, action: 'claim' }, f.owner);
+    const report = (changes: number | null) => f.service.action({ requestId, action: 'report', status: 'completed', result: { ...result, changes } }, f.owner);
+    if (!refsOnly) assert.throws(() => report(null), { statusCode: 400 });
+    assert.throws(() => report(-1), { statusCode: 400 });
+    assert.equal(report(3).result?.changes, 3);
+  }
+});
+
+test('claim-read never reports a previous result when a pruned read ID is reused', async t => {
+  const f = await fixture(t), input = { ...f.input(), refsOnly: true };
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const original = f.service.submit(input, f.actor);
+  await f.sync();
+  assert.equal(f.service.status(original.id, f.actor).result?.current, 'main');
+  t.mock.timers.tick(301_000);
+  await f.center.command({ action: 'heartbeat', deviceId: 'remote', name: 'Mac', agents: ['codex'], sessions: [],
+    codexProjects: await f.worker.projects(), capabilities: { gitBranches: true } }, f.owner);
+  const fresh = f.service.submit({ ...f.input(), refsOnly: true }, f.actor); // Prunes old reads.
+  const reused = f.service.submit(input, f.actor);
+  assert.notEqual(reused.createdAt, original.createdAt);
+  const claimed = f.service.action({ requestId: reused.id, action: 'claim-read', deviceId: 'remote' }, f.owner);
+  const snapshot = { ...f.db.readDeviceGitState('default', 'remote'), gitRequests: [claimed] };
+  await syncRemoteGit(f.worker, snapshot, { id: reused.id, started: Date.now() });
+  const status = f.service.status(reused.id, f.actor);
+  assert.equal(status.status, 'failed');
+  assert.equal(status.result, undefined);
+  await f.sync();
+  assert.equal(f.service.status(fresh.id, f.actor).result?.current, 'main');
+});
+
+test('the Git worker reuses recent published roots only for reads and checks real paths every time', async t => {
+  const f = await fixture(t), control = createDeviceControl(f.db, 'default');
+  const params = new URLSearchParams({ deviceId: 'remote', scope: 'git' });
+  let discoveries = 0, fail = false;
+  const actions: string[] = [];
+  const worker = new RemoteCodexWorker({ ...f.worker, workspace: f.root,
+    runnerFactory: () => ({ async projects() {
+      discoveries++;
+      if (fail) throw new Error('project discovery failed');
+      return f.worker.projects();
+    }, close() {} }),
+    request: (method, body) => {
+      if (method === 'GET') return control.snapshot(params, f.owner.id);
+      actions.push((body as { action: string }).action);
+      return f.worker.request(method, body);
+    } });
+  t.after(() => worker.close());
+  const list = async (cwd = f.root) => {
+    const read = f.service.submit({ ...f.input(), cwd, refsOnly: true }, f.actor);
+    await worker.syncGit();
+    return f.service.status(read.id, f.actor);
+  };
+  await worker.projects(); // Discovery for the connector heartbeat.
+  assert.equal((await list()).result?.changes, null);
+  assert.equal(discoveries, 1);
+  assert.deepEqual(actions, ['claim', 'report']);
+  const link = path.join(f.root, 'escape');
+  await symlink(path.dirname(f.root), link, 'dir');
+  assert.match((await list(link)).message!, /允许的目录范围/);
+  assert.equal(discoveries, 1);
+  actions.length = 0;
+  f.service.submit(f.input('create', 'new-branch'), f.actor);
+  await worker.syncGit();
+  assert.deepEqual(actions, ['claim', 'verify', 'report']);
+  assert.equal(discoveries, 2);
+  assert.equal((await list()).result?.current, 'new-branch');
+  assert.equal(discoveries, 2, 'the project can be cached, but the branch cannot');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.mock.timers.tick(60_001);
+  assert.equal((await list()).status, 'completed');
+  assert.equal(discoveries, 3);
+  fail = true;
+  await assert.rejects(worker.projects(), /discovery failed/);
+  assert.equal((await list()).status, 'failed', 'a failed discovery invalidates old roots');
+  fail = false;
+  assert.equal((await list()).status, 'completed');
+});
+
 test('remote git enforces requester, connector, tenant and directory boundaries', async t => {
   const f = await fixture(t), input = f.input();
   assert.throws(() => f.service.submit(input, {}), { statusCode: 403 });
@@ -83,6 +177,8 @@ test('remote git enforces requester, connector, tenant and directory boundaries'
 test('remote git mutations and execution claims exclude one another', async t => {
   const f = await fixture(t);
   const request = f.service.submit(f.input('create', 'feature'), f.actor);
+  assert.throws(() => f.service.action({ requestId: request.id, action: 'claim-read', deviceId: 'remote' }, f.owner), { statusCode: 409 });
+  assert.equal(f.service.status(request.id, f.actor).status, 'pending');
   assert.throws(() => f.service.submit(f.input('switch', 'main'), f.actor), { statusCode: 409 });
   const task = await f.execution.targets(); assert.equal(task.projects[0]?.gitBranches, true);
   const jobId = randomUUID();
@@ -93,6 +189,16 @@ test('remote git mutations and execution claims exclude one another', async t =>
   assert.throws(() => f.service.submit(f.input('switch', 'main'), f.actor), /正在执行/);
   const reading = f.service.submit(f.input(), f.actor); await f.sync();
   assert.equal(f.service.status(reading.id, f.actor).result?.current, 'feature');
+});
+
+test('a targeted read rejects unrelated responses and never executes a mutation from a hint', async t => {
+  const f = await fixture(t), request = f.service.submit(f.input('create', 'forbidden'), f.actor);
+  const worker = new RemoteCodexWorker({ deviceId: 'remote', workspace: f.root, directory: f.worker.directory,
+    runnerFactory: () => ({ projects: f.worker.projects, close() {} }),
+    request: () => ({ devices: [], gitRequests: [{ ...request, status: 'running' }] }) });
+  t.after(() => worker.close());
+  await assert.rejects(worker.syncGit(request.id), /领取响应无效/);
+  assert.deepEqual((await gitBranches(f.root)).branches, ['main']);
 });
 
 test('lost reports replay the receipt, never the Git operation; interrupted claims stay unknown', async t => {
@@ -232,6 +338,21 @@ test('an expired claim cannot start a delayed Git mutation', async t => {
   } }, f.db.readTaskCenter('default'));
   assert.equal(f.service.status(request.id, f.actor).status, 'unknown');
   assert.ok(!(await gitBranches(f.root)).branches.includes('too-late'));
+});
+
+test('a slow read renews its claim before invoking Git', async t => {
+  const f = await fixture(t), read = f.service.submit({ ...f.input(), refsOnly: true }, f.actor);
+  const actions: string[] = [];
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  await syncRemoteGit({ ...f.worker, projects: async () => {
+    t.mock.timers.tick(5_000);
+    return f.worker.projects();
+  }, request: (method, body) => {
+    actions.push((body as { action: string }).action);
+    return f.worker.request(method, body);
+  } }, { ...f.db.readTaskCenter('default'), gitRequests: [read] });
+  assert.deepEqual(actions, ['claim', 'verify', 'report']);
+  assert.equal(f.service.status(read.id, f.actor).result?.current, 'main');
 });
 
 test('list receipt transitions leave a large task-center snapshot and its revision untouched', async t => {

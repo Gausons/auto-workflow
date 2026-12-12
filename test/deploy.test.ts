@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -55,14 +55,17 @@ test('CI SSH entrypoint rejects shell access and passes only a validated revisio
   }
 });
 
-test('failed Docker health checks restore the previous container without restoring the database', async () => {
+test('deployment checks backup space before stopping and restores the previous container after failed health checks', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'workflow-docker-test-'));
   try {
     const bin = path.join(directory, 'bin');
     const base = path.join(directory, 'app');
     const data = path.join(directory, 'data');
     const config = path.join(directory, 'config');
-    await Promise.all([bin, path.join(base, 'backups'), data, config].map(dir => mkdir(dir, { recursive: true })));
+    const backups = path.join(base, 'backups');
+    await Promise.all([bin, backups, path.join(data, 'runtime'), path.join(data, 'tenants'), config].map(dir => mkdir(dir, { recursive: true })));
+    await writeFile(path.join(backups, 'previous.dump'), 'existing-backup');
+    await writeFile(path.join(data, 'runtime', 'attachment'), Buffer.alloc(64 * 1024, 1));
     await writeFile(path.join(data, 'workflow.database-key'), 'existing-database');
     await writeFile(path.join(data, 'POSTGRES_MIGRATED'), 'verified');
     await writeFile(path.join(config, 'auto-workflow.env'), 'TEST=value');
@@ -76,10 +79,14 @@ case "$1" in
     if [[ "$*" == *Architecture* ]]; then echo linux/amd64; else echo "$REVISION"; fi ;;
   inspect)
     if [[ "$*" == *Health.Status* ]]; then echo healthy; elif [[ "$*" == *RestartPolicy* ]]; then echo unless-stopped; else echo auto-workflow:previous; fi ;;
-  exec) if [[ "$*" == *pg_dump* ]]; then echo fixture-postgres-backup; else exit 1; fi ;;
+  exec)
+    if [[ "$*" == *pg_database_size* ]]; then echo "$DATABASE_KIB"
+    elif [[ "$*" == *pg_dump* ]]; then echo fixture-postgres-backup
+    else exit 1; fi ;;
 esac
 `;
     await writeFile(path.join(bin, 'docker'), mock, { mode: 0o755 });
+    await writeFile(path.join(bin, 'df'), '#!/bin/sh\necho "fixture 1024000 102400 $AVAILABLE_KIB 90% /"\n', { mode: 0o755 });
     for (const command of ['flock', 'sleep', 'tar']) await writeFile(path.join(bin, command), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     await writeFile(path.join(bin, 'id'), '#!/bin/sh\necho 1000\n', { mode: 0o755 });
     // Isolate OS paths and root-only validation; all Docker operations are recorded fixtures.
@@ -93,8 +100,21 @@ esac
       .replace('/var/tmp/auto-workflow-image.', path.join(directory, 'image.'));
     const script = path.join(directory, 'release.sh');
     await writeFile(script, source);
-    const result = spawnSync('bash', [script, revision, digest], { encoding: 'utf8',
-      env: { ...process.env, COMMAND_LOG: log, REVISION: revision } });
+    const deploy = (available: string, database = '4096') => spawnSync('bash', [script, revision, digest], { encoding: 'utf8',
+      env: { ...process.env, COMMAND_LOG: log, REVISION: revision, AVAILABLE_KIB: available, DATABASE_KIB: database } });
+    for (const [available, database, error] of [
+      ['4097', '4096', /Insufficient backup space/],
+      ['invalid', '4096', /Invalid backup size/],
+      ['921600', '1+1', /Invalid backup size/]
+    ] as const) {
+      const blocked = deploy(available, database);
+      assert.equal(blocked.status, 1, blocked.stderr);
+      assert.match(blocked.stderr, error);
+      assert.doesNotMatch(await readFile(log, 'utf8'), /^(stop |rename |create |start |.*pg_dump)/m);
+      assert.deepEqual(await readdir(backups), ['previous.dump']);
+    }
+    await writeFile(log, '');
+    const result = deploy('921600');
     assert.equal(result.status, 1, result.stderr);
     const commands = (await readFile(log, 'utf8')).split('\n');
     assert.ok(commands.some(command => command.startsWith('create ') && command.includes('--env LOCAL_EXECUTION_ENABLED=false')));

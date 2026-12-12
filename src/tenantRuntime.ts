@@ -18,6 +18,7 @@ import { createTaskCenter } from './taskCenter.js';
 import { createCodexExecution } from './codexExecution.js';
 import { resolveUnknownExecution } from './executionResolution.js';
 import { createRemoteGit } from './remoteGit.js';
+import { selectedRemoteDirectory } from './remoteDirectory.js';
 import { createHistoryImages } from './historyImages.js';
 import { createGroupChats } from './groupChats.js';
 import { createCollaborations } from './collaborations.js';
@@ -281,7 +282,23 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
       sendJson(res, 200, input.deviceId && input.deviceId !== 'local' ? remoteGit.submit(input, actor) : await codexExecution.git(input)); return;
     }
     if (url.pathname === '/api/task-center/git-action' && req.method === 'POST') {
-      const input = await readDeviceCommand(), target = workFor('git', input.requestId, requestIdentity.getStore()!.user);
+      const input = await readDeviceCommand(), principal = requestIdentity.getStore()!;
+      if (input.action === 'claim-read') {
+        // A WebSocket hint contains only an ID. Authenticate the device and
+        // claim the read through its own workspace before returning a grant.
+        const deviceId = input.deviceId;
+        if (typeof deviceId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(deviceId) || deviceId === 'local') throw httpError(400, '设备标识无效');
+        if ((principal.connectorDeviceId !== undefined && principal.connectorDeviceId !== deviceId) ||
+            database.readDeviceOwner(tenant.id, deviceId) !== principal.user.id) throw httpError(403, '只有目标设备连接器账号可以领取分支请求');
+        const target = workFor('git', input.requestId, principal.user, deviceId);
+        const state = database.readDeviceGitState(target.tenantId, deviceId);
+        const claimed = target.services.git.action(input, target.actor);
+        const grant = selectedRemoteDirectory(state.directoryRequests, deviceId, claimed.requestedBy, claimed.cwd);
+        const devices = state.devices.map(device => ({ ...device, codexProjects: device.codexProjects?.filter(p => p.id === claimed.projectId) }));
+        sendJson(res, 200, { devices, gitRequests: [claimed], directoryRequests: grant ? [grant] : [] });
+        return;
+      }
+      const target = workFor('git', input.requestId, principal.user);
       sendJson(res, 200, target.services.git.action(input, target.actor)); return;
     }
     if (url.pathname === '/api/task-center/directory-picker') {
@@ -825,7 +842,7 @@ async function ensureBugAttachmentsLoaded(bug: RuntimeIssue) {
     workspace: () => state.config.codexWorkspaceDir,
     subscribeRealtime(input: RealtimeSubscription, userId: string, send: (event: RealtimeEvent) => void, onError: (error: unknown) => void, boundDevice?: string) {
       if (input.channel === 'task-center') return taskCenterStream.subscribe(input.since, update => send({ type: 'task-center', ...update }));
-      return deviceControl.subscribe(new URLSearchParams({ deviceId: input.deviceId }), userId, (version, scope) => send({ type: 'device-control', version, scope }), onError, boundDevice);
+      return deviceControl.subscribe(new URLSearchParams({ deviceId: input.deviceId }), userId, (version, scope, readId) => send({ type: 'device-control', version, scope, readId }), onError, boundDevice);
     },
     async reportRealtime(deviceId: string, input: ExecutionFeedback, principal: Principal) {
       let status = 200;

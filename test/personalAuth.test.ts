@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../scripts/testing/database.js';
+import { createApp, rawDatabase } from '../scripts/testing/database.js';
 
 const password = 'personal-account-password';
 
@@ -59,6 +59,60 @@ test('personal registration stays open and isolates each account without an orga
     await app.close();
     await rm(rootDir, { recursive: true, force: true });
   }
+});
+
+test('a disconnected login is not replayed and the same server recovers with session permissions intact', async t => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), 'bugflow-login-recovery-'));
+  t.after(() => rm(rootDir, { recursive: true, force: true }));
+  const app = createApp({ rootDir });
+  t.after(() => app.close());
+  const raw = rawDatabase(app.databaseKey);
+  t.after(() => raw.close());
+  app.server.listen(0, '127.0.0.1');
+  await once(app.server, 'listening');
+  const address = app.server.address();
+  assert.ok(address && typeof address === 'object');
+  const base = `http://127.0.0.1:${address.port}`;
+  const credentials = { username: 'recovery@example.com', password };
+  const submit = (action: 'register' | 'login') => fetch(`${base}/api/auth/${action}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(credentials)
+  });
+  const registration = await submit('register');
+  assert.equal(registration.status, 201);
+  type Session = { token: string; user: { id: string }; tenant: { id: string }; permissions: string[]; expiresAt: number };
+  const { token, ...identity } = await registration.json() as Session;
+  const headers = { Authorization: `Bearer ${token}` };
+
+  // Sequence increments survive a rollback, so a replay would be visible even if it also failed.
+  raw.prepare('CREATE SEQUENCE login_attempts').run();
+  raw.prepare(`CREATE FUNCTION disconnect_first_login() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF nextval('login_attempts') = 1 THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF;
+      RETURN NEW;
+    END $$`).run();
+  raw.prepare('CREATE TRIGGER disconnect_login BEFORE INSERT ON user_sessions FOR EACH ROW EXECUTE FUNCTION disconnect_first_login()').run();
+  const counts = () => raw.prepare(`SELECT CASE WHEN is_called THEN last_value ELSE 0 END AS attempts,
+    (SELECT count(*) FROM user_sessions) AS sessions,
+    (SELECT count(*) FROM audit_events WHERE action = 'auth.login') AS logins FROM login_attempts`).get();
+
+  const interrupted = await submit('login');
+  assert.equal(interrupted.status, 500);
+  assert.match((await interrupted.json() as { message: string }).message, /PostgreSQL/);
+  assert.deepEqual(counts(), { attempts: 1, sessions: 1, logins: 0 });
+  assert.equal((await fetch(base + '/api/health')).status, 200);
+  assert.deepEqual(await (await fetch(base + '/api/auth/providers', { headers })).json(), { google: false });
+  assert.deepEqual(await (await fetch(base + '/api/auth/session', { headers })).json(), identity);
+  assert.equal((await fetch(base + '/api/auth/session')).status, 401);
+  assert.equal((await fetch(base + '/api/auth/session', { headers: { ...headers, 'X-Tenant-Id': 'other' } })).status, 403);
+
+  const login = await submit('login');
+  assert.equal(login.status, 200);
+  const renewed = await login.json() as Session;
+  assert.ok(renewed.token && renewed.token !== token);
+  assert.deepEqual(renewed.user, identity.user);
+  assert.deepEqual(renewed.tenant, identity.tenant);
+  assert.deepEqual(renewed.permissions, identity.permissions);
+  assert.deepEqual(counts(), { attempts: 2, sessions: 2, logins: 1 });
 });
 
 test('Google SSO provisions an isolated account and reuses its Google identity', async () => {

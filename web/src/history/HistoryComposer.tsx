@@ -14,7 +14,7 @@ import { historyRunConfig, runDirectoryName, runEffortLabel } from '../tasks/age
 import type { AgentProject, HistoryMessage, InteractionRequest, Session } from '../../../shared/taskTypes.js';
 import { ModelEffortMenu } from '../tasks/ModelEffortMenu.js';
 import { ExecutionTargetPicker } from '../tasks/ExecutionTargetPicker.js';
-import { useGitBranchQuery, requestGitBranches } from '../tasks/gitBranches.js';
+import { GitBranchMenu } from '../tasks/GitBranchMenu.js';
 import { waitForRemoteRequest } from '../tasks/remoteRequest.js';
 import overlayStyles from '../styles/Overlay.module.css';
 import styles from './HistoryComposer.module.css';
@@ -59,9 +59,6 @@ export function HistoryComposer({ session, historyMessages, canEdit, syncHistory
   const [directoryRequestId, setDirectoryRequestId] = useState(() => newSessionDrafts.get(session.id)?.directoryRequestId || '');
   const [model, setModel] = useState(() => newSessionDrafts.get(session.id)?.model || '');
   const [effort, setEffort] = useState(() => newSessionDrafts.get(session.id)?.effort || '');
-  const [branchActionError, setBranchActionError] = useState('');
-  const [branchSearch, setBranchSearch] = useState('');
-  const [newBranch, setNewBranch] = useState('');
   const [branchMutating, setBranchMutating] = useState(false);
   const [picking, setPicking] = useState(false);
   const pickerPending = useRef(false);
@@ -101,11 +98,6 @@ export function HistoryComposer({ session, historyMessages, canEdit, syncHistory
     setSelectedTarget(projectIdentity(target));
     selectDirectory(config.cwd);
   }, [targets.data, selectedTarget, session]);
-  const branchDirectoryPending = cwd.trim() !== branchCwd;
-  const { branchKey, branchQuery } = useGitBranchQuery(project, branchCwd, canEdit && newSessionMode && selectedTarget !== null && !branchDirectoryPending);
-  const branch = branchDirectoryPending ? undefined : branchQuery.data;
-  const branchBusy = branchDirectoryPending || (!branch && branchQuery.isFetching) || branchMutating;
-  const branchError = branchDirectoryPending ? '' : branchActionError || (branchQuery.error ? errorMessage(branchQuery.error) : '');
   const disabled = branchMutating || picking;
   const pending = pendingHistoryMessages(historyMessages, executions);
   const send = useMutation({ retry: false, mutationFn: ({ message, id }: { message: string; id: string }) => apiRequest<{ executionId: string }>(`/api/agent-sessions/${encodeURIComponent(session.id)}/continue`, { method: 'POST', body: JSON.stringify({ message, requestId: id }) }), onSuccess: (result, variables) => {
@@ -148,7 +140,6 @@ export function HistoryComposer({ session, historyMessages, canEdit, syncHistory
     restored.current.add(job.id);
   }, [job?.id, job?.status, session.id]);
   useEffect(() => { const timer = setTimeout(() => setBranchCwd(cwd.trim()), 300); return () => clearTimeout(timer); }, [cwd]);
-  useEffect(() => { setBranchActionError(''); setBranchSearch(''); }, [project?.id, project?.deviceId, cwd]);
   function updateText(value: string) {
     setText(value);
     const draft = drafts.get(session.id) || { text: '', requestId: '', sentText: '' };
@@ -199,17 +190,6 @@ export function HistoryComposer({ session, historyMessages, canEdit, syncHistory
     } catch (failure) { if (mounted.current) setNewStatus(errorMessage(failure)); return null; }
     finally { pickerPending.current = false; if (mounted.current) setPicking(false); }
   }
-  async function branchAction(action: 'switch' | 'create', name: string) {
-    if (!canEdit || !newSessionMode || !project || configurationDisabled || branchDirectoryPending) return;
-    setBranchMutating(true); setBranchActionError('');
-    try {
-      await queryClient.cancelQueries({ queryKey: branchKey });
-      const result = await requestGitBranches(queryClient, project, cwd, action, name, actions.current.signal);
-      queryClient.setQueryData(branchKey, result);
-      if (action === 'create') setNewBranch('');
-    } catch (failure) { setBranchActionError(errorMessage(failure)); }
-    finally { setBranchMutating(false); }
-  }
   const executionLocked = Boolean(job && busy.has(job.status)) || job?.releaseStatus === 'releasing';
   const configurationDisabled = disabled || send.isPending || creating || executionLocked;
   const canSend = canEdit && canSendNative && !configurationDisabled && !!text.trim();
@@ -227,7 +207,7 @@ export function HistoryComposer({ session, historyMessages, canEdit, syncHistory
       {targets.isPending ? <p className="tc-create-hint" role="status">正在读取运行配置…</p> : targets.isError ? <p role="alert">{errorMessage(targets.error)}</p> : project ? <>
         <DismissibleDetails className="tc-config-menu tc-directory-menu" name="create-config"><summary aria-label={`工作目录：${cwd || project.cwd || '默认目录'}`}>▱ <span>{runDirectoryName(cwd || project.cwd || '')}</span><span aria-hidden="true">⌄</span></summary><div className="tc-config-panel"><label className="tc-create-setting">工作目录<input value={cwd} onChange={event => { setCwd(event.target.value); setDirectoryRequestId(''); }} placeholder={project.cwd || '输入工作目录'} maxLength={2000} disabled={configurationDisabled} /></label><div className="tc-actions"><button type="button" className="button secondary" disabled={configurationDisabled} onClick={() => void chooseDirectory()}>选择目录</button><button type="button" className="button ghost" disabled={configurationDisabled} onClick={() => { selectDirectory(project.cwd); setDirectoryRequestId(''); }}>使用默认目录</button></div>{!!project.commonDirectories?.length && <div className="tc-directory-options">{project.commonDirectories.slice(0, 4).map(path => <button key={path} type="button" disabled={configurationDisabled} onClick={() => { selectDirectory(path); setDirectoryRequestId(''); }}>{runDirectoryName(path)}<small>{path}</small></button>)}</div>}</div></DismissibleDetails>
         <ExecutionTargetPicker projects={projects} project={project} disabled={configurationDisabled} onSelect={selectTarget} />
-        <DismissibleDetails className="tc-config-menu tc-branch-menu" name="create-config" onToggle={event => { if (event.currentTarget.open && !branchBusy && !branchQuery.isFetching) void branchQuery.refetch(); }}><summary aria-label="Git 分支">⑂ <span>{branch?.repository ? branch.current || '分离 HEAD' : branchBusy ? '读取分支…' : branchError ? '分支读取失败' : branch ? '非 Git 目录' : 'Git 分支'}</span><span aria-hidden="true">⌄</span></summary><div className="tc-config-panel"><>{branchError && <p role="alert">{branchActionError || !branch ? branchError : `分支刷新失败：${branchError}；当前显示上次读取结果。`}</p>}{!branchBusy && branch && branchQuery.isFetching && <p className="tc-create-hint" role="status">正在刷新分支…</p>}{branchBusy ? <p role="status">{branchMutating ? '正在切换分支…' : '正在读取分支…'}</p> : branchActionError ? null : branch?.repository ? <><input aria-label="搜索分支" value={branchSearch} onChange={event => setBranchSearch(event.target.value)} placeholder="搜索分支" /><p className="tc-create-hint">当前：{branch.current || '分离 HEAD'} · 未提交：{branch.changes} 项</p><div className="tc-branch-options">{branch.branches.filter(name => name.toLowerCase().includes(branchSearch.toLowerCase())).map(name => <button key={name} type="button" disabled={configurationDisabled} aria-pressed={name === branch.current} onClick={() => void branchAction('switch', name)}>{name}{name === branch.current ? ' ✓' : ''}</button>)}</div><label className="tc-create-setting">新分支<input aria-label="新分支名称" value={newBranch} onChange={event => setNewBranch(event.target.value)} maxLength={200} disabled={configurationDisabled} /></label><button type="button" className="button secondary" disabled={configurationDisabled || !newBranch.trim()} onClick={() => void branchAction('create', newBranch.trim())}>创建并切换</button></> : branch && !branchError ? <p className="tc-create-hint">当前目录不是 Git 仓库。</p> : null}</></div></DismissibleDetails>
+        {selectedTarget !== null && <GitBranchMenu project={project} cwd={cwd} branchCwd={branchCwd} disabled={configurationDisabled} mutating={branchMutating} setMutating={setBranchMutating} />}
       </> : <p role="alert" className="tc-create-hint">{selectedTarget ? '已选执行位置当前不可用，请重新选择。' : targets.data?.localError || '没有可用 Agent'}{selectedTarget && <button type="button" className="button secondary" disabled={configurationDisabled} onClick={() => { setSelectedTarget(null); selectDirectory(''); setDirectoryRequestId(''); setModel(''); setEffort(''); }}>重新选择执行位置</button>}</p>}{!project && projects.length > 0 && <ExecutionTargetPicker projects={projects} disabled={configurationDisabled} onSelect={selectTarget} />}</div></> : <div className={styles.currentConfig} aria-label="当前会话配置">
         <span title={session.cwd}>▱ {runDirectoryName(session.cwd)}</span><span>▣ {agentDisplayName(session.agent, session.agentLabel)} · {currentDevice}</span>{session.branch && <span>⑂ {session.branch}</span>}<span>{currentModel}</span>
       </div>}

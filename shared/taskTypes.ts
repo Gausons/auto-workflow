@@ -313,11 +313,13 @@ export interface TaskCenterData {
   gitRequests?: GitRequest[];
 }
 
-export interface GitBranchState { repository: boolean; current: string; changes: number; branches: string[] }
+/** A refs-only read skips the worktree scan and returns null for changes. */
+export interface GitBranchState { repository: boolean; current: string; changes: number | null; branches: string[] }
 export interface GitRequest {
   workerId?: string;
   id: string; deviceId: string; projectId: string; cwd: string; requestedBy: string;
   action: 'list' | 'switch' | 'create'; branch?: string;
+  refsOnly?: boolean;
   status: 'pending' | 'running' | 'completed' | 'failed' | 'unknown';
   createdAt: string; updatedAt: string; result?: GitBranchState; message?: string;
 }
