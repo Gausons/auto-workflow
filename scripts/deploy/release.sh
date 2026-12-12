@@ -28,7 +28,7 @@ created=false
 previous_policy='unless-stopped'
 
 # Called indirectly by the EXIT trap.
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 recover() {
   result=$?
   trap - EXIT

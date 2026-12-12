@@ -73,6 +73,24 @@ test('group chat HTTP enforces team membership, roles, tenant boundaries and ide
     assert.equal((await request(token, addPath, 'POST', add)).data.participant.id, added.data.participant.id);
     const unknownId = { requestId: randomUUID(), revision: start.revision + 1, message: '@codex 检查', participantIds: [randomUUID()] };
     assert.equal((await request(token, `${quickPath}/messages`, 'POST', unknownId)).status, 400);
+    const upload = { requestId: randomUUID(), revision: start.revision + 1, message: '', attachments: [{ name: '资料.bin', data: Buffer.alloc(800_000, 97).toString('base64') }] };
+    const postFile = (body: unknown) => request(token, `${quickPath}/messages`, 'POST', body);
+    for (const attachments of [null, [{ name: '../escape', data: '' }], [{ name: '文档.txt', data: '!' }], Array(11).fill({ name: '文件', data: '' })]) {
+      assert.equal((await postFile({ ...upload, attachments })).status, 400);
+    }
+    assert.equal((await postFile({ ...upload, attachments: [{ name: 'large', data: Buffer.alloc(5 * 1024 * 1024 + 1).toString('base64') }] })).status, 413);
+    assert.equal((await request(viewerToken, `${quickPath}/messages`, 'POST', upload)).status, 403);
+    assert.equal((await postFile({ ...upload, message: '@codex 检查附件' })).status, 422);
+    assert.equal((await postFile(upload)).status, 200);
+    assert.equal((await postFile(upload)).status, 200);
+    const shared = (await request(viewerToken, quickPath)).data.room.messages.at(-1)!;
+    assert.equal(shared.attachments?.[0].size, 800_000);
+    const filePath = `${quickPath}/attachments/${shared.attachments![0].id}`;
+    assert.deepEqual((await request(viewerToken, filePath)).data, upload.attachments[0]);
+    assert.equal((await request(null, filePath)).status, 401);
+    assert.equal((await request(otherToken, filePath)).status, 404);
+    assert.equal((await request(token, `${base}/${id}/attachments/${shared.attachments![0].id}`)).status, 404);
+    assert.equal((await request(token, filePath, 'POST', {})).status, 404);
     const send = { requestId: randomUUID(), revision: 1, message: '@codex @claude 讨论权限设计' };
     assert.equal((await request(viewerToken, `${base}/${id}/messages`, 'POST', send)).status, 403);
     assert.equal((await request(token, `${base}/${id}/messages`, 'POST', { ...send, revision: 0 })).status, 409);
@@ -87,6 +105,7 @@ test('group chat HTTP enforces team membership, roles, tenant boundaries and ide
     assert.equal((await request(token, `${base}/${id}/stop`, 'POST', { revision: current.revision })).status, 200);
     const deployment = (await request(token, '/api/auth/device-deployment', 'POST', {})).data;
     const connector = (await request(null, '/api/auth/device-deployment/exchange', 'POST', { deploymentToken: deployment.deploymentToken })).data;
+    assert.equal((await request(connector.token, filePath)).status, 403);
     for (const [endpoint, method, body] of [[base, 'GET', undefined], [base, 'POST', input], [addPath, 'POST', add], [`${base}/${id}/messages`, 'POST', send]] as const) assert.equal((await request(connector.token, endpoint, method, body)).status, 403);
     assert.equal((await request(token, `${base}/${id}/unknown`, 'POST', {})).status, 404);
   } finally { await app.close(); await rm(rootDir, { recursive: true, force: true }); }

@@ -11,6 +11,12 @@ export interface GroupChatParticipant {
   addRequestId?: string;
   addFingerprint?: string;
 }
+export interface GroupChatAttachment {
+  id: string;
+  name: string;
+  size: number;
+  sha256: string;
+}
 export interface GroupChatMessage {
   id: string;
   roundId: string;
@@ -18,6 +24,7 @@ export interface GroupChatMessage {
   authorId: string;
   authorName: string;
   text: string;
+  attachments?: GroupChatAttachment[];
   createdAt: string;
   status: 'pending' | 'running' | 'completed' | 'failed' | 'unknown' | 'stopped';
   executionId?: string;

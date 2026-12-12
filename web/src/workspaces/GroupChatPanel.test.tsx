@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -119,6 +119,105 @@ it('shows untrusted agent output as text, opens the original execution and sends
   await user.click(button('发送'));
   await waitFor(() => expect(requests[0]).toMatchObject({ path: `${path}/messages`, body: { message: '同事的邮箱 test@codex.com\n请核对', revision: 1, participantIds: [] } }));
   await waitFor(() => expect(screen.getByLabelText('聊天消息')).toHaveProperty('value', ''));
+});
+
+it('renders formatted Agent replies safely while keeping team messages literal', async () => {
+  const { room, client } = setup();
+  await screen.findByRole('log');
+  room.messages[0].text = '### 原样显示 **文本**';
+  room.messages[1].text = [
+    '### 验证情况', '- **已通过**', '- 参考 [示例.html](./示例.html)', '',
+    '[文档](https://example.com) [不可信](javascript:alert) <img src=x onerror=alert(1)>'
+  ].join('\n');
+  await act(async () => { await client.invalidateQueries({ queryKey: ['group-chats'] }); });
+  const log = screen.getByRole('log');
+  expect(await within(log).findByRole('heading', { name: '验证情况' })).toBeTruthy();
+  expect(within(log).getByText('### 原样显示 **文本**')).toBeTruthy();
+  expect(within(log).getAllByRole('listitem')).toHaveLength(2);
+  expect(within(log).getByText('已通过').tagName).toBe('STRONG');
+  expect(within(log).getByText('./示例.html').tagName).toBe('CODE');
+  expect(within(log).getByRole('link').getAttribute('rel')).toBe('noopener noreferrer');
+  expect(log.querySelector('img')).toBeNull();
+});
+
+it('sends only the files kept by the user, including binary files without a message', async () => {
+  const { requests } = setup(); const user = userEvent.setup();
+  const picker = await screen.findByLabelText('聊天附件');
+  const open = vi.spyOn(picker, 'click');
+  await user.click(button('添加文件'));
+  expect(open).toHaveBeenCalledOnce();
+  await user.upload(picker, [new File(['delete'], '删除.txt'), new File([new Uint8Array([0, 255])], '数据.bin')]);
+  await user.click(button('移除 删除.txt'));
+  await user.click(button('发送'));
+  await waitFor(() => expect(requests[0]).toMatchObject({ path: `${path}/messages`, body: {
+    message: '', participantIds: [], attachments: [{ name: '数据.bin', data: 'AP8=' }]
+  } }));
+  await waitFor(() => expect(screen.queryByLabelText('待发送附件')).toBeNull());
+  expect(button('发送')).toHaveProperty('disabled', true);
+});
+
+it('supports dropping and pasting files, and requires task instructions with a mention', async () => {
+  const { requests } = setup(); const user = userEvent.setup();
+  const input = await screen.findByLabelText('聊天消息');
+  fireEvent.drop(input, { dataTransfer: { files: [new File(['one'], 'one.md')] } });
+  fireEvent.paste(input, { clipboardData: { files: [new File(['two'], 'two.png')] } });
+  await user.click(button('@codex'));
+  expect(button('发送')).toHaveProperty('disabled', true);
+  await user.type(input, '检查附件{Enter}');
+  await waitFor(() => expect(requests[0].body).toMatchObject({
+    participantIds: ['codex'], message: '@codex 检查附件', attachments: [{ name: 'one.md', data: btoa('one') }, { name: 'two.png', data: btoa('two') }]
+  }));
+});
+
+it('rejects excessive files without losing the previous selection', async () => {
+  const { requests } = setup(); const user = userEvent.setup();
+  const picker = await screen.findByLabelText('聊天附件');
+  await user.upload(picker, new File(['a'], '保留.txt'));
+  const large = new File([new Uint8Array(5 * 1024 * 1024 + 1)], '过大.bin');
+  await user.upload(picker, large);
+  expect(screen.getByRole('alert').textContent).toContain('单个不超过 5 MB');
+  expect(screen.queryByText('过大.bin')).toBeNull();
+  expect(button('发送')).toHaveProperty('disabled', true);
+  await user.click(button('知道了'));
+  expect(button('发送')).toHaveProperty('disabled', false);
+  await user.upload(picker, Array.from({ length: 10 }, () => new File(['a'], 'extra.txt')));
+  expect(screen.getByRole('alert').textContent).toContain('最多 10 个附件');
+  expect(screen.getByText('保留.txt')).toBeTruthy();
+  await user.click(button('移除 保留.txt'));
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(requests).toHaveLength(0);
+});
+
+it('retains files on failure, reuses the request ID on retry and resets it when the files change', async () => {
+  const { requests } = setup({ failure: true }); const user = userEvent.setup();
+  const picker = await screen.findByLabelText('聊天附件');
+  await user.upload(picker, new File(['1'], '说明.md'));
+  await user.click(button('发送'));
+  await screen.findByRole('alert');
+  expect(button('移除 说明.md')).toBeTruthy();
+  expect(requests).toHaveLength(1);
+  await user.click(button('发送'));
+  await waitFor(() => expect(requests[1]).toEqual(requests[0]));
+  await screen.findByRole('alert');
+  await user.click(button('移除 说明.md'));
+  await user.upload(picker, new File(['2'], '说明.md'));
+  await user.click(button('发送'));
+  await waitFor(() => expect(requests).toHaveLength(3));
+  expect(requests[2].body.requestId).not.toBe(requests[0].body.requestId);
+});
+
+it('lets viewers request a file from this room and reports an incomplete download', async () => {
+  const { room, client, fetchMock } = setup({ viewer: true }); const user = userEvent.setup();
+  await screen.findByRole('log');
+  room.messages[0].attachments = [{ id: 'file-1', name: '文档.txt', size: 3, sha256: 'digest' }];
+  await act(async () => { await client.invalidateQueries({ queryKey: ['group-chats'] }); });
+  const download = await screen.findByRole('button', { name: '下载 文档.txt' });
+  fetchMock.mockResolvedValueOnce(Response.json({ name: '文档.txt', data: btoa('x') }));
+  await user.click(download);
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', '附件内容不完整，请重试');
+  expect(fetchMock.mock.calls.some(([url]) => url === `${path}/attachments/file-1`)).toBe(true);
+  expect(download).toHaveProperty('disabled', false);
+  expect(screen.queryByLabelText('聊天附件')).toBeNull();
 });
 
 it('completes a typed @, previews the actual targets, deduplicates and preserves mention order', async () => {

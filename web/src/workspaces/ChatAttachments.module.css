@@ -1,0 +1,31 @@
+.files {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  min-width: 0;
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  gap: 6px;
+  font-size: 12px;
+}
+.files li { min-width: 0; max-width: min(100%, 280px); }
+.files button.card { max-width: 100%; }
+.files .card {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 9px 10px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+.card svg { flex-shrink: 0; color: var(--accent-strong); }
+.name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.size { flex-shrink: 0; color: var(--muted); white-space: nowrap; font-size: 11px; }
+.error { display: block; margin-top: 4px; color: var(--red); overflow-wrap: anywhere; }
+.pending { margin: 0; max-height: 86px; overflow-y: auto; overscroll-behavior: contain; }
+.pending .card { padding: 2px 3px 2px 9px; gap: 5px; }
+.pending .card button { width: 30px; height: 30px; padding: 0; font-size: 17px; }

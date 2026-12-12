@@ -4,11 +4,17 @@ type HistoryImage = NonNullable<HistoryMessage['images']>[number];
 const entities: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 export const escape = (text: unknown) => String(text ?? '').replace(/[&<>"']/g, (c) => entities[c] || c);
 function inline(text: string) {
-  const pattern = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  const pattern = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\(((?:https?:\/\/|\.\.?\/)[^\s)]+)\)/g;
   let output = '', offset = 0;
   for (const match of text.matchAll(pattern)) {
     output += escape(text.slice(offset, match.index));
-    output += match[1] ? `<code>${escape(match[1])}</code>` : match[2] ? `<strong>${escape(match[2])}</strong>` : `<a href="${escape(match[4])}" target="_blank" rel="noopener noreferrer">${escape(match[3])}</a>`;
+    if (match[1]) output += `<code>${escape(match[1])}</code>`;
+    else if (match[2]) output += `<strong>${escape(match[2])}</strong>`;
+    else if (match[4].startsWith('.')) {
+      // Project files live on the execution device, never resolve them against the workbench origin.
+      const label = match[3] === match[4].replace(/^\.\//, '') ? '' : escape(match[3]) + ' ';
+      output += `${label}<code>${escape(match[4])}</code>`;
+    } else output += `<a href="${escape(match[4])}" target="_blank" rel="noopener noreferrer">${escape(match[3])}</a>`;
     offset = match.index + match[0].length;
   }
   return output + escape(text.slice(offset));

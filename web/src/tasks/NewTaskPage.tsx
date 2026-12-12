@@ -4,6 +4,7 @@ import { ComposerAddMenu } from './ComposerAddMenu.js';
 import { taskDraftContent } from './taskDraft.js';
 import speechStyles from '../components/SpeechInput.module.css';
 import { SpeechInput } from '../components/SpeechInput.js';
+import { attachmentError, encodeFile } from '../components/fileAttachments.js';
 import { PageHeading } from '../components/PageHeading.js';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
@@ -23,15 +24,6 @@ const errorMessage = (error: unknown) => error instanceof Error ? error.message 
 const route = () => location.pathname === '/tasks/new' || location.hash === '#new-task';
 let requestedSourceId: string | null = null;
 export function rememberSourceSession(id: string) { requestedSourceId = id; }
-
-async function encodeFile(file: File) {
-  return new Promise<{ name: string; data: string }>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error(`无法读取 ${file.name}`));
-    reader.onload = () => resolve({ name: file.name, data: String(reader.result).split(',')[1] || '' });
-    reader.readAsDataURL(file);
-  });
-}
 
 export function NewTaskPage() {
   const [active, setActive] = useState(route);
@@ -167,7 +159,13 @@ export function NewTaskPage() {
         </div>
         {goalEnabled && <label className={addStyles.goal}>目标<textarea ref={goalInput} aria-label="任务目标" placeholder="希望达成什么结果？可填写完成条件…" value={goal} onChange={event => setGoal(event.target.value)} maxLength={8000} rows={2} required disabled={blocked || !canEdit} /></label>}
         <div className="tc-attachment-list">{files.map((file, index) => <span className="tc-attachment" key={`${file.name}:${index}`} title={file.name}><span>{file.name}</span><small>{Math.max(1, Math.round(file.size / 1024))} KB</small><button type="button" aria-label={`移除 ${file.name}`} disabled={blocked || !canEdit} onClick={() => setFiles(current => current.filter((_, at) => at !== index))}>×</button></span>)}</div>
-        <input ref={fileInput} type="file" aria-label="任务附件" multiple hidden disabled={blocked || !canEdit || Boolean(attachmentHint)} onChange={event => { const next = [...files, ...Array.from(event.target.files || [])]; if (next.length > 10 || next.some(file => file.size > 5 * 1024 * 1024) || next.reduce((total, file) => total + file.size, 0) > 10 * 1024 * 1024) setError('最多 10 个附件，单个不超过 5 MB，总计不超过 10 MB'); else { setFiles(next); setError(''); } event.target.value = ''; }} />
+        <input ref={fileInput} type="file" aria-label="任务附件" multiple hidden disabled={blocked || !canEdit || Boolean(attachmentHint)} onChange={event => {
+          const next = [...files, ...Array.from(event.target.files || [])];
+          const error = attachmentError(next);
+          setError(error);
+          if (!error) setFiles(next);
+          event.target.value = '';
+        }} />
         <footer><div className="tc-create-tools"><ComposerAddMenu disabled={blocked || !canEdit} attachmentHint={attachmentHint} goalEnabled={goalEnabled} planMode={planMode} onAttach={() => fileInput.current?.click()} onGoal={() => { setGoalEnabled(value => !value); if (!goalEnabled) setTimeout(() => goalInput.current?.focus(), 0); }} onPlan={() => setPlanMode(value => !value)} /><span className="tc-create-shortcut">⌘ / Ctrl + Enter 发送</span></div><div className={`tc-create-send ${speechStyles.toolbar}`}>
           {project && <ModelEffortMenu project={project} model={model} effort={effort} disabled={blocked} onModelChange={setModel} onEffortChange={setEffort} />}
           <SpeechInput value={content} onChange={setContent} maxLength={64000} disabled={blocked || !canEdit} />

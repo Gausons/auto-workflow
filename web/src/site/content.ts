@@ -70,11 +70,14 @@ export const docs: DocPage[] = [
       '<p>全部成员可读交接文档，接收分工决定哪个 Agent 可以在执行时选用它。发布后不会自动启动下一轮。每个分工有独立任务，后续轮次接续该分工的原会话。点“查看执行”处理提问、授权或核对结果。接口见<a href="/docs/api#collaborations">协作任务 API</a>。</p>' },
     { id: 'chats', title: '群组聊天室', html:
       '<ol><li>在团队空间打开“群组聊天室”，点“新增聊天室”。工作台立即打开新房间并复制链接。浏览器阻止复制时，可以手动复制页面显示的链接，或再点“复制链接”。</li>' +
-      '<li>把链接发给同一团队的同事。对方若在其他空间，登录后点“切换并进入聊天室”。链接不授予团队权限，只读成员只能查看记录。</li>' +
+      '<li>把链接发给同一团队的同事。对方若在其他空间，登录后点“切换并进入聊天室”。链接不授予团队权限。只读成员可查看记录和下载附件，不能发消息或上传文件。</li>' +
       '<li>直接发消息和同事聊天，无需先连接设备。要让 Agent 执行任务，点“添加 Agent”，选择执行目标，确认显示名称、工作目录和可选职责，再点“加入聊天室”。每个房间最多 6 位 Agent，显示名称不能重复。</li>' +
       '<li>点击输入框上方的“@名称”，或手动输入 <code>@</code> 和完整显示名称，用空格或中文逗号等标点与前后文字隔开。例如，<code>@开发 修复日期筛选并补测试，@评审 检查改动和边界情况</code>。核对执行目标和目录后点“发送”。</li></ol>' +
       note('只有被点名的 Agent 会实际执行任务，可能修改文件或运行命令。远端项目范围外的目录须通过“选择目录”在目标设备确认，仅选择目录的成员可发起该 Agent 的任务。') +
+      '<p>点“添加文件”（手机上的回形针），也可将文件拖到输入区或直接粘贴截图。每条消息最多 10 个文件，单个不超过 5 MB，合计不超过 10 MB。可以单独发送文件，点击消息中的文件即可下载。</p>' +
+      '<p>要让 Agent 处理截图，附图后在同一条消息中输入 <code>@开发 排查截图中的报错</code>。只有本条消息点名的 Agent 会收到这些附件，后续任务需要重新附上。远端连接器需支持附件。</p>' +
       '<p>多个 Agent 按首次提及顺序各执行一次，每位使用独立会话，可以参考先前的聊天记录和本轮已完成的回复。未匹配任何 Agent 的消息只用于聊天，执行期间的新消息不会影响当前任务。升级后保留原有记录，进行中的旧轮次仍按原规则讨论。</p>' +
+      '<p>Agent 回复支持 Markdown 标题、列表、表格和代码块。HTTP(S) 链接可以打开，<code>./</code>、<code>../</code> 开头的项目路径请在执行设备上查看。自动滚动遇到超过一屏的回复时会停在回复开头，点“回到底部”可继续跟随新消息。</p>' +
       '<p>点击“停止执行”会取消本轮后续任务，并尝试停止当前执行。任务未结束或结果不明时，先点“查看执行”核对，再发起新任务。接口见<a href="/docs/api#chats">群组聊天室 API</a>。</p>' },
     { id: 'account', title: '账号安全与空间边界', html: '<p>每人用自己的账号登录。修改密码请切回个人空间，打开“设置 → 我的账号”。修改后个人和关联团队的登录会话都会失效，需要重新登录。团队管理员不能代改个人密码。</p><p>目前按团队共享，暂不支持独立项目分组、项目级共享权限或跨空间迁移。接入其他系统见<a href="/docs/api#workspaces">工作空间 API</a>。加入失败或看不到设备时，参见<a href="/docs/troubleshooting#workspaces">协作空间故障排查</a>。</p>' }
   ] },
@@ -307,10 +310,12 @@ export const docs: DocPage[] = [
         ['GET 集合或 /:id', '返回 200 和 rooms 列表或 room 详情。详情包含 participants、messages、revision 和可选的 round。'],
         ['POST 集合', '仅传 requestId 即可创建空房间。可选 name 和 participants（0–6 位）。返回 201 和聊天室 id。'],
         ['POST /:id/participants', '传 requestId、当前 revision 和单个 participant。返回 201、聊天室 id 和新增的 participant。'],
-        ['POST /:id/messages', '传 requestId、当前 revision、message（1–12000 字符）。可传 participantIds 核对目标。返回 200 和聊天室 id。任务进度见详情。'],
+        ['POST /:id/messages', '传 requestId、当前 revision，以及 message（最多 12000 字符）或 attachments，两者可同时传。可传 participantIds 核对目标。返回 200 和聊天室 id。任务进度见详情。'],
+        ['GET /:id/attachments/:attachmentId', '需 read。使用消息附件的 id 下载，返回 200 和 JSON { name, data }，data 为 Base64。附件不属于当前房间返回 404，文件缺失或校验失败返回 409。'],
         ['POST /:id/stop', '传 roundId，取自 room.round.id，也兼容仅传当前 revision。成功返回 200 和聊天室 id。旧轮次不能停止新轮次。']
       ]) +
       '<p>每个 Agent 必填 <code>name</code>、<code>deviceId</code> 和 <code>projectId</code>，可附 <code>responsibility</code>、<code>cwd</code> 和 <code>directoryRequestId</code>。房间内名称不能重复。省略目录使用项目默认目录。远端项目范围外的目录需提交与操作人、设备、项目和路径匹配的目录授权。</p>' +
+      '<p><code>attachments</code> 为 <code>{ name, data }</code> 数组，文件名不含路径，内容为纯 Base64。超过 10 个文件返回 400，解码后单个超过 5 MB 或合计超过 10 MB 返回 413。被点名的远端设备不支持附件时返回 422。重试时保持文件名、内容和顺序不变。消息详情仅返回附件的 <code>id</code>、<code>name</code>、<code>size</code>（字节）和 <code>sha256</code>。</p>' +
       '<p>服务端按消息中的 <code>@名称</code> 匹配房间内的 Agent。若传 <code>participantIds</code>，必须与按提及顺序去重的 Agent ID 一致，纯聊天传 <code>[]</code>。目标不一致或仅提及而无任务内容返回 400。</p>' +
       '<p>同一成员重复提交相同请求返回原结果，不会重复执行。复用标识提交不同内容、版本冲突或上一轮未结束就发起新任务时返回 409。</p>' },
     { id: 'errors', title: '错误与恢复', html:

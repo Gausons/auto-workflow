@@ -1,11 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router';
-import { agentAuthenticationMessage } from '../../../shared/agentAuthentication.js';
 import { agentDisplayName } from '../../../shared/agentLabels.js';
 import { hasTaskText, isMentionStart, mentionedParticipants } from '../../../shared/groupChatMentions.js';
-import type { GroupChatMessage, GroupChatParticipant, GroupChatRoom } from '../../../shared/groupChatTypes.js';
+import type { GroupChatParticipant, GroupChatRoom } from '../../../shared/groupChatTypes.js';
 import { ApiError, apiRequest } from '../api/client.js';
+import { attachmentError } from '../components/fileAttachments.js';
+import { PendingChatAttachments } from './ChatAttachments.js';
+import { GroupChatLog } from './GroupChatLog.js';
 import { GroupChatAgentForm } from './GroupChatAgentForm.js';
 import { chatRequestId, chatsKey, chatsPath, useChatWrite } from './groupChatApi.js';
 import { chatSearch } from './workspaceApi.js';
@@ -13,9 +15,6 @@ import styles from './GroupChatPanel.module.css';
 
 interface PanelProps { workspaceId: string; canExecute: boolean; userId?: string }
 interface RoomSummary { id: string; name: string; status: string; participants: GroupChatParticipant[] }
-const messageLabels: Record<GroupChatMessage['status'], string> = {
-  pending: '等待执行', running: '执行中', completed: '已完成', failed: '执行失败', unknown: '结果待核对', stopped: '已停止'
-};
 const linkFor = (workspaceId: string, roomId: string) => new URL(`/space?${chatSearch(workspaceId, roomId)}`, location.origin).href;
 const targetLabel = (item: GroupChatParticipant) => `${agentDisplayName(item.agent, item.name)} · ${item.deviceId === 'local' ? '本机' : item.deviceId} · ${item.cwd}`;
 
@@ -116,8 +115,9 @@ function Conversation({ room, workspaceId, canExecute, userId, copied, onCopy }:
   const sendKey = useRef('');
   const input = useRef<HTMLTextAreaElement>(null);
   const nextCaret = useRef<number | null>(null);
-  const messages = useRef<HTMLDivElement>(null);
-  const follow = useRef(true);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [files, setFiles] = useState<File[]>([]);
+  const [fileError, setFileError] = useState('');
   const send = useChatWrite(workspaceId, `${chatsPath}/${room.id}/messages`);
   const stop = useChatWrite(workspaceId, `${chatsPath}/${room.id}/stop`);
   const busy = send.isPending || stop.isPending;
@@ -127,10 +127,7 @@ function Conversation({ room, workspaceId, canExecute, userId, copied, onCopy }:
   const unmatched = !mentions.length && isMentionStart(draft, draft.lastIndexOf('@'));
   const changed = intendedIds.length !== mentions.length || mentions.some((item, index) => item.id !== intendedIds[index]);
   const blocked = mentions.length > 0 && (running || unresolved || !hasTaskText(draft, room.participants));
-  const canSend = !busy && Boolean(draft.trim()) && !changed && !blocked;
-  useLayoutEffect(() => {
-    if (messages.current && follow.current) messages.current.scrollTop = messages.current.scrollHeight;
-  }, [room, adding]);
+  const canSend = !busy && !fileError && (Boolean(draft.trim()) || files.length > 0) && !changed && !blocked;
   useLayoutEffect(() => {
     if (!input.current || nextCaret.current === null) return;
     input.current.focus();
@@ -164,41 +161,68 @@ function Conversation({ room, workspaceId, canExecute, userId, copied, onCopy }:
       edit(`${draft}${item.name} `, [...room.participants, item]);
     }
   }
+  function updateFiles(next: File[]) {
+    if (busy) return;
+    const error = attachmentError(next);
+    setFileError(error);
+    if (error) return;
+    setFiles(next);
+    sendKey.current = '';
+    send.reset();
+  }
+  function appendFiles(selected: FileList | null) {
+    if (selected?.length) updateFiles([...files, ...Array.from(selected)]);
+  }
   function submit(event: React.FormEvent) {
     event.preventDefault();
     if (!canSend) return;
-    follow.current = true;
     sendKey.current ||= chatRequestId();
-    send.mutate({ message: draft, participantIds: intendedIds, requestId: sendKey.current, revision: room.revision }, {
-      onSuccess: () => { nextCaret.current = 0; edit(''); }
+    send.mutate({ message: draft, files, participantIds: intendedIds, requestId: sendKey.current, revision: room.revision }, {
+      onSuccess: () => { nextCaret.current = 0; setFiles([]); setFileError(''); edit(''); }
     });
   }
   return <>
-    <header className={styles.header}>
-      <h2>{room.name}</h2>
-      <button type="button" onClick={onCopy} aria-label="复制链接">
-        <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M10 13a5 5 0 0 0 7.5.5l4-4a5 5 0 0 0-7-7L12 5M14 11a5 5 0 0 0-7.5-.5l-4 4a5 5 0 0 0 7 7L12 19" /></svg>
-        <span aria-live="polite">{copied ? '链接已复制' : '复制链接'}</span>
-      </button>
-    </header>
+    <GroupChatLog room={room} userId={userId} canExecute={canExecute} hidden={canExecute && adding} copied={copied} onCopy={onCopy} />
     {canExecute && adding ? <GroupChatAgentForm workspaceId={workspaceId} room={room} onClose={closeAgentForm} /> : <>
-      <div ref={messages} className={styles.messages} role="log" aria-label="聊天记录" aria-live="polite"
-        onScroll={event => { const el = event.currentTarget; follow.current = el.scrollHeight - el.clientHeight - el.scrollTop < 80; }}>
-        {room.messages.length ? room.messages.map(message => <Message key={message.id} message={message} room={room} userId={userId} />)
-          : <p className={styles.empty}>{canExecute ? '和团队聊聊，或 @Agent 执行任务。' : '还没有消息'}</p>}
-      </div>
-      {canExecute ? <form className={styles.composer} onSubmit={submit}>
+      {canExecute ? <form className={styles.composer} onSubmit={submit}
+        onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
+        onDrop={event => {
+          if (!event.dataTransfer.files.length) return;
+          event.preventDefault();
+          appendFiles(event.dataTransfer.files);
+        }}
+        onPaste={event => {
+          if (!event.clipboardData.files?.length) return;
+          event.preventDefault();
+          appendFiles(event.clipboardData.files);
+        }}>
         {send.error && <p className={styles.error} role="alert">{send.error.message}</p>}
         {stop.error && <p className={styles.error} role="alert">{stop.error.message}</p>}
         {(running || unresolved) && <div className={styles.execution}>
           <span role="status">{running ? 'Agent 执行中，可继续聊天' : '请先查看执行，核对结果后再发起任务'}</span>
           {running && <button type="button" disabled={busy} onClick={() => stop.mutate({ revision: room.revision, roundId: room.round?.id })}>停止执行</button>}
         </div>}
-        <div className={styles.agents}>
-          {room.participants.map(item => <button type="button" key={item.id} title={targetLabel(item)} disabled={busy}
-            data-mentioned={mentions.includes(item)} onClick={() => mention(item)}>@{item.name}</button>)}
-          {room.participants.length < 6 && <button type="button" disabled={busy} onClick={() => setAdding(true)}><span aria-hidden="true">＋</span>添加 Agent</button>}
+        <div className={styles.tools}>
+          <div className={styles.agents}>
+            {room.participants.map(item => <button type="button" key={item.id} title={targetLabel(item)} disabled={busy}
+              data-mentioned={mentions.includes(item)} onClick={() => mention(item)}>@{item.name}</button>)}
+            {room.participants.length < 6 && <button type="button" disabled={busy} onClick={() => setAdding(true)}><span aria-hidden="true">＋</span>添加 Agent</button>}
+          </div>
+          <input ref={fileInput} hidden type="file" multiple aria-label="聊天附件" disabled={busy}
+            onChange={event => { appendFiles(event.currentTarget.files); event.currentTarget.value = ''; }} />
+          <button type="button" className={styles.attach} aria-label="添加文件" title="可拖放或粘贴，最多 10 个文件，单个不超过 5 MB，合计不超过 10 MB"
+            disabled={busy} onClick={() => fileInput.current?.click()}>
+            <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+              <path d="m21 11-9 9a6 6 0 0 1-8.5-8.5l9-9a4 4 0 0 1 5.7 5.7l-9 9a2 2 0 1 1-2.8-2.8L15 6" />
+            </svg>
+            <span>添加文件</span>
+          </button>
         </div>
+        {fileError && <div role="alert" className={`${styles.error} ${styles.fileError}`}>
+          本次选择的文件未添加。{fileError}
+          <button type="button" onClick={() => setFileError('')}>知道了</button>
+        </div>}
+        <PendingChatAttachments files={files} disabled={busy} onRemove={index => updateFiles(files.filter((_, at) => at !== index))} />
         {changed ? <p role="alert" className={styles.error}>聊天室的 Agent 已变化，请重新编辑消息，核对执行目标。</p> :
           unmatched ? <p className={styles.targets} role="status">{room.participants.length ? '未匹配到 Agent。点击上方名称可补全，否则只发送消息。' : '添加 Agent 后即可 @ 它执行任务，当前只发送消息。'}</p> :
           mentions.length > 0 && <div className={styles.targets} role="status">
@@ -206,7 +230,7 @@ function Conversation({ room, workspaceId, canExecute, userId, copied, onCopy }:
               <>将执行任务 {mentions.map(targetLabel).join(' → ')}</>}
           </div>}
         <div className={styles.input}>
-          <textarea ref={input} aria-label="聊天消息" required rows={2} maxLength={12000} value={draft} disabled={send.isPending}
+          <textarea ref={input} aria-label="聊天消息" required={!files.length} rows={2} maxLength={12000} value={draft} disabled={send.isPending}
             onChange={event => edit(event.target.value)} placeholder="发消息，或 @Agent 执行任务"
             onKeyDown={event => {
               if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
@@ -218,18 +242,4 @@ function Conversation({ room, workspaceId, canExecute, userId, copied, onCopy }:
       </form> : <p className={styles.readOnly}>你当前是只读成员，可以查看聊天记录。</p>}
     </>}
   </>;
-}
-
-function Message({ message, room, userId }: { message: GroupChatMessage; room: GroupChatRoom; userId?: string }) {
-  const agent = message.role === 'agent' ? room.participants.find(item => item.id === message.authorId)?.agent : undefined;
-  const own = message.role === 'user' && message.authorId === userId;
-  return <article className={styles.message} data-role={message.role} data-own={own}>
-    <div className={styles.meta}>
-      <strong>{agentDisplayName(agent, message.authorName)}</strong>
-      {message.role === 'agent' && <span>{messageLabels[message.status]}</span>}
-      {message.executionId && <button type="button" onClick={() => window.dispatchEvent(new CustomEvent('bugflow:open-task', { detail: { taskId: message.taskId } }))}>查看执行</button>}
-    </div>
-    {message.text && <p>{message.text}</p>}
-    {message.detail && message.status !== 'completed' && <small>{agentAuthenticationMessage(message.detail, agent)}</small>}
-  </article>;
 }

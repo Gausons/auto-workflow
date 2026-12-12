@@ -193,12 +193,17 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
     }
     if (url.pathname === '/api/workspaces/chats' && req.method === 'GET') { sendJson(res, 200, groupChats.list()); return; }
     if (url.pathname === '/api/workspaces/chats' && req.method === 'POST') { sendJson(res, 201, await groupChats.create(await readJson(req), requestIdentity.getStore()!.user)); return; }
+    const chatAttachment = /^\/api\/workspaces\/chats\/([a-f0-9-]{36})\/attachments\/([a-f0-9-]{36})$/.exec(url.pathname);
+    if (chatAttachment && req.method === 'GET') {
+      res.setHeader('Cache-Control', 'private, no-store');
+      sendJson(res, 200, await groupChats.attachment(chatAttachment[1], chatAttachment[2])); return;
+    }
     const chat = /^\/api\/workspaces\/chats\/([a-f0-9-]{36})(?:\/(participants|messages|stop))?$/.exec(url.pathname);
     if (chat && !chat[2] && req.method === 'GET') { sendJson(res, 200, groupChats.detail(chat[1])); return; }
     if (chat && chat[2] && req.method === 'POST') {
-      const input = await readJson(req), actor = requestIdentity.getStore()!.user;
+      const input = await readJson(req, chat[2] === 'messages' ? 15_000_000 : undefined), actor = requestIdentity.getStore()!.user;
       if (chat[2] === 'participants') { sendJson(res, 201, await groupChats.addParticipant(chat[1], input, actor)); return; }
-      sendJson(res, 200, chat[2] === 'messages' ? groupChats.send(chat[1], input, actor) : await groupChats.stop(chat[1], input, actor)); return;
+      sendJson(res, 200, chat[2] === 'messages' ? await groupChats.send(chat[1], input, actor) : await groupChats.stop(chat[1], input, actor)); return;
     }
     if (url.pathname === '/api/task-center/device-state' && req.method === 'GET') {
       sendJson(res, 200, deviceControl.snapshot(url.searchParams, requestIdentity.getStore()!.user.id, requestIdentity.getStore()?.connectorDeviceId)); return;
@@ -811,7 +816,8 @@ async function ensureBugAttachmentsLoaded(bug: RuntimeIssue) {
   const sessionDelivery = createSessionDelivery({ history: agentHistory, environment });
   const taskCenterStream = createTaskCenterStream(database, tenant.id);
   const deviceControl = createDeviceControl(database, tenant.id);
-  const codexExecution = createCodexExecution({ database, attachmentRoot: path.join(rootDir, '.workflow-data', 'attachments', createHash('sha256').update(tenant.id).digest('hex')), tenantId: tenant.id, workspace: () => state.config.codexWorkspaceDir, history: agentHistory, environment });
+  const attachmentRoot = path.join(rootDir, '.workflow-data', 'attachments', createHash('sha256').update(tenant.id).digest('hex'));
+  const codexExecution = createCodexExecution({ database, attachmentRoot, tenantId: tenant.id, workspace: () => state.config.codexWorkspaceDir, history: agentHistory, environment });
   const taskCenter = createTaskCenter({ database, tenantId: tenant.id, history: agentHistory, environment,
     localHandoffAgents: async () => (await codexExecution.targets()).projects.filter(project => project.deviceId === 'local').map(project => project.agent || 'codex')
   });
@@ -826,7 +832,7 @@ async function ensureBugAttachmentsLoaded(bug: RuntimeIssue) {
     summarize, vectorSearch,
     contextRoot: path.join(rootDir, '.workflow-data', 'context', createHash('sha256').update(tenant.id).digest('hex')) });
   const deviceServices: DeviceServices = { execution: codexExecution, git: remoteGit, conversations, taskCenter };
-  const groupChats = createGroupChats({ database, tenantId: tenant.id, execution: codexExecution });
+  const groupChats = createGroupChats({ database, tenantId: tenant.id, execution: codexExecution, attachmentRoot });
   const collaborations = createCollaborations({ database, tenantId: tenant.id, execution: codexExecution });
   let groupChatPending: Promise<void> | undefined;
   const groupChatTimer = setInterval(() => {

@@ -33,26 +33,44 @@
 .rooms small { color: var(--muted); font-size: 11px; }
 .header, .execution, .meta, .agents, .actions, .input { display: flex; align-items: center; gap: 8px; }
 .header { justify-content: space-between; padding: 12px 16px 12px 22px; border-bottom: 1px solid var(--line); }
-.header h2 { overflow-wrap: anywhere; }
+.header h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .header button, .agents, .actions, .execution, .targets, .readOnly { font-size: 12px; }
 .error, .fallback { padding: 8px 12px; border-radius: 8px; background: #fff3f1; color: #973b31; overflow-wrap: anywhere; }
 .fallback { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; background: #fff7e7; color: #805221; }
 .fallback input { flex: 1 1 180px; }
 .panel .empty { margin: auto; padding: 20px; color: var(--muted); text-align: center; }
-.messages { flex: 1; overflow-y: auto; overscroll-behavior: contain; gap: 20px; padding: 22px; }
-.message { max-width: 95%; align-self: start; overflow-wrap: anywhere; }
+.messages { flex: 1; position: relative; overflow-y: auto; overscroll-behavior: contain; gap: 20px; padding: 20px 22px; }
+.messages[hidden] { display: none; }
+.header .jump { color: var(--accent-strong); background: var(--accent-soft); }
+.message { flex: none; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .meta { flex-wrap: wrap; color: var(--muted); font-size: 12px; }
 .meta strong { color: var(--text); font-weight: 550; }
 .meta button { border-radius: 3px; padding: 0 2px; color: var(--accent-strong); }
-.message p { margin-top: 5px; line-height: 1.7; white-space: pre-wrap; font-size: 14px; }
-.message[data-role='user'] { max-width: 85%; }
-.message[data-role='user'] p { background: var(--bg); border-radius: 3px 12px 12px; padding: 9px 14px; }
+.message .markdown { margin-top: 8px; color: var(--text); font-size: 14px; line-height: 1.75; }
+.message .markdown > * { margin: 10px 0; }
+.message .markdown > :is(h3, h4, h5, h6) { margin: 18px 0 6px; color: var(--ink); font-size: 15px; line-height: 1.5; font-weight: 600; }
+.message .markdown > h3 { font-size: 17px; }
+.message .markdown > :first-child { margin-top: 0; }
+.message .markdown > :last-child { margin-bottom: 0; }
+.message .markdown :is(ul, ol) { padding-left: 1.6em; }
+.message .markdown li { margin: 3px 0; }
+.message .markdown :is(th, td) { padding: 8px 12px; }
+.message .markdown th { background: var(--bg); }
+.message .markdown a { color: var(--accent-strong); text-decoration: underline; text-underline-offset: 3px; }
+.message .markdown :not(pre) > code { color: var(--ink); background: var(--surface-strong); padding: 2px 5px; }
+.message .markdown pre { white-space: pre; max-height: min(38dvh, 400px); }
+.message[data-role='user'] { align-self: start; max-width: 85%; }
+.message[data-role='user'] p { margin-top: 5px; line-height: 1.7; white-space: pre-wrap; font-size: 14px; background: var(--bg); border-radius: 3px 12px 12px; padding: 9px 14px; }
 .message[data-own='true'] { align-self: end; }
 .message[data-own='true'] .meta { justify-content: flex-end; }
 .message[data-own='true'] p { background: var(--accent-soft); border-radius: 12px 3px 12px 12px; }
 .message small { display: block; margin-top: 5px; color: #8a6022; }
-.composer { display: grid; gap: 8px; padding: 8px 18px 16px; }
-.agents { overflow-x: auto; gap: 6px; padding: 4px; }
+.composer { display: grid; grid-template-columns: minmax(0, 1fr); grid-auto-rows: max-content; max-height: calc(100% - 110px); overflow-y: auto; gap: 8px; padding: 8px 18px 16px; border-top: 1px solid var(--line); }
+.fileError { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.fileError button { padding: 0 4px; color: inherit; text-decoration: underline; }
+.tools { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; }
+.tools .attach { color: var(--text); }
+.agents { min-width: 0; overflow-x: auto; gap: 6px; padding: 4px; }
 .agents button { background: var(--bg); color: var(--text); padding: 5px 9px; }
 .agents button[data-mentioned='true'] { color: var(--accent-strong); background: var(--accent-soft); }
 .targets { color: var(--accent-strong); overflow-wrap: anywhere; max-height: 88px; overflow-y: auto; }
@@ -78,8 +96,11 @@
   .rooms { flex-direction: row; }
   .rooms button { padding: 8px 10px; max-width: 155px; }
   .rooms small { display: none; }
-  .header { padding: 8px 10px 8px 14px; }
+  .header { padding: 8px 10px 8px 14px; gap: 4px; }
+  .header button { padding-inline: 6px; }
   .messages, .agentForm { padding: 14px; }
   .composer { padding: 6px 10px 10px; gap: 6px; }
+  .tools .attach { padding: 7px; }
+  .tools .attach span { display: none; }
   .input { padding: 8px; }
 }

@@ -443,7 +443,7 @@ export function recordExecution(data: TaskCenterData, job: RunnerJob) {
         const id = session?.id || createHash('sha256').update(JSON.stringify(['agent-execution', deviceId, agent, nativeSessionId])).digest('hex');
         const newlyCreated = !session;
         if (!session) { session = { id, source: 'agentExecution', deviceId: job.deviceId || 'local', agent, agentLabel: job.agentLabel || agentDisplayName(agent), nativeId: nativeSessionId, title: job.title, cwd: job.cwd, partial: true, protocol: job.protocol || 'legacy', createdAt: job.createdAt || timestamp(), updatedAt: job.updatedAt || timestamp() }; data.sessions.push(session); }
-        Object.assign(session, { createdAt: session.createdAt || job.createdAt, sourceSessionId: job.sourceSessionId || null, status: job.status, updatedAt: job.updatedAt, excerpt: `${job.prompt}\n\n${job.output || ''}` });
+        Object.assign(session, { createdAt: session.createdAt || job.createdAt, sourceSessionId: job.sourceSessionId || null, status: job.status, updatedAt: job.updatedAt, excerpt: `${job.userMessage ?? job.prompt}\n\n${job.output || ''}` });
         if (newlyCreated && !task.sessionIds.includes(id)) task.sessionIds.push(id);
       }
       const taskStatus = ({ launching: 'running', running: 'running', waiting: 'waiting', completed: 'review', failed: 'error', unknown: 'error', interrupted: 'ready' } as Partial<Record<string, TaskStatus>>)[job.status];

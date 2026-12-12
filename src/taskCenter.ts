@@ -95,7 +95,12 @@ export function createTaskCenter({ database, tenantId, history, environment = {}
       const imported = [...local.sessions, ...data.sessions].find(other => !executionSession(other) && other.source !== 'conversation' && sameNativeSession(s, other));
       return { ...s, historyId: imported?.historyId || imported?.id };
     })].map(s => sessionExecutionResult(s, data));
-    const executions = (data.executions || []).map(executionResult);
+    const executions = (data.executions || []).map(job => {
+      const result = executionResult(job);
+      // Chat uploads are downloaded through their room, never via runner-local paths.
+      return result.attachments?.length && result.userMessage
+        ? { ...result, prompt: result.userMessage, attachments: undefined } : result;
+    });
     // Directed handoff documents and request metadata are served by the team collaboration API.
     const { collaborations: _collaborations, ...publicData } = data;
     return { ...publicData, devices: [local.device, ...data.devices].map(d => ({ ...d, online: online(d), cardHidden: data.hiddenDeviceIds?.includes(d.id) || false })),

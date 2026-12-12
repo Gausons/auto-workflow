@@ -12,6 +12,12 @@ test('history Markdown formats prose while escaping HTML and unsafe links', () =
   assert.match(renderMarkdown('[文档](https://example.com)'), /rel="noopener noreferrer"/);
 });
 
+test('relative Markdown file links show the device path without navigating the workbench', () => {
+  const html = renderMarkdown('[示例.html](./示例.html) [源文件](../src/<main>.ts) [站点](//example.com) [本地](file:///tmp/file)');
+  assert.match(html, /<code>\.\/示例.html<\/code> 源文件 <code>\.\.\/src\/&lt;main&gt;.ts<\/code>/);
+  assert.doesNotMatch(html, /<a |<main>|\[示例.html\]/);
+});
+
 test('history Markdown renders aligned tables with safe rich text and literal pipes', () => {
   const html = renderMarkdown([
     '请核对以下记录：',
