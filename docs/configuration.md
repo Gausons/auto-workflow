@@ -109,18 +109,58 @@ OPENAI_TIMEOUT_MS=30000
 
 本机 Agent 的探测和执行进程只接收必要的系统变量、执行开关和本空间对应 Agent 的配置。Codex 使用 `CODEX_*` 和 `OPENAI_*`，Claude 使用 `CLAUDE_*` 和 `ANTHROPIC_*`。ACP 使用公共开关、Agent 列表和当前适配器的启动参数。请检查依赖服务进程其他环境变量的自定义适配器。共享操作系统账号时，仍需按部署要求隔离用户目录、文件权限和已登录的客户端。
 
-任务中心默认探测 Codex 和 Claude Code 的 ACP 适配器：
+### 启用更多 Agent
+
+默认探测 Codex 和 Claude Code。要增加 Pi 和 DeepSeek Harness，请先用执行服务的系统用户安装、登录相应工具，检查下表的程序可从 `PATH` 找到。网页部署时，在「设备与 Agent → 连接设备 → 额外启用 Agent」勾选后生成命令。手动配置时，在服务端对应空间的环境文件或开发机连接器配置中添加以下设置。已有 `ACP_AGENTS` 时，将需要的 ID 追加到列表。
 
 ```dotenv
-ACP_ENABLED=true
-ACP_CODEX_EXECUTABLE=
-ACP_CODEX_ARGS=[]
-ACP_CLAUDE_EXECUTABLE=
-ACP_CLAUDE_ARGS=[]
-# ACP_AGENTS=codex,claude,my-agent
+ACP_AGENTS=pi,deepseekharness
 ```
 
-可执行文件留空时，系统会从 `PATH` 查找 `codex-acp` 和 `claude-agent-acp`。将 `ACP_ENABLED` 设为 `false` 后，Codex 使用原生 CLI / App Server。
+重启执行端，macOS 常驻服务需[重新部署](devices.md#停止升级和迁移)。待连接器完成同步后刷新网页，在「设备与 Agent → 设备详情」核对可执行项目，再在「新建任务」中选择设备、Agent 和项目。已有团队共享设备会向具备执行权限的团队成员提供新项目，请只启用需要的工具。
+
+| Agent | ID | 默认命令 |
+| --- | --- | --- |
+| Codex | `codex` | `codex-acp` |
+| Claude Code | `claude` | `claude-agent-acp` |
+| [Pi](https://github.com/svkozak/pi-acp) | `pi` | `pi-acp`，同时需要 `pi` |
+| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/acp/acp/README.md) | `deepseekharness` | `dsh --profile acp` |
+| [Gemini CLI](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/acp-mode.md) | `gemini` | `gemini --acp` |
+| [OpenCode](https://github.com/agentclientprotocol/registry/blob/main/opencode/agent.json) | `opencode` | `opencode acp` |
+| [Qwen Code](https://github.com/QwenLM/qwen-code/blob/main/docs/users/configuration/settings.md) | `qwen` | `qwen --acp` |
+| [Kimi CLI](https://github.com/agentclientprotocol/registry/blob/main/kimi/agent.json) | `kimi` | `kimi acp` |
+| [GitHub Copilot CLI](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server) | `copilot` | `copilot --acp --stdio` |
+
+请确认使用支持 ACP 的版本。工作台不会自动安装依赖。Pi 需要单独安装 `pi-acp` 适配器并为 Pi 配置模型。DeepSeek Harness 使用支持 ACP 配置的 `dsh`，若有同名命令，请指定绝对路径。
+
+- 也可以设置 `ACP_PI_ENABLED=true` 或填写 `ACP_PI_EXECUTABLE` 单独启用预设。`ACP_PI_ENABLED=false` 优先禁用该适配器。`ACP_ENABLED=false` 关闭全部 ACP 适配器，Codex 仍可使用原生 CLI / App Server。
+- `ACP_<ID>_EXECUTABLE` 只填写程序路径。省略 `ACP_<ID>_ARGS` 会保留预设参数，显式 JSON 字符串数组会整体替换参数，`[]` 清空参数。没有 shell 展开。macOS 常驻服务会保存启动参数，请勿将密钥放在参数里。
+- 自定义 ACP stdio 服务需在 `ACP_AGENTS` 中追加 ID 并提供对应的可执行文件。变量中的 ID 转大写，连字符换成下划线。例如以下配置同时启用 DeepSeek Harness 和自定义的 `my-agent`。
+
+```dotenv
+ACP_AGENTS=deepseekharness,my-agent
+ACP_DEEPSEEKHARNESS_EXECUTABLE=/opt/bin/dsh
+ACP_MY_AGENT_EXECUTABLE=/opt/bin/my-agent
+ACP_MY_AGENT_ARGS=["--stdio"]
+```
+
+新增预设优先使用各自的登录配置。本地服务和直接启动的连接器仅向对应预设传递下列专用变量，不会把用于工作台其他功能的 OpenAI、Anthropic 或 GitHub 通用凭据传给它们。macOS 常驻安装不保存这些变量。
+
+| Agent | 传给该进程的专用变量 |
+| --- | --- |
+| Pi | `PI_CODING_AGENT_DIR`、`PI_OFFLINE`、`PI_SKIP_VERSION_CHECK` |
+| DeepSeek Harness | `DSH_HOME`、`DEEPSEEK_API_KEY`、`DEEPSEEK_BASE_URL` |
+| Gemini CLI | `GEMINI_API_KEY` |
+| OpenCode | `OPENCODE_CONFIG`、`OPENCODE_CONFIG_DIR`、`OPENCODE_API_KEY` |
+| Qwen Code | `DASHSCOPE_API_KEY`、`QWEN_API_KEY` |
+| Kimi CLI | `KIMI_API_KEY`、`KIMI_BASE_URL` |
+| GitHub Copilot CLI | `COPILOT_GITHUB_TOKEN` |
+
+新增预设使用 Agent 建立会话时返回的模型和思考强度选项。远端设备为每个项目同步至多 30 个模型，每组思考强度至多 10 项，优先保留可用的默认项。模型 ID 超过 120 个字符、思考强度 ID 超过 40 个字符或 ID 无法原样保存时，该选项不参与同步。发送前会再检查实际会话，Agent 未确认所选模型或思考强度时会停止发送。
+
+通过“带上下文新开会话”建立的工作台会话可复用活跃连接，断开后依照适配器声明的 `session/load` 或 `session/resume` 恢复。恢复失败会停止发送，不会自动创建替代会话。
+
+启用预设不会扫描该 Agent 的外部历史目录。直接执行任务产生的会话可在历史页查看工作台保存的消息和输出，记录可能不完整，可带着这些内容新开会话。外部历史扫描范围见下文。
 
 `LOCAL_EXECUTION_ENABLED=false` 表示服务器仅运行工作台：不探测或启动本地 Agent，设备页隐藏该服务设备卡片，远端连接器同步、排队执行和历史读取保持可用。该部署开关对所有账号生效，账号配置不能覆盖；默认启用本地执行。云端部署脚本显式关闭此开关，并兼容旧部署的 `ACP_ENABLED=false` 与 `CODEX_EXECUTABLE=/nonexistent/codex` 组合。其他错误的可执行文件路径仍按真实故障报告。
 

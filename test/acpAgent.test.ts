@@ -61,6 +61,10 @@ test('enumerates built-in and configured ACP Agents without duplicate targets', 
   assert.deepEqual(await set.projects('/repo'), [{ id: 'acp:codex', agent: 'codex' }]);
   await set.start({ id: 'job', agent: 'codex' });
   assert.equal(starts.length, 1); set.close();
+  const auth = { projects: async () => { throw Object.assign(new Error('Pi 需要认证'), { code: 'AGENT_AUTH_REQUIRED' }); }, close() {} };
+  const blocked = new AgentRunnerSet([['codex', unavailable], ['pi', auth]]);
+  await assert.rejects(blocked.projects('/repo'), /Pi 需要认证/);
+  blocked.close();
 });
 
 test('Codex ACP starts the configured Codex installation and preserves an explicit adapter override', async t => {
@@ -104,7 +108,10 @@ test('performs a real ACP v1 initialize, session/new, session/prompt and update 
     acp.agent({ name: 'fixture' })
       .onRequest(acp.methods.agent.initialize, () => ({ protocolVersion: acp.PROTOCOL_VERSION, agentCapabilities: { promptCapabilities: { image: true } }, authMethods: [], agentInfo: { name: 'fixture', version: '1' } }))
       .onRequest(acp.methods.agent.session.new, () => ({ sessionId: 'session-fixture', configOptions }))
-      .onRequest(acp.methods.agent.session.setConfigOption, () => ({ configOptions }))
+      .onRequest(acp.methods.agent.session.setConfigOption, ({ params }) => {
+        configOptions.find(item => item.id === params.configId).currentValue = params.value;
+        return { configOptions };
+      })
       .onRequest(acp.methods.agent.session.prompt, async ctx => {
         const permission = await ctx.client.request(acp.methods.client.session.requestPermission, {
           sessionId: ctx.params.sessionId,
@@ -300,7 +307,7 @@ test('resume-only ACP adapters restore the original session and reject a lost se
     import { Readable, Writable } from 'node:stream';
     import { appendFileSync } from 'node:fs';
     import * as acp from ${JSON.stringify(sdk)};
-    const record = event => appendFileSync('requests.log', event + '\\n');
+    const record = event => appendFileSync(new URL('./requests.log', import.meta.url), event + '\\n');
     const configOptions = [{ id: 'model', name: 'Model', type: 'select', currentValue: 'm1',
       options: [{ value: 'm1', name: 'First' }, { value: 'm2', name: 'Second' }] }];
     acp.agent({ name: 'resume-only' })
@@ -330,7 +337,10 @@ test('resume-only ACP adapters restore the original session and reject a lost se
   const lost = { ...job, id: 'two', resumeSessionId: 'missing' };
   assert.equal((await runner.start(lost)).status, 'failed');
   assert.equal((await runner.start(lost)).status, 'failed');
-  assert.equal(await readFile(path.join(root, 'requests.log'), 'utf8'), 'new\nresume native\nprompt native\nresume missing\n');
+  const unconfirmed = await runner.start({ ...job, id: 'three', model: 'm2' });
+  assert.equal(unconfirmed.status, 'failed');
+  assert.match(String(unconfirmed.message), /未确认所选模型/);
+  assert.equal(await readFile(path.join(root, 'requests.log'), 'utf8'), 'new\nresume native\nprompt native\nresume missing\nset\n');
 });
 
 test('managed ACP sessions keep confirmed model and effort options, including live changes and reloads', async t => {

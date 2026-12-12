@@ -1,3 +1,5 @@
+import { isAdditionalAcpAgent } from './acpAgents.js';
+
 export interface DeviceDeployment { url: string; deploymentToken: string; expiresAt: number }
 export type DeviceDeploymentMode = 'service' | 'background';
 
@@ -15,13 +17,21 @@ export function validateDeviceDeployment(value: unknown): DeviceDeployment {
   return { url: deviceDeploymentOrigin(data.url), deploymentToken: data.deploymentToken, expiresAt: data.expiresAt };
 }
 
-export function deviceDeploymentCommand(value: unknown, mode: DeviceDeploymentMode = 'service') {
+// Only known preset IDs are safe to include in a command pasted into a shell.
+export function deploymentAgentIds(ids: readonly string[]) {
+  if (ids.some(id => !isAdditionalAcpAgent(id))) throw new Error('部署命令只能选择额外的预设 Agent');
+  return [...new Set(ids)];
+}
+
+export function deviceDeploymentCommand(value: unknown, mode: DeviceDeploymentMode = 'service', agents: readonly string[] = []) {
   const config = validateDeviceDeployment(value);
+  const selected = deploymentAgentIds(agents);
+  const options = selected.length ? ` --acp-agents=${selected.join(',')}` : '';
   const bytes = new TextEncoder().encode(JSON.stringify(config));
   const encoded = btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join('')).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   if (mode === 'service') {
     const prefix = '$HOME/.workflow-data/connector-install';
-    return `npm install --global --prefix "${prefix}" --registry=https://registry.npmjs.org agent-workbench-connector@latest && "${prefix}/bin/agent-workbench-connector" --connect ${encoded} --service`;
+    return `npm install --global --prefix "${prefix}" --registry=https://registry.npmjs.org agent-workbench-connector@latest && "${prefix}/bin/agent-workbench-connector" --connect ${encoded} --service${options}`;
   }
-  return `npx --yes --registry=https://registry.npmjs.org agent-workbench-connector@latest --connect ${encoded}`;
+  return `npx --yes --registry=https://registry.npmjs.org agent-workbench-connector@latest --connect ${encoded}${options}`;
 }

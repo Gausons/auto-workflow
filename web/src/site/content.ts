@@ -1,3 +1,5 @@
+import { acpPresets } from '../../../shared/acpAgents.js';
+
 export interface DocSection { id: string; title: string; html: string }
 export interface DocPage { slug: string; group: string; title: string; description: string; sections: DocSection[] }
 export const escapeHtml = (value: string) => value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
@@ -109,13 +111,15 @@ export const docs: DocPage[] = [
         ['普通后台', '适用于 macOS、Linux、Windows PowerShell，也适合临时接入。上线后可关闭终端。', '进程退出、电脑重启或 24 小时设备会话到期。']
       ]) +
       '<p>两种模式均可用于 Google 登录账号，首次安装需要访问 npm 软件源。若设备在线却只显示“仅同步”，请检查下方的 Agent 配置和执行开关。</p>' },
-    { id: 'agents', title: '检查 Agent 安装与登录', html: '<p>连接器不附带 Agent。默认通过 ACP 探测开发机上的适配器，检查运行连接器的用户能否从 <code>PATH</code> 找到对应命令。</p>' +
-      table(['Agent', '默认适配器', '可指定的可执行文件路径'], [
-        ['Codex', '<code>codex-acp</code>', '<code>ACP_CODEX_EXECUTABLE</code>'],
-        ['Claude Code', '<code>claude-agent-acp</code>', '<code>ACP_CLAUDE_EXECUTABLE</code>']
-      ]) +
-      '<p>普通后台或配置文件模式可通过上表变量指定绝对路径。使用 macOS 常驻模式时，请在安装常驻服务前检查 <code>PATH</code>。显式配置 <code>ACP_ENABLED=false</code> 后，Codex 可使用原生 CLI / App Server 通道。</p>' +
-      '<p>设备在线、能读取历史都无法证明 Agent 已经登录。遇到 <code>Authentication required</code>，请在目标设备上为对应 Agent 完成认证。模型和续聊能力以当前执行项目实际提供的选项为准。详见<a href="/docs/troubleshooting#offline">设备与 Agent 排查</a>。</p>' },
+    { id: 'agents', title: '检查 Agent 安装与登录', html: '<p>默认探测 Codex 和 Claude Code。要增加 Pi 和 DeepSeek Harness，请先在开发机安装、登录所需工具，在“连接设备 → 额外启用 Agent”勾选后生成部署命令。勾选项会通过 <code>--acp-agents</code> 追加到已有列表。也可在运行部署命令的同一终端设置下列变量，配置文件模式直接写入 <code>ACP_AGENTS=pi,deepseekharness</code>。</p>' +
+      code('export ACP_AGENTS=pi,deepseekharness') +
+      code("$env:ACP_AGENTS = 'pi,deepseekharness'", 'powershell') +
+      table(['Agent', 'ID', '默认命令', '可执行文件路径覆盖'], acpPresets.map(({ id, name, command, args }) => [
+        name, `<code>${id}</code>`, `<code>${[command, ...args].join(' ')}</code>`, `<code>ACP_${id.toUpperCase()}_EXECUTABLE</code>`
+      ])) +
+      '<p>连接器不附带这些程序。<a href="https://github.com/svkozak/pi-acp">Pi 适配器</a>还需能从 <code>PATH</code> 找到 <code>pi</code>。请确认 <code>dsh</code> 指向支持 ACP 的 <a href="https://github.com/deepseek-ai/deepseek-harness">DeepSeek Harness</a>。调整配置后重启连接器，macOS 常驻服务需重新部署。刷新页面后在“设备详情”核对可执行项目。</p>' +
+      '<p>单个预设可用 <code>ACP_PI_ENABLED=true</code> 或指定程序路径启用，设为 <code>false</code> 可单独禁用。参数用 JSON 字符串数组整体替换，例如 <code>ACP_DEEPSEEKHARNESS_ARGS=["--profile","acp"]</code>。常驻服务会保存启动参数，请勿写入密钥。<code>ACP_ENABLED=false</code> 关闭所有 ACP 适配器，Codex 仍可使用原生通道。</p>' +
+      '<p>共享设备会将新增执行项目提供给有权限的团队成员。工作台保存任务消息和输出，启用预设不会导入对应 Agent 的外部历史。遇到 <code>Authentication required</code>，请用启动连接器的系统用户在目标设备完成认证。模型和续聊能力以 Agent 实际提供的选项为准。详见<a href="/docs/troubleshooting#offline">设备与 Agent 排查</a>。</p>' },
     { id: 'config', title: '连接器配置', html: '<p>网页生成的命令会使用启动终端里的工作目录和同步设置。例如，在 macOS 或 Linux 上，先进入需要执行的仓库，在同一个终端运行以下两行，再粘贴网页生成的命令。</p>' +
       code('export CODEX_WORKSPACE_DIR="$PWD"\nexport IDE_HISTORY_SCOPE=workspace') +
       table(['配置', '用途'], [
@@ -160,7 +164,7 @@ export const docs: DocPage[] = [
     ]) + '<p>超过页数上限或分页游标异常时，本次同步不会保存。先缩小 JQL 范围或调整页数上限。认证失败时，按<a href="/docs/troubleshooting#jira">排查步骤</a>核对生效的令牌、目标空间配置和项目权限。管理员也可用 <code>GET /api/issues/diagnostics</code> 验证认证与 JQL 查询。</p>' }
   ] },
   { slug: 'sessions', group: '使用指南', title: '会话与上下文交接', description: '在原会话继续工作，换设备或 Agent 时带着上下文新开会话，或只把任务资料交给同事。', sections: [
-    { id: 'history', title: '阅读与关联会话', html: '<p>在<a href="/history">历史会话</a>按设备、Agent 和项目筛选 Codex、Claude Code 的本地及远端记录。点“刷新会话”可同时更新列表和当前正文。</p>' +
+    { id: 'history', title: '阅读与关联会话', html: '<p>在<a href="/history">历史会话</a>按设备、Agent 和项目筛选本地及远端记录。Pi、DeepSeek Harness 等新增 Agent 的直接执行仅展示工作台记录的消息和输出，可带上下文新开会话。点“刷新会话”可同时更新列表和当前正文。</p>' +
       '<p>详情先展示最近 10 轮问答。向上滚动或点击顶部按钮，每次再读取 10 轮。一轮包含用户提问及下一次提问前的回复、公开进展和工具记录。远端正文和图片以实际同步范围为准。</p>' +
       '<p>需要将旧记录放入任务时间线时，在<a href="/inbox">未归属会话</a>中找到该会话，选择已有任务并点“关联任务”，或点“用此会话创建任务”。仅关联已有任务不会提交新的 Agent 指令。</p>' },
     { id: 'continue', title: '选择续聊、新开或手动交接', html: table(['需求', '从哪里操作', '结果'], [

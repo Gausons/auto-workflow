@@ -107,6 +107,7 @@ test('local Pi history shows only matching workbench messages and forks a redact
   f.finish('结论来自 Pi secret-for-context-test');
   const session = f.database.readTaskCenter('default').sessions[0]!;
   f.database.mutateTaskCenter('default', data => {
+    data.sessions[0]!.agentLabel = '开发';
     const job = data.executions[0]!;
     for (const patch of [{ deviceId: 'other' }, { agent: 'claude' }, { sessionId: 'different' }, { conversationId: 'managed' }, { cwd: '/another-project' }]) {
       data.executions.push({ ...job, ...patch, id: randomUUID(), output: '不可串入' });
@@ -119,6 +120,7 @@ test('local Pi history shows only matching workbench messages and forks a redact
   assert.deepEqual(listed.sessions.map(item => [item.id, 'messageCount' in item && item.messageCount]), [[session.id, 2]]);
   assert.doesNotMatch(JSON.stringify(listed), /结论来自/);
   const detail = service.remoteDetail(session.id, new URLSearchParams({ turns: '1' }))!;
+  assert.equal(detail.session.agentLabel, '开发');
   assert.equal(detail.session.partial, true);
   assert.equal(detail.session.canContinue, false);
   assert.equal(detail.session.recordMode, undefined);

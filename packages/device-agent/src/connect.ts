@@ -1,5 +1,12 @@
-import { validateDeviceDeployment } from '../../../shared/deviceDeployment.js';
+import { deploymentAgentIds, validateDeviceDeployment } from '../../../shared/deviceDeployment.js';
 import { DeviceCertificateError, deviceFetch } from '../../../src/deviceTransport.js';
+
+export function withDeploymentAgents(environment: NodeJS.ProcessEnv, value?: string): NodeJS.ProcessEnv {
+  if (value === undefined) return environment;
+  const selected = deploymentAgentIds(value.split(','));
+  const inherited = (environment.ACP_AGENTS || '').split(',').map(id => id.trim()).filter(Boolean);
+  return { ...environment, ACP_AGENTS: [...new Set([...inherited, ...selected])].join(',') };
+}
 
 export function parseDeployment(encoded: string) {
   if (encoded.length > 8192 || !/^[A-Za-z0-9_-]+$/.test(encoded)) throw new Error('部署参数无效，请重新生成部署命令');

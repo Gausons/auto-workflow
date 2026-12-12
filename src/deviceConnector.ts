@@ -12,7 +12,8 @@ import { deviceFetch } from './deviceTransport.js';
 import type { ExecutionFeedback, SendExecutionFeedback } from '../shared/realtime.js';
 import { bindDeviceConnection } from './deviceConnectionIdentity.js';
 import { normalizeRemoteHistory, FULL_HISTORY_BYTES } from './remoteHistory.js';
-import type { AgentProject, RemoteHistory, TaskCenterData } from '../shared/taskTypes.js';
+import { isAdditionalAcpAgent } from '../shared/acpAgents.js';
+import type { AgentProject, ReasoningEffort, RemoteHistory, TaskCenterData } from '../shared/taskTypes.js';
 import type { Environment } from './issueSources/types.js';
 import type { HistoryEntry, HistorySession } from './agentHistory/types.js';
 import type { SessionImage } from '../shared/historyImageTypes.js';
@@ -88,6 +89,39 @@ function executionCapabilities(enabled: boolean) {
   return { resumeCodex: enabled, gitBranches: enabled, taskAttachments: enabled, collaborationSessions: enabled };
 }
 
+// Match the task center's heartbeat limits. IDs go back to the agent verbatim,
+// so drop unrepresentable choices rather than shortening an execution target.
+function heartbeatOptions<T extends ReasoningEffort>(options: T[] | undefined, current: string | undefined, kind: 'model' | 'effort') {
+  const [limit, idLength, nameLength] = kind === 'model' ? [30, 120, 120] : [10, 40, 80];
+  const valid = (id: string) => id.length > 0 && id.length <= idLength && id === id.trim() && !/[\u0000\uD800-\uDFFF]/u.test(id);
+  const display = (text: string, length: number) => text.trim().slice(0, length)
+    .replace(/[\uD800-\uDBFF]$/u, '').replace(/[\u0000\uD800-\uDFFF]/gu, '\uFFFD');
+  const selected = options?.filter(option => valid(option.id)).slice(0, limit);
+  const defaultId = current && valid(current) ? current : undefined;
+  const preferred = defaultId && options?.find(option => option.id === defaultId);
+  if (selected && preferred && !selected.includes(preferred)) selected[limit - 1] = preferred;
+  return {
+    defaultId,
+    choices: selected?.map(option => ({
+      ...option, name: display(option.name, nameLength) || option.id, description: display(option.description || '', 500)
+    }))
+  };
+}
+
+function heartbeatEfforts(source: Pick<AgentProject, 'reasoningEfforts' | 'defaultReasoningEffort'>) {
+  const efforts = heartbeatOptions(source.reasoningEfforts, source.defaultReasoningEffort, 'effort');
+  return { reasoningEfforts: efforts.choices, defaultReasoningEffort: efforts.defaultId };
+}
+
+function heartbeatProject(project: AgentProject): AgentProject {
+  if (!isAdditionalAcpAgent(project.agent)) return project;
+  const models = heartbeatOptions(project.models, project.defaultModel, 'model');
+  return {
+    ...project, ...heartbeatEfforts(project), defaultModel: models.defaultId,
+    models: models.choices?.map(model => ({ ...model, ...heartbeatEfforts(model) }))
+  };
+}
+
 export async function syncDeviceOnce({ request, history, deviceId, name, outputDir, includeExcerpts = false, codexProjects, resumeCodex = false, sessionIndex }: SyncOptions) {
   const catalog = await history.catalog();
   const agents = [...new Set([...catalog.providers.map(provider => provider.id), ...(codexProjects || []).map(project => project.agent || 'codex')])];
@@ -138,7 +172,7 @@ export async function syncDeviceOnce({ request, history, deviceId, name, outputD
   let firstHeartbeat = true;
   for (let i = 0; i < sessions.length || firstHeartbeat;) {
     const batch: typeof sessions = [];
-    const body = { action: 'heartbeat', deviceId, name, agents, capabilities: executionCapabilities(resumeCodex), sessions: [] as DeviceSession[], ...(firstHeartbeat && codexProjects !== undefined ? { codexProjects } : {}) };
+    const body = { action: 'heartbeat', deviceId, name, agents, capabilities: executionCapabilities(resumeCodex), sessions: [] as DeviceSession[], ...(firstHeartbeat && codexProjects !== undefined ? { codexProjects: codexProjects.map(heartbeatProject) } : {}) };
     if (Buffer.byteLength(JSON.stringify(body)) > 900000) throw new Error('设备项目配置超过同步请求上限');
     do {
       const item = sessions[i + batch.length];

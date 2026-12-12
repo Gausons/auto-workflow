@@ -84,7 +84,7 @@ const workbenchJobs = (data: TaskCenterData, session: Session) => data.execution
 
 function workbenchSummary(data: TaskCenterData, session: Session, jobs: Execution[]): Session {
   const { excerpt, ...metadata } = sessionExecutionResult(session, { ...data, executions: jobs });
-  return { ...metadata, agentLabel: agentDisplayName(session.agent, session.agentLabel), canContinue: false, partial: true, recordMode: undefined,
+  return { ...metadata, agentLabel: session.agentLabel || agentDisplayName(session.agent), canContinue: false, partial: true, recordMode: undefined,
     turnCount: jobs.length, messageCount: jobs.reduce((count, job) => count + (job.output ? 2 : 1), 0) };
 }
 function sourceTask(data: TaskCenterData, origin: ConversationSource) {

@@ -190,6 +190,12 @@ export class AcpAgentConnection extends EventEmitter {
     };
     await apply('model', ['model'], modelId || undefined);
     await apply('thought_level', ['reasoning_effort', 'effort'], reasoningEffort || undefined);
+    // Changing one option can reset another. Confirm the final pair before dispatch.
+    if (modelId || reasoningEffort) {
+      const current = configurationCatalog(options);
+      if (modelId && current.defaultModel !== modelId) throw new Error('Agent 未确认所选模型，已停止发送');
+      if (reasoningEffort && current.defaultReasoningEffort !== reasoningEffort) throw new Error('Agent 未确认所选思考强度，已停止发送');
+    }
     return options;
   }
 
@@ -619,7 +625,8 @@ export class AgentRunnerSet {
     const results = await Promise.allSettled([...this.runners.values()].map(runner => runner.projects!(root)));
     const projects = results.flatMap(result => result.status === 'fulfilled' ? result.value : []) as AgentProject[];
     if (projects.length) return projects;
-    const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+    const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
+    const failure = failures.find(result => asError(result.reason).code === 'AGENT_AUTH_REQUIRED') || failures[0];
     throw failure?.reason || new Error('未发现可用的 Agent 执行目标');
   }
   runner(agent: string) {

@@ -9,7 +9,63 @@ import { createCodexExecution } from '../src/codexExecution.js';
 import { syncDeviceOnce } from '../src/deviceConnector.js';
 import { RemoteCodexWorker } from '../src/remoteCodexWorker.js';
 import { createTaskCenter } from '../src/taskCenter.js';
-import type { TaskCenterData } from '../shared/taskTypes.js';
+import type { AgentProject, TaskCenterData } from '../shared/taskTypes.js';
+
+function testCenter() {
+  const data: TaskCenterData = { devices: [], tasks: [], sessions: [], executions: [], handoffs: [] };
+  const database: Parameters<typeof createTaskCenter>[0]['database'] = {
+    readTaskCenter: () => structuredClone(data),
+    mutateTaskCenter: (_, update) => update(data),
+    stageRemoteSessionHistory: () => assert.fail('unexpected history upload'),
+    setRemoteSessionHistory: () => assert.fail('unexpected history sync')
+  };
+  const history = { catalog: async () => ({ providers: [{ id: 'codex' }], sessions: [] }) };
+  const owner = { id: 'owner' }, tenantId = 'default', deviceId = 'remote';
+  const center = createTaskCenter({ database, tenantId, history });
+  return { data, database, history, owner, tenantId, deviceId, center };
+}
+
+test('remote ACP catalogs fit heartbeat limits without losing defaults or shortening IDs', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'acp-catalog-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { data, history, owner, deviceId, center } = testCenter();
+  const choices = (count: number) => Array.from({ length: count }, (_, i) => ({
+    id: String(i), name: '名'.repeat(140), description: '介'.repeat(499) + '🌟'
+  }));
+  const invalidModel = { id: 'm'.repeat(121), name: 'model' };
+  const invalidEffort = { id: 'e'.repeat(41), name: 'effort' };
+  const projects: AgentProject[] = [
+    { id: 'acp:pi', name: 'Pi', agent: 'pi', protocol: 'acp', cwd: root,
+      models: [invalidModel, ...choices(30), { id: 'last', name: '名'.repeat(140), reasoningEfforts: choices(11), defaultReasoningEffort: '10' }], defaultModel: 'last',
+      reasoningEfforts: [invalidEffort, ...choices(11)], defaultReasoningEffort: '10' },
+    { id: 'acp:deepseekharness', name: 'DeepSeek Harness', agent: 'deepseekharness', protocol: 'acp', cwd: root,
+      models: [invalidModel], defaultModel: invalidModel.id, reasoningEfforts: [invalidEffort], defaultReasoningEffort: invalidEffort.id },
+    { id: 'codex', name: 'Codex', agent: 'codex', cwd: root, models: [{ id: 'existing', name: 'Existing' }] }
+  ];
+  const original = structuredClone(projects);
+  await syncDeviceOnce({
+    deviceId, name: '开发机', outputDir: root, history, codexProjects: projects,
+    request: async (method, body) => {
+      if (method === 'GET') return center.snapshot();
+      const result = await center.command(body, owner);
+      const [pi, , codex] = (body as { codexProjects: AgentProject[] }).codexProjects;
+      assert.equal(pi.models?.length, 30);
+      assert.equal(pi.reasoningEfforts?.length, 10);
+      assert.deepEqual(codex, original[2]);
+      return result;
+    }
+  });
+  assert.deepEqual(projects, original);
+  const [pi, harness] = data.devices[0].codexProjects!;
+  assert.equal(pi.defaultModel, 'last');
+  assert.equal(pi.defaultReasoningEffort, '10');
+  const selected = pi.models?.find(model => model.id === 'last');
+  assert.equal(selected?.name.length, 120);
+  assert.ok(selected.reasoningEfforts?.some(effort => effort.id === '10'));
+  assert.equal(pi.reasoningEfforts?.find(effort => effort.id === '10')?.name.length, 80);
+  assert.equal(pi.models?.[0].description, '介'.repeat(499));
+  assert.deepEqual([harness.models, harness.reasoningEfforts, harness.defaultModel, harness.defaultReasoningEffort], [[], [], '', '']);
+});
 
 test('Pi and DeepSeek Harness dispatch once to the selected local or remote ACP adapter', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'acp-execution-'));
@@ -21,16 +77,7 @@ test('Pi and DeepSeek Harness dispatch once to the selected local or remote ACP 
     ACP_PI_EXECUTABLE: process.execPath, ACP_PI_ARGS: args('pi'),
     ACP_DEEPSEEKHARNESS_EXECUTABLE: process.execPath, ACP_DEEPSEEKHARNESS_ARGS: args('deepseekharness')
   };
-  const data: TaskCenterData = { devices: [], tasks: [], sessions: [], executions: [], handoffs: [] };
-  const database: Parameters<typeof createTaskCenter>[0]['database'] = {
-    readTaskCenter: () => structuredClone(data),
-    mutateTaskCenter: (_, update) => update(data),
-    stageRemoteSessionHistory: () => assert.fail('unexpected history upload'),
-    setRemoteSessionHistory: () => assert.fail('unexpected history sync')
-  };
-  const history = { catalog: async () => ({ providers: [{ id: 'codex' }], sessions: [] }) };
-  const owner = { id: 'owner' }, tenantId = 'default', deviceId = 'remote';
-  const center = createTaskCenter({ database, tenantId, history });
+  const { data, database, history, owner, tenantId, deviceId, center } = testCenter();
   const service = createCodexExecution({ database, tenantId, environment, workspace: () => root });
   const worker = new RemoteCodexWorker({
     environment, deviceId, workspace: root, directory: path.join(root, 'journal'),

@@ -60,6 +60,44 @@ describe('DevicesPage', () => {
     expect(fetchMock.mock.calls.filter(([path]) => path === '/api/auth/device-deployment')).toHaveLength(1);
   });
 
+  it('adds only selected ACP agents to both deployment modes and requests a fresh copy after changes', async () => {
+    const fetchMock = setup(['work.execute']);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: '连接设备' }));
+    const summary = screen.getByText('额外启用 Agent（可选）');
+    expect(summary.closest('details')).toHaveProperty('open', false);
+    await user.click(summary);
+    const options = screen.getAllByRole<HTMLInputElement>('checkbox');
+    expect(options.every(option => !option.checked)).toBe(true);
+    expect(screen.queryByRole('checkbox', { name: /Codex|Claude Code/ })).toBeNull();
+    expect(screen.getByText(/新版连接器/)).toBeTruthy();
+    const pi = screen.getByRole('checkbox', { name: 'Pi' });
+    const deepseek = screen.getByRole('checkbox', { name: 'DeepSeek Harness' });
+    await user.click(deepseek);
+    await user.click(pi);
+    await user.click(summary);
+    expect(summary.textContent).toContain('已选 2 个');
+    await user.click(screen.getByRole('button', { name: '生成并复制部署命令' }));
+    const output = await screen.findByLabelText<HTMLTextAreaElement>('一键部署命令');
+    const original = output.value;
+    expect(original).toMatch(/ --service --acp-agents=pi,deepseekharness$/);
+    expect(await navigator.clipboard.readText()).toBe(original);
+
+    await user.click(summary);
+    await user.click(pi);
+    expect(output.value).toMatch(/ --service --acp-agents=deepseekharness$/);
+    expect(screen.getByRole('status').textContent).toContain('请重新复制');
+    expect(screen.queryByRole('button', { name: '已复制，再次复制' })).toBeNull();
+    expect(await navigator.clipboard.readText()).toBe(original);
+    await user.selectOptions(screen.getByRole('combobox', { name: '部署模式' }), 'background');
+    expect(output.value).toMatch(/^npx .* --connect [A-Za-z0-9_-]+ --acp-agents=deepseekharness$/);
+    await user.click(screen.getByRole('button', { name: '复制部署命令' }));
+    expect(await navigator.clipboard.readText()).toBe(output.value);
+    await user.click(deepseek);
+    expect(output.value).not.toContain('--acp-agents');
+    expect(fetchMock.mock.calls.filter(([path]) => path === '/api/auth/device-deployment')).toHaveLength(1);
+  });
+
   it('can switch to a portable background command without requesting a new token', async () => {
     const fetchMock = setup(['work.execute']);
     const user = userEvent.setup();

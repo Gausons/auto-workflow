@@ -1,11 +1,16 @@
 import { useEffect, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
+import { acpPresets, isAdditionalAcpAgent } from '../../../shared/acpAgents.js';
 import { deviceDeploymentCommand, validateDeviceDeployment, type DeviceDeploymentMode } from '../../../shared/deviceDeployment.js';
 import { apiRequest } from '../api/client.js';
 import styles from './DeviceConnectionGuide.module.css';
 
+const optionalAgents = acpPresets.filter(agent => isAdditionalAcpAgent(agent.id));
+
 export function DeviceConnectionGuide({ username = '' }: { username?: string }) {
   const [mode, setMode] = useState<DeviceDeploymentMode>('service');
+  const [agents, setAgents] = useState<Record<string, boolean>>({});
+  const selectedIds = optionalAgents.filter(agent => agents[agent.id]).map(agent => agent.id);
   const [copyResult, setCopyResult] = useState<{ command: string; copied: boolean }>();
   const [now, setNow] = useState(Date.now());
   const deployment = useMutation({
@@ -15,7 +20,7 @@ export function DeviceConnectionGuide({ username = '' }: { username?: string }) 
     },
     retry: false,
     onMutate: () => setCopyResult(undefined),
-    onSuccess: async result => { setNow(Date.now()); if (result.expiresAt > Date.now()) await copy(deviceDeploymentCommand(result, mode)); }
+    onSuccess: async result => { setNow(Date.now()); if (result.expiresAt > Date.now()) await copy(deviceDeploymentCommand(result, mode, selectedIds)); }
   });
   useEffect(() => {
     if (!deployment.data) return;
@@ -23,13 +28,12 @@ export function DeviceConnectionGuide({ username = '' }: { username?: string }) 
     return () => window.clearInterval(timer);
   }, [deployment.data]);
   async function copy(command: string) {
-    setCopyResult(undefined);
     try { await navigator.clipboard.writeText(command); setCopyResult({ command, copied: true }); }
     catch { setCopyResult({ command, copied: false }); }
   }
   const expiresAt = deployment.data?.expiresAt ?? 0;
   const expired = !!deployment.data && expiresAt <= now;
-  const command = deployment.isSuccess && !expired ? deviceDeploymentCommand(deployment.data, mode) : '';
+  const command = deployment.isSuccess && !expired ? deviceDeploymentCommand(deployment.data, mode, selectedIds) : '';
   const copied = copyResult?.command === command && copyResult.copied;
   const copyError = copyResult?.command === command && !copyResult.copied;
   const remaining = Math.max(0, Math.ceil((expiresAt - now) / 1000));
@@ -49,12 +53,25 @@ export function DeviceConnectionGuide({ username = '' }: { username?: string }) 
     <p className="tc-meta">{mode === 'service'
       ? '需 Node.js 22.16+（含 npm）和已登录的 Agent。连接器安装在用户目录，启用登录后自动上线和设备授权续期。重新部署会自动停用同一设备的旧常驻连接，请先确认没有任务正在执行。'
       : '需 Node.js 22.16+ 和已登录的 Agent。重新部署前，请先手动停止同一设备的旧连接。设备上线后自动转入后台，可关闭终端。'}</p>
+    <details className={styles.details}>
+      <summary>额外启用 Agent（可选）{selectedIds.length > 0 && ` · 已选 ${selectedIds.length} 个`}</summary>
+      <p>此选项需要新版连接器。勾选后，连接器会在原有配置之外探测这些 Agent。请先在开发机安装所需的 Agent 和适配器，并完成登录。</p>
+      <fieldset className={styles.agents} aria-label="额外启用的 Agent" disabled={deployment.isPending}>
+        {optionalAgents.map(({ id, name }) => <label key={id}>
+          <input type="checkbox" checked={!!agents[id]} onChange={event => {
+            setAgents({ ...agents, [id]: event.target.checked });
+            setCopyResult(undefined);
+          }} />
+          {name}
+        </label>)}
+      </fieldset>
+    </details>
     <button className="button primary" type="button" disabled={deployment.isPending} onClick={() => deployment.mutate()}>{deployment.isPending ? '正在生成临时令牌…' : deployment.data ? '重新生成部署命令' : '生成并复制部署命令'}</button>
     {deployment.isError && <p role="alert">生成失败：{deployment.error.message}。请重试；此前的命令可能已失效。</p>}
     {command && <>
       <textarea className={styles.command} aria-label="一键部署命令" readOnly rows={3} value={command} />
       <button className="button secondary" type="button" onClick={() => void copy(command)}>{copied ? '已复制，再次复制' : '复制部署命令'}</button>
-      <p className={styles.status} role="status">{copied ? '命令已复制，尚未部署。' : '命令已生成。'}请在 {Math.floor(remaining / 60)} 分 {remaining % 60} 秒内运行，仅可使用一次；本页会自动更新设备状态。</p>
+      <p className={styles.status} role="status">{copied ? '命令已复制，尚未部署。' : copyError ? '命令已生成。' : '命令已更新，请重新复制后再运行。'}请在 {Math.floor(remaining / 60)} 分 {remaining % 60} 秒内运行，仅可使用一次；本页会自动更新设备状态。</p>
     </>}
     {expired && <p role="status">部署命令已过期，请重新生成。</p>}
     {copyError && command && <p role="alert">自动复制失败，请点击“复制部署命令”或选中上方命令手动复制。</p>}

@@ -82,7 +82,9 @@ npm install --global --prefix "$HOME/.workflow-data/connector-install" --registr
 
 ### 接入更多 Agent
 
-默认探测 Codex 和 Claude Code。要额外启用 Pi（`pi-acp`）和 DeepSeek Harness（`dsh --profile acp`），请在开发机安装所需的 Agent 和适配器并完成登录。执行以下命令后，在同一终端中运行网页生成的部署命令。
+默认探测 Codex 和 Claude Code。要额外启用 Pi（`pi-acp`）和 DeepSeek Harness（`dsh --profile acp`），请在开发机安装所需的 Agent 和适配器并完成登录。生成命令前展开“额外启用 Agent”，勾选这两个工具。页面会追加 `--acp-agents=pi,deepseekharness`，仅与 `--connect` 一起使用。连接器将所选预设合并到终端已有的列表中，保留明确的禁用设置。
+
+也可以手动设置环境变量，再在同一终端运行部署命令。
 
 ```bash
 export ACP_AGENTS=pi,deepseekharness

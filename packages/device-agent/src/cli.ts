@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, parseEnv } from 'node:util';
-import { deploymentEnvironment, parseDeployment, renewableDeployment } from './connect.js';
+import { deploymentEnvironment, parseDeployment, renewableDeployment, withDeploymentAgents } from './connect.js';
 import { runBackgroundWorker, runManagedConnector, startBackgroundConnector } from './background.js';
 import { connectorControlCommand, listConnectors, stopConnector, stopConnectorCommand } from './control.js';
 import { checkServiceInstall, installDeviceService, listDeviceServices, runServiceConnector, stopDeviceService } from './service.js';
@@ -11,7 +11,7 @@ import { checkServiceInstall, installDeviceService, listDeviceServices, runServi
 async function main() {
   const { values } = parseArgs({ options: {
     help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
-    'env-file': { type: 'string' }, once: { type: 'boolean' }, connect: { type: 'string' },
+    'env-file': { type: 'string' }, once: { type: 'boolean' }, connect: { type: 'string' }, 'acp-agents': { type: 'string' },
     foreground: { type: 'boolean' }, service: { type: 'boolean' }, status: { type: 'boolean' }, stop: { type: 'string' },
     'background-worker': { type: 'boolean' }, 'service-worker': { type: 'string' }
   } });
@@ -21,13 +21,14 @@ async function main() {
     console.log(`Agent Workbench 开发机连接器
 
 用法：agent-workbench-connector [--env-file <配置文件>] [--once]
-      agent-workbench-connector --connect <页面生成的部署参数> [--service]
+      agent-workbench-connector --connect <页面生成的部署参数> [--service] [--acp-agents=pi,deepseekharness]
       agent-workbench-connector --status
       agent-workbench-connector --stop <连接标识>
 
   --connect <参数>    一键连接：兑换临时令牌，无需输入账号密码
                     默认后台运行，上线后释放终端；不保存设备会话令牌
   --foreground      一键连接时保持前台运行，Ctrl+C 退出
+  --acp-agents <列表> 一键连接时额外启用的预设 Agent，多个 ID 用逗号分隔
   --service         macOS 常驻连接，登录系统后自动启动并续期设备授权
                     重新部署会自动停用同一设备的旧常驻连接
   --status          查看本机连接器状态、连接标识及日志路径
@@ -49,6 +50,7 @@ async function main() {
     const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
     console.log(manifest.version); return;
   }
+  if (values['acp-agents'] !== undefined && values.connect === undefined) throw new Error('--acp-agents 需与 --connect 同时使用');
   if (values.status || values.stop !== undefined) {
     if ((values.status && values.stop !== undefined) || values.connect !== undefined || values['env-file'] || values.once || values.foreground || values.service) throw new Error('--status / --stop 不能与其他运行选项同时使用');
     if (values.stop !== undefined) {
@@ -85,11 +87,12 @@ async function main() {
   if (values.connect !== undefined) {
     if (values['env-file'] || values.once) throw new Error('--connect 不能与 --env-file 或 --once 同时使用');
     const deployment = parseDeployment(values.connect);
+    const settings = withDeploymentAgents(process.env, values['acp-agents']);
     if (values.service) {
       const entry = fileURLToPath(import.meta.url);
       await checkServiceInstall(entry);
       const authorization = await renewableDeployment(values.connect);
-      const service = await installDeviceService({ root: homedir(), entry, authorization, environment: process.env });
+      const service = await installDeviceService({ root: homedir(), entry, authorization, environment: settings });
       if (service.previousRevoked !== undefined) {
         console.log('已自动停用旧常驻连接，保留原设备标识和执行记录。');
         if (!service.previousRevoked) console.warn('服务端未确认撤销旧设备授权，请检查网络及账号状态。新常驻连接已配置。');
@@ -100,7 +103,7 @@ async function main() {
     }
     console.log(`正在连接 ${deployment.url}，验证临时部署令牌…`);
     console.log('默认允许远程执行并同步历史摘要。');
-    const environment = await deploymentEnvironment(values.connect, process.env);
+    const environment = await deploymentEnvironment(values.connect, settings);
     if (values.foreground) {
       console.log('授权成功，正在前台连接设备；Ctrl+C 退出。');
       await runManagedConnector(environment);

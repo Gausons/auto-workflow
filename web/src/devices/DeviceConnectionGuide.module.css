@@ -8,7 +8,8 @@
 .status { color: #54723f; }
 .details { border-top: 1px solid #e3e7df; padding-top: 12px; font-size: 13px; }
 .details summary { cursor: pointer; color: #69765a; }
-.details label { display: grid; gap: 6px; margin-top: 14px; }
-.details input { width: 100%; min-width: 0; box-sizing: border-box; }
+.agents { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 4px 12px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.agents label { display: flex; align-items: center; gap: 8px; min-height: 34px; color: var(--text); cursor: pointer; }
+.agents input { width: 16px; height: 16px; min-height: 0; margin: 0; padding: 0; accent-color: #54723f; }
 .details p { padding: 10px 0; }
 .guide a { color: #54723f; }

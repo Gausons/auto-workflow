@@ -85,11 +85,13 @@ test('packed device agent installs and runs outside the repository without TypeS
     assert.match(help, /用法：agent-workbench-connector \[--env-file/);
     assert.match(help, /Agent Workbench 开发机连接器/);
     assert.match(help, /--connect/);
+    assert.match(help, /--acp-agents=pi,deepseekharness/);
     assert.match(help, /自动停用同一设备的旧常驻连接/);
     assert.equal((await exec(command, ['--version'], { cwd, env: baseEnv })).stdout.trim(), manifest.version);
     await assert.rejects(exec(command, ['--bogus'], { cwd, env: baseEnv }));
     await assert.rejects(exec(command, ['--background-worker'], { cwd, env: baseEnv }), /只能由连接器启动/);
     await assert.rejects(exec(command, ['--foreground'], { cwd, env: baseEnv }), /需与 --connect/);
+    await assert.rejects(exec(command, ['--acp-agents=pi'], { cwd, env: baseEnv }), /需与 --connect/);
     await assert.rejects(exec(command, ['--env-file', path.join(directory, 'missing.env')], { cwd, env: baseEnv }), /无法读取连接配置|not found/);
     const deployment = Buffer.from(JSON.stringify({ url: 'https://work.example.com', deploymentToken: 'd'.repeat(43), expiresAt: 1 })).toString('base64url');
     await assert.rejects(exec(command, ['--connect', deployment], { cwd, env: baseEnv }), /临时令牌已过期/);
@@ -213,7 +215,9 @@ test('packed device agent installs and runs outside the repository without TypeS
   await t.test('one-click connection returns after registration, survives its terminal, exposes status and stops gracefully without storing credentials', async () => {
     tenantId = 'tenant-one';
     const encoded = deployment(), before = exchanges;
-    const output = await launch(encoded);
+    await assert.rejects(exec(command, ['--connect', encoded, '--acp-agents=pi,unknown'], { cwd, env: backgroundEnv }), /预设 Agent/);
+    assert.equal(exchanges, before);
+    const output = await exec(command, ['--connect', encoded, '--acp-agents=pi,deepseekharness'], { cwd, env: backgroundEnv, timeout: 15_000 });
     assert.match(output.stdout, /设备已连接.*转入后台/);
     const id = /连接标识：([a-f0-9]{24})/.exec(output.stdout)![1]!;
     assert.ok(heartbeats.length > 2, 'success is reported only after the initial heartbeat');

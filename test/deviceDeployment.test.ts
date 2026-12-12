@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { deploymentEnvironment, parseDeployment } from '../packages/device-agent/src/connect.js';
+import { deploymentEnvironment, parseDeployment, withDeploymentAgents } from '../packages/device-agent/src/connect.js';
 import { deviceDeploymentCommand } from '../shared/deviceDeployment.js';
+import { resolveAcpLaunch } from '../src/acpConfig.js';
 import { DeviceCertificateError } from '../src/deviceTransport.js';
 
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -16,6 +17,27 @@ test('deployment round trips safe shell arguments and rejects invalid or insecur
   for (const bad of ['', '$bad', 'a'.repeat(8193), encode(null), encode({}), encode({ ...value, deploymentToken: 'secret;$(bad)' }),
     ...['file:///tmp/file', 'http://work.example.com', 'https://user:pass@work.example.com', 'https://work.example.com/path', 'https://work.example.com/?token=secret'].map(url => encode({ ...value, url }))]) {
     assert.throws(() => parseDeployment(bad), /部署参数无效/);
+  }
+});
+
+test('deployment accepts only additional ACP presets and preserves locally configured agents and opt-outs', () => {
+  const value = config();
+  for (const mode of ['service', 'background'] as const) {
+    const original = deviceDeploymentCommand(value, mode);
+    assert.doesNotMatch(original, /acp-agents/);
+    const selected = deviceDeploymentCommand(value, mode, ['pi', 'deepseekharness', 'pi']);
+    assert.equal(selected, original + ' --acp-agents=pi,deepseekharness');
+    assert.deepEqual(parseDeployment(selected.split('--connect ')[1]!.split(' ')[0]!), value);
+  }
+  const env = { ACP_AGENTS: 'my-agent, pi', ACP_PI_ENABLED: 'false' };
+  assert.deepEqual(withDeploymentAgents(env), env);
+  const merged = withDeploymentAgents(env, 'pi,deepseekharness');
+  assert.equal(merged.ACP_AGENTS, 'my-agent,pi,deepseekharness');
+  assert.equal(env.ACP_AGENTS, 'my-agent, pi');
+  assert.equal(resolveAcpLaunch('pi', merged), null);
+  for (const id of ['codex', 'my-agent', '', 'pi --service', 'pi;echo bad', '$(bad)', 'constructor']) {
+    assert.throws(() => deviceDeploymentCommand(value, 'service', [id]), /预设 Agent/);
+    assert.throws(() => withDeploymentAgents(env, id), /预设 Agent/);
   }
 });
 
