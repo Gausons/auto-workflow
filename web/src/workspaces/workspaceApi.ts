@@ -10,9 +10,11 @@ export const roleLabels: Record<WorkspaceRole, string> = { owner: '所有者', a
 export function useWorkspaces() {
   return useQuery({ queryKey: ['workspaces'], queryFn: ({ signal }) => apiRequest<WorkspaceData>('/api/workspaces', { signal }), refetchInterval: 30_000 });
 }
-export async function enterWorkspace(tenantId: string) {
+export const chatSearch = (workspace: string, room: string) => new URLSearchParams({ view: 'chats', room, workspace });
+
+export async function enterWorkspace(tenantId: string, roomId?: string) {
   const session = await apiRequest<{ token: string }>('/api/workspaces/switch', { method: 'POST', body: JSON.stringify({ tenantId }) });
   saveSessionToken(session.token);
   // A full navigation disposes live streams and every in-memory cache from the previous tenant.
-  window.location.assign('/space');
+  window.location.assign(roomId ? `/space?${chatSearch(tenantId, roomId)}` : '/space');
 }

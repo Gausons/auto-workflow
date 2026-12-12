@@ -51,7 +51,7 @@ export const docs: DocPage[] = [
   { slug: 'workspaces', group: '使用指南', title: '团队协作空间', description: '邀请同事加入团队，决定哪些开发机可供使用，再按目标选择共享任务、分工交接或群组讨论。', sections: [
     { id: 'overview', title: '个人工作与团队协作', html: '<p>在<a href="/space">协作空间</a>查看已加入的团队和收到的邀请。新团队有独立的任务、会话、设备和配置。加入团队不会自动共享个人数据。</p>' +
       '<p>通过侧栏的空间选择器切换团队，手机上点导航栏左侧的空间图标。只有当前标签页重新加载，其他标签页保留各自的空间。创建任务、生成部署命令前，先核对空间名称。</p>' +
-      '<ul><li>同事接手一项已有工作，使用<a href="#work">共享任务</a>。</li><li>多台开发机分别改动不同仓库，使用<a href="#collaborations">协作任务</a>。</li><li>先请多个 Agent 评审方案，使用<a href="#chats">群组聊天室</a>。</li></ul>' },
+      '<ul><li>同事接手一项已有工作，使用<a href="#work">共享任务</a>。</li><li>多台开发机分别改动不同仓库，使用<a href="#collaborations">协作任务</a>。</li><li>和同事聊天、随时 @Agent 执行任务，使用<a href="#chats">群组聊天室</a>。</li></ul>' },
     { id: 'create', title: '创建并进入团队', html: '<ol><li>登录个人账号，打开“协作空间 → 创建团队空间”。</li><li>输入 1–80 个字符的空间名称，点击“创建并进入”。</li><li>确认页面顶部显示新团队名称，再邀请同事、添加设备或配置数据源。</li></ol><p>创建者成为所有者，每个账号最多创建 20 个团队空间。原有空间的数据和权限不变。</p>' },
     { id: 'invitations', title: '邀请、接受与撤销', html: '<ol><li>同事先注册账号，将登录用户名提供给邀请人。</li><li>所有者或管理员进入团队的“成员”页，填写“账号用户名”，选择角色，点击“邀请成员”。</li><li>同事登录后打开“协作空间”，在“邀请你一起协作”下点击“接受邀请”，再从空间列表或侧栏进入团队。</li></ol>' +
       note('站内邀请有效期为 7 天，不发送邮件。已有相同角色的有效邀请会复用。要改角色，先在“待接受邀请”中撤销，再重新邀请。') +
@@ -68,9 +68,14 @@ export const docs: DocPage[] = [
     { id: 'collaborations', title: '多台设备分工完成同一任务', html: '<p>例如，客户要在客户端查看订单，接口和页面分别由两台开发机维护。先将两台设备接入团队，各自把执行项目的工作目录设为源码目录。看到“需升级连接器”时，先<a href="/docs/devices#lifecycle">升级并重启连接器</a>。</p>' +
       '<ol><li>打开“协作任务 → 新建协作任务”，填写共同目标，创建 2–6 个分工。给服务端和客户端分别选择设备、Agent、项目并写明职责。</li><li>在服务端点击“启动分工 → 确认启动”。没有依赖的分工可以同时开始。</li><li>展开服务端已完成的结果，点击“整理为交接文档”。核对 Markdown 正文，只保留接口路径、字段、错误码和示例。选择客户端作为接收分工，点击“发布文档”。也可直接编写文档。</li><li>客户端点击“启动分工”或“启动下一轮”，勾选刚发布的文档，再确认启动。所选正文随本轮指令发送，源码留在原设备。联调结果可以用同样的方式回传。</li></ol>' +
       '<p>全部成员可读交接文档，接收分工决定哪个 Agent 可以在执行时选用它。发布后不会自动启动下一轮。每个分工有独立任务，后续轮次接续该分工的原会话。点“查看执行”处理提问、授权或核对结果。接口见<a href="/docs/api#collaborations">协作任务 API</a>。</p>' },
-    { id: 'chats', title: '群组聊天室', html: '<ol><li>进入“群组聊天室 → 新建聊天室”，添加 2–6 位 Agent，分别设置显示名称、执行目标、工作目录和讨论职责。切换执行目标后重新确认目录。</li><li>输入话题，点击“发送并开始讨论”。例如，请第一位 Agent 拟定发布步骤，第二位根据前面的回复检查回滚条件。</li><li>Agent 按顺序各发言一次，每次使用独立会话。阅读回复后，由成员发送下一条消息开始新一轮。</li></ol>' +
-      '<p>点击“停止讨论”会取消后续发言，并尝试停止当前执行。停止失败或结果不明时，点“查看执行”核对后再继续。接口见<a href="/docs/api#chats">群组聊天室 API</a>。</p>' +
-      note('“只讨论、不改文件”通过提示词约束，实际权限沿用目标设备上的 Agent 配置。请逐个确认执行目标、目录与登录状态。') },
+    { id: 'chats', title: '群组聊天室', html:
+      '<ol><li>在团队空间打开“群组聊天室”，点“新增聊天室”。工作台立即打开新房间并复制链接。浏览器阻止复制时，可以手动复制页面显示的链接，或再点“复制链接”。</li>' +
+      '<li>把链接发给同一团队的同事。对方若在其他空间，登录后点“切换并进入聊天室”。链接不授予团队权限，只读成员只能查看记录。</li>' +
+      '<li>直接发消息和同事聊天，无需先连接设备。要让 Agent 执行任务，点“添加 Agent”，选择执行目标，确认显示名称、工作目录和可选职责，再点“加入聊天室”。每个房间最多 6 位 Agent，显示名称不能重复。</li>' +
+      '<li>点击输入框上方的“@名称”，或手动输入 <code>@</code> 和完整显示名称，用空格或中文逗号等标点与前后文字隔开。例如，<code>@开发 修复日期筛选并补测试，@评审 检查改动和边界情况</code>。核对执行目标和目录后点“发送”。</li></ol>' +
+      note('只有被点名的 Agent 会实际执行任务，可能修改文件或运行命令。远端项目范围外的目录须通过“选择目录”在目标设备确认，仅选择目录的成员可发起该 Agent 的任务。') +
+      '<p>多个 Agent 按首次提及顺序各执行一次，每位使用独立会话，可以参考先前的聊天记录和本轮已完成的回复。未匹配任何 Agent 的消息只用于聊天，执行期间的新消息不会影响当前任务。升级后保留原有记录，进行中的旧轮次仍按原规则讨论。</p>' +
+      '<p>点击“停止执行”会取消本轮后续任务，并尝试停止当前执行。任务未结束或结果不明时，先点“查看执行”核对，再发起新任务。接口见<a href="/docs/api#chats">群组聊天室 API</a>。</p>' },
     { id: 'account', title: '账号安全与空间边界', html: '<p>每人用自己的账号登录。修改密码请切回个人空间，打开“设置 → 我的账号”。修改后个人和关联团队的登录会话都会失效，需要重新登录。团队管理员不能代改个人密码。</p><p>目前按团队共享，暂不支持独立项目分组、项目级共享权限或跨空间迁移。接入其他系统见<a href="/docs/api#workspaces">工作空间 API</a>。加入失败或看不到设备时，参见<a href="/docs/troubleshooting#workspaces">协作空间故障排查</a>。</p>' }
   ] },
   { slug: 'tasks', group: '使用指南', title: '任务与执行', description: '从需求或 Jira 缺陷创建任务，确认 Agent 在哪里工作，处理执行中的提问并验收结果。', sections: [
@@ -297,13 +302,17 @@ export const docs: DocPage[] = [
         ['POST /:id/runs', '传 revision、participantId，可附 instruction 和 documentIds。只能选发给该分工的文档，最多 10 份，正文合计不超过 100000 字符。返回 202、id 和 executionId。']
       ]) },
     { id: 'chats', title: '群组聊天室 API', html:
-      '<p><a href="/docs/workspaces#chats">群组聊天室</a>的资源路径为 <code>/api/workspaces/chats</code>。仅在团队中可用，读取需 <code>read</code>，写入需 <code>work.execute</code>。创建和发言各使用独立的小写 UUID <code>requestId</code>。</p>' +
+      '<p><a href="/docs/workspaces#chats">群组聊天室</a>的资源路径为 <code>/api/workspaces/chats</code>。仅限团队浏览器会话，读取需 <code>read</code>，写入需 <code>work.execute</code>。创建、添加 Agent 和发消息各用独立的小写 UUID <code>requestId</code>。</p>' +
       table(['方法与相对路径', '请求与结果'], [
-        ['GET 集合或 /:id', '分别返回 rooms 列表或 room 详情。详情包含消息、当前轮次和 revision。'],
-        ['POST 集合', '传 name 和 2–6 个 participants。每项含唯一的 name、deviceId、projectId，可附 responsibility、cwd 和 directoryRequestId。返回 201 和聊天室 id。'],
-        ['POST /:id/messages', '传当前 revision、message（最多 12000 字符），发起一轮讨论。返回 200 和聊天室 id。相同发送标识不能用于不同内容。'],
-        ['POST /:id/stop', '传 roundId，取自 room.round.id。成功返回 200 和聊天室 id。旧轮次不能停止新轮次。']
-      ]) },
+        ['GET 集合或 /:id', '返回 200 和 rooms 列表或 room 详情。详情包含 participants、messages、revision 和可选的 round。'],
+        ['POST 集合', '仅传 requestId 即可创建空房间。可选 name 和 participants（0–6 位）。返回 201 和聊天室 id。'],
+        ['POST /:id/participants', '传 requestId、当前 revision 和单个 participant。返回 201、聊天室 id 和新增的 participant。'],
+        ['POST /:id/messages', '传 requestId、当前 revision、message（1–12000 字符）。可传 participantIds 核对目标。返回 200 和聊天室 id。任务进度见详情。'],
+        ['POST /:id/stop', '传 roundId，取自 room.round.id，也兼容仅传当前 revision。成功返回 200 和聊天室 id。旧轮次不能停止新轮次。']
+      ]) +
+      '<p>每个 Agent 必填 <code>name</code>、<code>deviceId</code> 和 <code>projectId</code>，可附 <code>responsibility</code>、<code>cwd</code> 和 <code>directoryRequestId</code>。房间内名称不能重复。省略目录使用项目默认目录。远端项目范围外的目录需提交与操作人、设备、项目和路径匹配的目录授权。</p>' +
+      '<p>服务端按消息中的 <code>@名称</code> 匹配房间内的 Agent。若传 <code>participantIds</code>，必须与按提及顺序去重的 Agent ID 一致，纯聊天传 <code>[]</code>。目标不一致或仅提及而无任务内容返回 400。</p>' +
+      '<p>同一成员重复提交相同请求返回原结果，不会重复执行。复用标识提交不同内容、版本冲突或上一轮未结束就发起新任务时返回 409。</p>' },
     { id: 'errors', title: '错误与恢复', html:
       '<p>先检查 HTTP 状态码，再读取响应中的 <code>message</code> 和可选的 <code>error</code>。健康检查返回 <code>status</code>。遇到超时或断线，按<a href="/docs/troubleshooting#unknown">结果待核对</a>处理可能已提交的指令。</p>' +
       table(['状态码', '如何处理'], [

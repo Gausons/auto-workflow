@@ -192,10 +192,11 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
     }
     if (url.pathname === '/api/workspaces/chats' && req.method === 'GET') { sendJson(res, 200, groupChats.list()); return; }
     if (url.pathname === '/api/workspaces/chats' && req.method === 'POST') { sendJson(res, 201, await groupChats.create(await readJson(req), requestIdentity.getStore()!.user)); return; }
-    const chat = /^\/api\/workspaces\/chats\/([a-f0-9-]{36})(?:\/(messages|stop))?$/.exec(url.pathname);
+    const chat = /^\/api\/workspaces\/chats\/([a-f0-9-]{36})(?:\/(participants|messages|stop))?$/.exec(url.pathname);
     if (chat && !chat[2] && req.method === 'GET') { sendJson(res, 200, groupChats.detail(chat[1])); return; }
     if (chat && chat[2] && req.method === 'POST') {
       const input = await readJson(req), actor = requestIdentity.getStore()!.user;
+      if (chat[2] === 'participants') { sendJson(res, 201, await groupChats.addParticipant(chat[1], input, actor)); return; }
       sendJson(res, 200, chat[2] === 'messages' ? groupChats.send(chat[1], input, actor) : await groupChats.stop(chat[1], input, actor)); return;
     }
     if (url.pathname === '/api/task-center/device-state' && req.method === 'GET') {

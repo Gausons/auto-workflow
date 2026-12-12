@@ -7,6 +7,9 @@ export interface GroupChatParticipant {
   projectId: string;
   cwd: string;
   directoryRequestId?: string;
+  addedBy?: string;
+  addRequestId?: string;
+  addFingerprint?: string;
 }
 export interface GroupChatMessage {
   id: string;
@@ -32,5 +35,5 @@ export interface GroupChatRoom {
   updatedAt: string;
   participants: GroupChatParticipant[];
   messages: GroupChatMessage[];
-  round?: { id: string; actorId: string; status: 'running' | 'completed' | 'blocked' | 'stopped' };
+  round?: { id: string; actorId: string; kind?: 'task'; status: 'running' | 'completed' | 'blocked' | 'stopped' };
 }

@@ -38,7 +38,7 @@ export function collaborationRoute(method: string | undefined, pathname: string)
 export function permissionForRoute(method: string | undefined, pathname: string): string | null {
   if (collaborationRoute(method, pathname)) return method === 'GET' ? 'read' : 'work.execute';
   if ((pathname === '/api/workspaces/chats' || /^\/api\/workspaces\/chats\/[a-f0-9-]{36}$/.test(pathname)) && method === 'GET') return 'read';
-  if ((pathname === '/api/workspaces/chats' || /^\/api\/workspaces\/chats\/[a-f0-9-]{36}\/(messages|stop)$/.test(pathname)) && method === 'POST') return 'work.execute';
+  if ((pathname === '/api/workspaces/chats' || /^\/api\/workspaces\/chats\/[a-f0-9-]{36}\/(participants|messages|stop)$/.test(pathname)) && method === 'POST') return 'work.execute';
   if (pathname === '/api/workspaces' && ['GET', 'POST'].includes(method || '')) return 'read';
   if (pathname === '/api/workspaces/switch' && method === 'POST') return 'read';
   if (pathname === '/api/workspaces/devices' && ['GET', 'POST', 'DELETE'].includes(method || '')) return 'work.execute';

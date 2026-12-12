@@ -75,3 +75,11 @@ it('opens a shared collaboration link directly and returns to its list', async (
   await user.click(screen.getByRole('button', { name: '概览' }));
   expect(await screen.findByRole('button', { name: /打磨协作体验/ })).toBeTruthy();
 });
+
+it('does not query a chat or switch teams when the linked workspace is unavailable', async () => {
+  const { requests, fetchMock } = setup('owner', false, '/space?view=chats&room=01234567-1234-4567-8456-123456789abc&workspace=other');
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', expect.stringContaining('当前账号无法访问该聊天室'));
+  expect(screen.queryByRole('button', { name: '切换并进入聊天室' })).toBeNull();
+  expect(fetchMock.mock.calls.some(([path]) => path.startsWith('/api/workspaces/chats'))).toBe(false);
+  expect(requests).toEqual([]);
+});

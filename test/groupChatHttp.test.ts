@@ -6,10 +6,10 @@ import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { createApp } from '../scripts/testing/database.js';
-import type { GroupChatRoom } from '../shared/groupChatTypes.js';
+import type { GroupChatParticipant, GroupChatRoom } from '../shared/groupChatTypes.js';
 import type { Execution } from '../shared/taskTypes.js';
 
-interface Data { id: string; token: string; deploymentToken: string; room: GroupChatRoom; rooms: { id: string }[]; executions: Execution[]; user: { id: string }; tenant: { id: string }; message: string }
+interface Data { id: string; token: string; deploymentToken: string; room: GroupChatRoom; participant: GroupChatParticipant; rooms: { id: string }[]; executions: Execution[]; user: { id: string }; tenant: { id: string }; message: string }
 const password = 'group-chat-http-password-2026';
 test('group chat HTTP enforces team membership, roles, tenant boundaries and idempotent sends', async () => {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), 'workflow-group-chat-'));
@@ -31,10 +31,21 @@ test('group chat HTTP enforces team membership, roles, tenant boundaries and ide
     const invitation = (await request(token, '/api/workspaces/invitations', 'POST', { username: 'chat-member', role: 'viewer' })).data;
     await request(member.token, `/api/workspaces/invitations/${invitation.id}/accept`, 'POST');
     const viewerToken = (await request(member.token, '/api/workspaces/switch', 'POST', { tenantId: team.id })).data.token;
+    const quick = await request(token, base, 'POST', { requestId: randomUUID() });
+    assert.equal(quick.status, 201);
+    const quickPath = `${base}/${quick.data.id}`;
+    const first = { requestId: randomUUID(), revision: 1, message: '大家好' };
+    assert.equal((await request(token, `${quickPath}/messages`, 'POST', first)).status, 200);
+    const start = (await request(viewerToken, quickPath)).data.room;
+    assert.equal(start.name, '聊天室 1');
+    assert.deepEqual(start.participants, []);
+    assert.equal(start.messages.length, 1);
+    assert.equal(start.round, undefined);
     assert.equal((await request(token, '/api/task-center', 'POST', { action: 'heartbeat', deviceId: 'chat-device', name: '测试设备', agents: ['codex', 'claude'], codexProjects: [{ id: 'codex', name: 'Codex', agent: 'codex', cwd: '/repo' }, { id: 'claude', name: 'Claude', agent: 'claude', cwd: '/repo' }], sessions: [] })).status, 200);
     const input = { name: '研发讨论', requestId: randomUUID(), participants: ['codex', 'claude'].map(agent => ({ name: agent, deviceId: 'chat-device', projectId: agent })) };
     assert.equal((await request(viewerToken, base, 'POST', input)).status, 403);
-    for (const participants of [[], [input.participants[0]], [null, {}]]) assert.equal((await request(token, base, 'POST', { ...input, participants })).status, 400);
+    for (const participants of [null, {}, [null, {}], Array(7).fill(input.participants[0])]) assert.equal((await request(token, base, 'POST', { ...input, participants })).status, 400);
+    assert.equal((await request(token, base, 'POST', { ...input, requestId: randomUUID(), participants: [input.participants[0]] })).status, 201);
     for (const cwd of ['', false, 'x'.repeat(2001)]) assert.equal((await request(token, base, 'POST', { ...input, participants: input.participants.map(item => ({ ...item, cwd })) })).status, 400);
     assert.equal((await request(token, base, 'POST', { ...input, participants: input.participants.map(item => ({ ...item, cwd: '/outside/project' })) })).status, 403);
     const created = await request(token, base, 'POST', input); assert.equal(created.status, 201, created.data.message);
@@ -47,7 +58,22 @@ test('group chat HTTP enforces team membership, roles, tenant boundaries and ide
     const otherToken = (await request(outsider.token, '/api/workspaces/switch', 'POST', { tenantId: otherTeam.id })).data.token;
     assert.equal((await request(otherToken, `${base}/${id}`)).status, 404);
     assert.equal((await request(otherToken, base)).data.rooms.length, 0);
-    const send = { requestId: randomUUID(), revision: 1, message: '讨论权限设计' };
+    const addPath = `${quickPath}/participants`;
+    const add = { requestId: randomUUID(), revision: start.revision, participant: input.participants[0] };
+    assert.equal((await request(null, addPath, 'POST', add)).status, 401);
+    assert.equal((await request(viewerToken, addPath, 'POST', add)).status, 403);
+    assert.equal((await request(otherToken, addPath, 'POST', add)).status, 404);
+    assert.equal((await request(token, addPath, 'GET')).status, 404);
+    assert.equal((await request(token, addPath, 'POST', { ...add, revision: 0 })).status, 409);
+    assert.equal((await request(token, addPath, 'POST', { ...add, participant: { ...add.participant, cwd: '/outside/project' } })).status, 403);
+    const added = await request(token, addPath, 'POST', add);
+    assert.equal(added.status, 201);
+    assert.equal(added.data.id, quick.data.id);
+    assert.equal(added.data.participant.name, 'codex');
+    assert.equal((await request(token, addPath, 'POST', add)).data.participant.id, added.data.participant.id);
+    const unknownId = { requestId: randomUUID(), revision: start.revision + 1, message: '@codex 检查', participantIds: [randomUUID()] };
+    assert.equal((await request(token, `${quickPath}/messages`, 'POST', unknownId)).status, 400);
+    const send = { requestId: randomUUID(), revision: 1, message: '@codex @claude 讨论权限设计' };
     assert.equal((await request(viewerToken, `${base}/${id}/messages`, 'POST', send)).status, 403);
     assert.equal((await request(token, `${base}/${id}/messages`, 'POST', { ...send, revision: 0 })).status, 409);
     assert.equal((await request(token, `${base}/${id}/messages`, 'POST', send)).status, 200);
@@ -61,7 +87,7 @@ test('group chat HTTP enforces team membership, roles, tenant boundaries and ide
     assert.equal((await request(token, `${base}/${id}/stop`, 'POST', { revision: current.revision })).status, 200);
     const deployment = (await request(token, '/api/auth/device-deployment', 'POST', {})).data;
     const connector = (await request(null, '/api/auth/device-deployment/exchange', 'POST', { deploymentToken: deployment.deploymentToken })).data;
-    for (const [endpoint, method, body] of [[base, 'GET', undefined], [base, 'POST', input], [`${base}/${id}/messages`, 'POST', send]] as const) assert.equal((await request(connector.token, endpoint, method, body)).status, 403);
+    for (const [endpoint, method, body] of [[base, 'GET', undefined], [base, 'POST', input], [addPath, 'POST', add], [`${base}/${id}/messages`, 'POST', send]] as const) assert.equal((await request(connector.token, endpoint, method, body)).status, 403);
     assert.equal((await request(token, `${base}/${id}/unknown`, 'POST', {})).status, 404);
   } finally { await app.close(); await rm(rootDir, { recursive: true, force: true }); }
 });

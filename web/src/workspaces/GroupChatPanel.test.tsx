@@ -1,160 +1,265 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { GroupChatRoom } from '../../../shared/groupChatTypes.js';
 import { GroupChatPanel } from './GroupChatPanel.js';
 
 const clients: QueryClient[] = [];
-afterEach(() => { cleanup(); clients.forEach(client => client.clear()); clients.length = 0; vi.unstubAllGlobals(); });
+const roomId = '01234567-1234-4567-8456-123456789abc';
+const chats = '/api/workspaces/chats';
+const path = `${chats}/${roomId}`;
+const link = `${location.origin}/space?view=chats&room=${roomId}&workspace=team-1`;
+const button = (name: string) => screen.getByRole('button', { name });
+afterEach(() => { cleanup(); clients.forEach(client => client.clear()); clients.length = 0; vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
 function setup(options: { viewer?: boolean; empty?: boolean; failure?: boolean; running?: boolean; local?: boolean; directoryStatus?: string; pendingDirectory?: boolean; authentication?: boolean; claudeFirst?: boolean } = {}) {
   const requests: { path: string; body: Record<string, unknown> }[] = [];
   let exists = !options.empty;
-  const room: GroupChatRoom = { id: 'room-1', name: '方案讨论', revision: 1, createdBy: 'owner', createRequestId: 'create-id', createFingerprint: '', createdAt: '', updatedAt: '', participants: ['codex', 'claude'].map(agent => ({ id: agent, name: agent, responsibility: '', agent, deviceId: 'remote', projectId: agent, cwd: '/repo' })), messages: [{ id: 'message-1', roundId: 'round-1', role: 'user', authorId: 'me', authorName: '小王', text: '如何改进架构？', status: 'completed', createdAt: '' }, { id: 'message-2', roundId: 'round-1', role: 'agent', authorId: 'codex', authorName: 'codex', text: '<script>不可信输出</script>', status: options.running ? 'running' : 'completed', executionId: 'execution-1', taskId: 'task-1', createdAt: '' }], round: { id: 'round-1', actorId: 'me', status: options.running ? 'running' : 'completed' } };
+  const room: GroupChatRoom = {
+    id: roomId, name: '方案讨论', revision: 1, createdBy: 'owner', createRequestId: 'create-id', createFingerprint: '', createdAt: '', updatedAt: '',
+    participants: ['codex', 'claude'].map(agent => ({ id: agent, name: agent, responsibility: '', agent, deviceId: 'remote', projectId: agent, cwd: '/repo' })),
+    messages: [
+      { id: 'message-1', roundId: 'round-1', role: 'user', authorId: 'me', authorName: '小王', text: '如何改进架构？', status: 'completed', createdAt: '' },
+      { id: 'message-2', roundId: 'round-1', role: 'agent', authorId: 'codex', authorName: 'codex', text: '<script>不可信输出</script>', status: options.running ? 'running' : 'completed', executionId: 'execution-1', taskId: 'task-1', createdAt: '' }
+    ], round: { id: 'round-1', actorId: 'me', status: options.running ? 'running' : 'completed' }
+  };
+  if (options.empty) { room.participants = []; room.messages = []; room.name = '聊天室 1'; }
   if (options.claudeFirst) { room.participants[0].name = 'Agent 1'; room.participants[0].agent = 'claude'; room.messages[1].authorName = 'Agent 1'; }
   if (options.authentication) { room.messages[1].status = 'unknown'; room.messages[1].detail = 'Authentication required'; room.round!.status = 'blocked'; }
   const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
     let data: unknown;
     if (init?.method === 'POST') {
-      requests.push({ path: input, body: JSON.parse(String(init.body)) as Record<string, unknown> });
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      requests.push({ path: input, body });
       if (input === '/api/task-center/directory-picker') return Response.json({ status: options.pendingDirectory ? 'pending' : options.directoryStatus || 'completed', requestId: '11111111-1111-4111-8111-111111111111', cwd: '/selected/repo', message: '设备选择失败' });
-      if (options.failure) return new Response(JSON.stringify({ message: '执行提交状态待核对' }), { status: 503 });
-      exists = true; data = { id: room.id };
+      if (options.failure) return Response.json({ message: '执行提交状态待核对' }, { status: 503 });
+      exists = true;
+      data = { id: room.id };
+      if (input === `${path}/participants`) {
+        const participant = { ...body.participant as GroupChatRoom['participants'][number], id: 'new', agent: 'codex' };
+        room.participants.push(participant); room.revision++;
+        data = { id: room.id, participant };
+      }
     } else if (input.startsWith('/api/task-center/directory-picker?')) data = { status: options.directoryStatus || 'completed', cwd: '/selected/repo' };
-    else if (input === '/api/workspaces/chats') data = { rooms: exists ? [room] : [] };
+    else if (input === chats) data = { rooms: exists ? [room] : [] };
     else if (input === '/api/task-center/codex') data = { projects: [
       { id: 'codex', agent: 'codex' }, { id: 'claude', agent: 'claude' },
       { id: 'acp:deepseekharness', agent: 'deepseekharness', name: 'DeepSeek Harness' }
     ].map(project => ({ ...project, deviceId: options.local ? 'local' : 'remote', deviceName: '研发设备', cwd: '/repo', online: true })) };
     else data = { room };
-    return new Response(JSON.stringify(data), { status: 200 });
+    return Response.json(data);
   });
   vi.stubGlobal('fetch', fetchMock);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } }); clients.push(client);
-  render(<QueryClientProvider client={client}><GroupChatPanel workspaceId="team-1" canExecute={!options.viewer} /></QueryClientProvider>);
-  return { requests, fetchMock };
+  render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/space?view=chats&unrelated=private']}>
+    <GroupChatPanel workspaceId="team-1" canExecute={!options.viewer} />
+  </MemoryRouter></QueryClientProvider>);
+  return { requests, fetchMock, room, client };
 }
-it('creates a room with multiple named agents and their responsibilities', async () => {
-  const { requests } = setup({ empty: true }); const user = userEvent.setup();
-  await user.click(screen.getByRole('button', { name: '＋ 新建聊天室' }));
-  await user.type(screen.getByLabelText('聊天室名称'), '安全评审');
-  const fields = await screen.findAllByRole('group');
-  expect(await within(fields[0]).findByRole('option', { name: '研发设备 · DeepSeek Harness · /repo' }))
-    .toHaveProperty('value', JSON.stringify(['remote', 'acp:deepseekharness']));
-  for (let index = 0; index < fields.length; index++) {
-    await user.selectOptions(within(fields[index]).getByLabelText('执行目标'), JSON.stringify(['remote', index ? 'claude' : 'codex']));
-  }
-  await user.type(within(fields[1]).getByLabelText('讨论职责（可选）'), '检查权限');
-  await user.click(screen.getByRole('button', { name: '创建聊天室' }));
-  expect(await screen.findByRole('heading', { name: '方案讨论' })).toBeTruthy();
-  expect(requests[0].body).toMatchObject({ name: '安全评审', participants: [{ name: 'Agent 1', deviceId: 'remote', projectId: 'codex', cwd: '/repo' }, { name: 'Agent 2', projectId: 'claude', cwd: '/repo', responsibility: '检查权限' }] });
-  expect(requests[0].body.requestId).toMatch(/^[a-f0-9-]{36}$/);
+
+it('creates an empty room in one click, copies only the shareable link and starts with a human message', async () => {
+  const { fetchMock, requests } = setup({ empty: true }); const user = userEvent.setup();
+  await user.click(button('新增聊天室'));
+  expect(await screen.findByRole('heading', { name: '聊天室 1' })).toBeTruthy();
+  expect(requests).toEqual([{ path: chats, body: { requestId: expect.stringMatching(/^[a-f0-9-]{36}$/) } }]);
+  expect(await navigator.clipboard.readText()).toBe(link);
+  expect(screen.queryByLabelText('执行目标')).toBeNull();
+  await user.type(screen.getByLabelText('聊天消息'), '大家好{Enter}');
+  await waitFor(() => expect(requests[1]).toMatchObject({ path: `${path}/messages`, body: { message: '大家好', participantIds: [], revision: 1 } }));
+  expect(fetchMock.mock.calls.some(([url]) => url === '/api/task-center/codex')).toBe(false);
 });
-it('sends a discussion round and opens the original execution task', async () => {
+
+it('offers manual copy after clipboard denial and lets the user copy again without recreating', async () => {
+  const { requests } = setup({ empty: true }); const user = userEvent.setup();
+  vi.spyOn(navigator.clipboard, 'writeText').mockRejectedValueOnce(new Error('clipboard denied'));
+  await user.click(button('新增聊天室'));
+  expect(await screen.findByLabelText('聊天室链接')).toHaveProperty('value', link);
+  await user.click(await screen.findByRole('button', { name: '复制链接' }));
+  expect(await screen.findByText('链接已复制')).toBeTruthy();
+  expect(await navigator.clipboard.readText()).toBe(link);
+  expect(requests).toHaveLength(1);
+});
+
+it('lets the first human message add and mention an Agent from an empty room', async () => {
+  const { requests } = setup({ empty: true }); const user = userEvent.setup();
+  await user.click(button('新增聊天室'));
+  await user.type(await screen.findByLabelText('聊天消息'), '@');
+  expect(screen.getByText(/添加 Agent 后即可/)).toBeTruthy();
+  await user.click(button('添加 Agent'));
+  await user.selectOptions(await screen.findByLabelText('执行目标'), JSON.stringify(['remote', 'codex']));
+  await user.click(button('加入聊天室'));
+  const input = await screen.findByLabelText('聊天消息');
+  expect(input).toHaveProperty('value', '@Codex ');
+  expect(button('发送')).toHaveProperty('disabled', true);
+  await user.type(input, '检查构建');
+  await user.click(button('发送'));
+  await waitFor(() => expect(requests[2]).toMatchObject({ path: `${path}/messages`, body: { message: '@Codex 检查构建', participantIds: ['new'], revision: 2 } }));
+});
+
+it('reuses the creation request only after a deliberate retry', async () => {
+  const { requests } = setup({ empty: true, failure: true }); const user = userEvent.setup();
+  await user.click(button('新增聊天室'));
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', '执行提交状态待核对');
+  expect(requests).toHaveLength(1);
+  await user.click(button('新增聊天室'));
+  await waitFor(() => expect(requests).toHaveLength(2));
+  expect(requests[0]).toEqual(requests[1]);
+});
+
+it('shows untrusted agent output as text, opens the original execution and sends plain chat with no Agent', async () => {
   const { requests } = setup(); const user = userEvent.setup();
   expect(await screen.findByText('<script>不可信输出</script>')).toBeTruthy();
   expect(document.querySelector('script')).toBeNull();
   const listener = vi.fn(); window.addEventListener('bugflow:open-task', listener);
-  await user.click(screen.getByRole('button', { name: '查看执行' }));
+  await user.click(button('查看执行'));
   expect(listener.mock.calls[0][0].detail.taskId).toBe('task-1'); window.removeEventListener('bugflow:open-task', listener);
-  await user.type(screen.getByLabelText('讨论消息'), '请继续评估风险');
-  await user.click(screen.getByRole('button', { name: '发送并开始讨论' }));
-  await waitFor(() => expect(requests[0]).toMatchObject({ path: '/api/workspaces/chats/room-1/messages', body: { message: '请继续评估风险', revision: 1 } }));
-  expect(screen.getByLabelText('讨论消息')).toHaveProperty('value', '');
-});
-it('preserves failed drafts and reuses the request ID only on an explicit retry', async () => {
-  const { requests } = setup({ failure: true }); const user = userEvent.setup();
-  await user.type(await screen.findByLabelText('讨论消息'), '继续'); await user.click(screen.getByRole('button', { name: '发送并开始讨论' }));
-  expect(await screen.findByRole('alert')).toHaveProperty('textContent', '执行提交状态待核对');
-  expect(requests).toHaveLength(1); expect(screen.getByLabelText('讨论消息')).toHaveProperty('value', '继续');
-  await user.click(screen.getByRole('button', { name: '发送并开始讨论' }));
-  await waitFor(() => expect(requests).toHaveLength(2)); expect(requests[1].body.requestId).toBe(requests[0].body.requestId);
-});
-it('stops a running round and prevents overlapping submissions', async () => {
-  const { requests } = setup({ running: true }); const user = userEvent.setup();
-  expect(await screen.findByLabelText('讨论消息')).toHaveProperty('disabled', true);
-  expect(screen.getByRole('button', { name: '发送并开始讨论' })).toHaveProperty('disabled', true);
-  await user.click(screen.getByRole('button', { name: '停止讨论' }));
-  await waitFor(() => expect(requests).toEqual([{ path: '/api/workspaces/chats/room-1/stop', body: { revision: 1, roundId: 'round-1' } }]));
-});
-it('viewers read group history without write controls or target discovery', async () => {
-  const { fetchMock } = setup({ viewer: true });
-  expect(await screen.findByText('如何改进架构？')).toBeTruthy();
-  expect(screen.queryByRole('button', { name: '＋ 新建聊天室' })).toBeNull();
-  expect(screen.queryByLabelText('讨论消息')).toBeNull();
-  expect(fetchMock.mock.calls.some(([path]) => path === '/api/task-center/codex')).toBe(false);
+  await user.type(screen.getByLabelText('聊天消息'), '同事的邮箱 test@codex.com{Shift>}{Enter}{/Shift}请核对');
+  await user.click(button('发送'));
+  await waitFor(() => expect(requests[0]).toMatchObject({ path: `${path}/messages`, body: { message: '同事的邮箱 test@codex.com\n请核对', revision: 1, participantIds: [] } }));
+  await waitFor(() => expect(screen.getByLabelText('聊天消息')).toHaveProperty('value', ''));
 });
 
-async function openCreate(options: Parameters<typeof setup>[0] = {}) {
-  const result = setup({ empty: true, ...options }); const user = userEvent.setup();
-  await user.click(screen.getByRole('button', { name: '＋ 新建聊天室' }));
-  await user.type(screen.getByLabelText('聊天室名称'), '目录讨论');
-  const fields = await screen.findAllByRole('group');
-  for (let index = 0; index < fields.length; index++) await user.selectOptions(within(fields[index]).getByLabelText('执行目标'), JSON.stringify([options.local ? 'local' : 'remote', index ? 'claude' : 'codex']));
-  return { ...result, user, fields };
-}
-it('selects each remote agent directory independently and sends the confirmed grant', async () => {
-  const { requests, user, fields } = await openCreate({ pendingDirectory: true });
-  expect(within(fields[0]).getByLabelText('工作目录')).toHaveProperty('value', '/repo');
-  await user.click(within(fields[0]).getByRole('button', { name: '选择目录' }));
-  await waitFor(() => expect(within(fields[0]).getByLabelText('工作目录')).toHaveProperty('value', '/selected/repo'), { timeout: 4500 });
-  expect(within(fields[1]).getByLabelText('工作目录')).toHaveProperty('value', '/repo');
-  await user.clear(within(fields[1]).getByLabelText('工作目录'));
-  expect(screen.getByRole('button', { name: '创建聊天室' })).toHaveProperty('disabled', true);
-  await user.type(within(fields[1]).getByLabelText('工作目录'), '/repo/second');
-  await user.click(screen.getByRole('button', { name: '创建聊天室' }));
-  await waitFor(() => expect(requests.find(item => item.path === '/api/workspaces/chats')?.body.participants).toMatchObject([{ cwd: '/selected/repo', directoryRequestId: '11111111-1111-4111-8111-111111111111' }, { cwd: '/repo/second' }]));
-  expect(requests.filter(item => item.path === '/api/task-center/directory-picker')).toHaveLength(1);
-});
-it('resets a directory grant when changing targets or editing the path', async () => {
-  const { requests, user, fields } = await openCreate();
-  await user.click(within(fields[0]).getByRole('button', { name: '选择目录' }));
-  await waitFor(() => expect(within(fields[0]).getByLabelText('工作目录')).toHaveProperty('value', '/selected/repo'), { timeout: 4500 });
-  await user.selectOptions(within(fields[0]).getByLabelText('执行目标'), JSON.stringify(['remote', 'claude']));
-  expect(within(fields[0]).getByLabelText('工作目录')).toHaveProperty('value', '/repo');
-  await user.click(within(fields[1]).getByRole('button', { name: '选择目录' }));
-  await waitFor(() => expect(within(fields[1]).getByLabelText('工作目录')).toHaveProperty('value', '/selected/repo'), { timeout: 4500 });
-  await user.clear(within(fields[1]).getByLabelText('工作目录')); await user.type(within(fields[1]).getByLabelText('工作目录'), '/repo/edited');
-  await user.click(screen.getByRole('button', { name: '创建聊天室' }));
-  await waitFor(() => expect(requests.find(item => item.path === '/api/workspaces/chats')?.body.participants).toEqual([{ name: 'Agent 1', responsibility: '', deviceId: 'remote', projectId: 'claude', cwd: '/repo' }, { name: 'Agent 2', responsibility: '', deviceId: 'remote', projectId: 'claude', cwd: '/repo/edited' }]));
-});
-it.each(['cancelled', 'failed'])('keeps the previous directory when the picker is %s', async status => {
-  const { requests, user, fields } = await openCreate({ directoryStatus: status });
-  await user.click(within(fields[0]).getByRole('button', { name: '选择目录' }));
-  expect(await screen.findByText(status === 'cancelled' ? '已取消选择目录' : '设备选择失败')).toBeTruthy();
-  expect(within(fields[0]).getByLabelText('工作目录')).toHaveProperty('value', '/repo');
-  expect(requests).toHaveLength(1);
-});
-it('uses the local native picker and can restore the default directory', async () => {
-  const { user, fields } = await openCreate({ local: true });
-  await user.click(within(fields[0]).getByRole('button', { name: '选择目录' }));
-  await waitFor(() => expect(within(fields[0]).getByLabelText('工作目录')).toHaveProperty('value', '/selected/repo'), { timeout: 4500 });
-  await user.click(within(fields[0]).getByRole('button', { name: '使用默认目录' }));
-  expect(within(fields[0]).getByLabelText('工作目录')).toHaveProperty('value', '/repo');
-});
-it('cancels a pending directory selection without applying a late result to the form', async () => {
-  const { user, requests } = await openCreate({ pendingDirectory: true });
-  await user.click(within(screen.getAllByRole('group')[0]).getByRole('button', { name: '选择目录' }));
-  expect(await screen.findByText('请在目标设备选择并确认工作目录。')).toBeTruthy();
-  expect(screen.getByRole('button', { name: '创建聊天室' })).toHaveProperty('disabled', true);
-  await user.click(screen.getByRole('button', { name: '取消' }));
-  expect(screen.queryByLabelText('聊天室名称')).toBeNull();
-  await user.click(screen.getByRole('button', { name: '＋ 新建聊天室' }));
-  expect(within(screen.getAllByRole('group')[0]).getByLabelText('工作目录')).toHaveProperty('value', '/repo');
-  expect(requests).toHaveLength(1);
+it('completes a typed @, previews the actual targets, deduplicates and preserves mention order', async () => {
+  const { requests } = setup(); const user = userEvent.setup();
+  const input = await screen.findByLabelText('聊天消息');
+  await user.type(input, '@cl');
+  await user.click(button('@claude'));
+  expect(input).toHaveProperty('value', '@claude ');
+  expect(button('发送')).toHaveProperty('disabled', true);
+  await user.type(input, '@codex，@claude 请执行测试');
+  expect(screen.getByText(/将执行任务/).textContent).toContain('Claude Code · remote · /repo → Codex · remote · /repo');
+  await user.click(button('发送'));
+  await waitFor(() => expect(requests[0].body.participantIds).toEqual(['claude', 'codex']));
 });
 
-it('explains authentication in an old group execution and keeps new rounds blocked until verified', async () => {
-  const { requests } = setup({ authentication: true });
-  expect(await screen.findByText(/目标设备上的 Codex 需要认证/)).toBeTruthy();
-  expect(screen.getByLabelText('讨论消息')).toHaveProperty('disabled', true);
-  expect(screen.getByRole('button', { name: '查看执行' })).toBeTruthy();
+it('requires a fresh edit if a new participant would turn an existing draft into a task', async () => {
+  const { requests, room, client } = setup(); const user = userEvent.setup();
+  const input = await screen.findByLabelText('聊天消息');
+  await user.type(input, '@小李 我们来讨论一下');
+  room.participants.push({ ...room.participants[0], id: 'new', name: '小李' });
+  await act(async () => { await client.invalidateQueries({ queryKey: ['group-chats'] }); });
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', expect.stringContaining('核对执行目标'));
+  expect(button('发送')).toHaveProperty('disabled', true);
   expect(requests).toHaveLength(0);
 });
 
-it('identifies the engine behind a custom group participant name when authentication fails', async () => {
-  setup({ authentication: true, claudeFirst: true });
-  expect(await screen.findByText(/目标设备上的 Claude Code 需要认证/)).toBeTruthy();
-  expect(screen.getByText('Agent 1（Claude Code）', { exact: true })).toBeTruthy();
-  expect(screen.getByLabelText('讨论消息')).toHaveProperty('disabled', true);
+it('preserves failed drafts and reuses the request ID only on an explicit retry', async () => {
+  const { requests } = setup({ failure: true }); const user = userEvent.setup();
+  await user.type(await screen.findByLabelText('聊天消息'), '@codex 继续'); await user.click(button('发送'));
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', '执行提交状态待核对');
+  expect(requests).toHaveLength(1); expect(screen.getByLabelText('聊天消息')).toHaveProperty('value', '@codex 继续');
+  await user.click(button('发送'));
+  await waitFor(() => expect(requests).toHaveLength(2)); expect(requests[1]).toEqual(requests[0]);
+});
+
+it('keeps a draft after a transient refresh failure but hides cached messages when access is revoked', async () => {
+  const { fetchMock, client } = setup(); const user = userEvent.setup();
+  await user.type(await screen.findByLabelText('聊天消息'), '@codex 核对变更');
+  async function refresh(status: number) {
+    fetchMock.mockResolvedValueOnce(Response.json({ message: '无法刷新' }, { status }));
+    await act(async () => { await client.invalidateQueries({ queryKey: ['group-chats', 'team-1', roomId] }); });
+  }
+  await refresh(503);
+  expect(await screen.findByText('无法刷新')).toBeTruthy();
+  expect(screen.getByLabelText('聊天消息')).toHaveProperty('value', '@codex 核对变更');
+  await refresh(403);
+  await waitFor(() => expect(screen.queryByLabelText('聊天消息')).toBeNull());
+  expect(screen.queryByText('如何改进架构？')).toBeNull();
+});
+
+it('blocks further tasks during execution while allowing human messages and stopping by round ID', async () => {
+  const { requests } = setup({ running: true }); const user = userEvent.setup();
+  const input = await screen.findByLabelText('聊天消息');
+  await user.type(input, '@codex 新任务');
+  expect(button('发送')).toHaveProperty('disabled', true);
+  await user.clear(input); await user.type(input, '补充背景');
+  await user.click(button('发送'));
+  await waitFor(() => expect(requests[0].body.participantIds).toEqual([]));
+  await user.click(button('停止执行'));
+  await waitFor(() => expect(requests[1]).toEqual({ path: `${path}/stop`, body: { revision: 1, roundId: 'round-1' } }));
+});
+
+it('viewers read group history without write controls or target discovery', async () => {
+  const { fetchMock } = setup({ viewer: true });
+  expect(await screen.findByText('如何改进架构？')).toBeTruthy();
+  for (const name of ['新增聊天室', '添加 Agent', '发送']) expect(screen.queryByRole('button', { name })).toBeNull();
+  expect(screen.queryByLabelText('聊天消息')).toBeNull();
+  expect(fetchMock.mock.calls.some(([url]) => url === '/api/task-center/codex')).toBe(false);
+});
+
+async function openAgent(options: Parameters<typeof setup>[0] = {}) {
+  const result = setup(options); const user = userEvent.setup();
+  await user.click(await screen.findByRole('button', { name: '添加 Agent' }));
+  const target = await screen.findByLabelText('执行目标');
+  expect(screen.getByRole('option', { name: '研发设备 · DeepSeek Harness · /repo' })).toHaveProperty('value', JSON.stringify([options.local ? 'local' : 'remote', 'acp:deepseekharness']));
+  await user.selectOptions(target, JSON.stringify([options.local ? 'local' : 'remote', 'codex']));
+  return { ...result, user, target };
+}
+
+it('adds one Agent with a confirmed remote directory grant and optional responsibility', async () => {
+  const { requests, user } = await openAgent({ pendingDirectory: true });
+  expect(screen.getByLabelText('工作目录')).toHaveProperty('value', '/repo');
+  await user.click(button('选择目录'));
+  await waitFor(() => expect(screen.getByLabelText('工作目录')).toHaveProperty('value', '/selected/repo'), { timeout: 4500 });
+  await user.type(screen.getByLabelText('职责（可选）'), '检查权限');
+  await user.click(button('加入聊天室'));
+  expect(await screen.findByRole('button', { name: '@Codex' })).toBeTruthy();
+  expect(requests[1]).toMatchObject({ path: `${path}/participants`, body: { revision: 1, requestId: expect.stringMatching(/^[a-f0-9-]{36}$/), participant: {
+    name: 'Codex', deviceId: 'remote', projectId: 'codex', responsibility: '检查权限', cwd: '/selected/repo', directoryRequestId: '11111111-1111-4111-8111-111111111111'
+  } } });
+  expect(requests.filter(item => item.path === '/api/task-center/directory-picker')).toHaveLength(1);
+});
+
+it('resets directory grants when changing targets and editing paths', async () => {
+  const { requests, user, target } = await openAgent();
+  await user.click(button('选择目录'));
+  await user.selectOptions(target, JSON.stringify(['remote', 'claude']));
+  expect(screen.getByLabelText('工作目录')).toHaveProperty('value', '/repo');
+  await user.click(button('选择目录'));
+  await user.clear(screen.getByLabelText('工作目录'));
+  expect(button('加入聊天室')).toHaveProperty('disabled', true);
+  await user.type(screen.getByLabelText('工作目录'), '/repo/edited');
+  await user.click(button('加入聊天室'));
+  await waitFor(() => expect(requests[2].body.participant).toEqual({ name: 'Claude Code', responsibility: '', deviceId: 'remote', projectId: 'claude', cwd: '/repo/edited' }));
+});
+
+it.each(['cancelled', 'failed'])('keeps the previous directory when the picker is %s', async status => {
+  const { requests, user } = await openAgent({ directoryStatus: status });
+  await user.click(button('选择目录'));
+  expect(await screen.findByText(status === 'cancelled' ? '已取消选择目录' : '设备选择失败')).toBeTruthy();
+  expect(screen.getByLabelText('工作目录')).toHaveProperty('value', '/repo');
+  expect(requests).toHaveLength(1);
+});
+
+it('uses the local native picker and can restore the default directory', async () => {
+  const { user } = await openAgent({ local: true });
+  await user.click(button('选择目录'));
+  await waitFor(() => expect(screen.getByLabelText('工作目录')).toHaveProperty('value', '/selected/repo'));
+  await user.click(button('使用默认目录'));
+  expect(screen.getByLabelText('工作目录')).toHaveProperty('value', '/repo');
+});
+
+it('cancels a pending directory selection without applying a late result to a new form', async () => {
+  const { user, requests } = await openAgent({ pendingDirectory: true });
+  await user.click(button('选择目录'));
+  expect(await screen.findByText('请在目标设备选择并确认工作目录。')).toBeTruthy();
+  expect(button('加入聊天室')).toHaveProperty('disabled', true);
+  await user.click(button('取消'));
+  expect(screen.queryByLabelText('执行目标')).toBeNull();
+  await user.click(button('添加 Agent'));
+  await user.selectOptions(await screen.findByLabelText('执行目标'), JSON.stringify(['remote', 'codex']));
+  expect(screen.getByLabelText('工作目录')).toHaveProperty('value', '/repo');
+  expect(requests).toHaveLength(1);
+});
+
+it.each([['Codex', false], ['Claude Code', true]] as const)('explains %s authentication failures and blocks further tasks until verified', async (engine, claudeFirst) => {
+  const { requests } = setup({ authentication: true, claudeFirst }); const user = userEvent.setup();
+  expect(await screen.findByText(new RegExp(`目标设备上的 ${engine} 需要认证`))).toBeTruthy();
+  if (claudeFirst) expect(screen.getByText('Agent 1（Claude Code）', { exact: true })).toBeTruthy();
+  await user.type(screen.getByLabelText('聊天消息'), '@claude 请执行');
+  expect(button('发送')).toHaveProperty('disabled', true);
+  expect(button('查看执行')).toBeTruthy();
+  expect(requests).toHaveLength(0);
 });
