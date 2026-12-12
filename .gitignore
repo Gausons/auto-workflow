@@ -10,6 +10,12 @@
 !/README.md
 !/docs/
 /docs/*
+!/docs/architecture.md
+!/docs/configuration.md
+!/docs/devices.md
+!/docs/operations.md
+!/docs/tasks-and-sessions.md
+!/docs/workspaces.md
 !/docs/desktop-continuation-validation.md
 !/docs/agent-context-handoff-plan.md
 !/docs/frontend-web-technology-selection.md

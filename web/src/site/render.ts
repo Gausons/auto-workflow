@@ -23,7 +23,17 @@ export function renderSite(doc: DocPage | undefined, script: string, styles: str
   const title = doc ? `${doc.title} · AgentFlow 开放文档` : 'AgentFlow · 连接任务、设备与 AI Agent';
   const description = doc?.description || '开源的多设备 Agent 任务工作台。从 Jira 缺陷到 Agent 执行，在同一个地方管理任务、上下文和会话交接。支持 Codex、Claude Code 与自托管。';
   const canonical = `https://autoworkflow.top${doc ? '/docs' + (doc.slug ? '/' + doc.slug : '') : '/'}`;
-  const searchIndex = docs.map(page => ({ title: page.title, description: page.description, url: '/docs' + (page.slug ? '/' + page.slug : ''), text: page.sections.map(section => section.title + ' ' + section.html.replace(/<[^>]*>/g, ' ')).join(' ') }));
+  const searchIndex = doc ? docs.map(page => ({
+    title: page.title,
+    description: page.description,
+    url: '/docs' + (page.slug ? '/' + page.slug : ''),
+    sections: page.sections.map(({ id, title, html }) => ({
+      id, title,
+      text: html.replace(/<div class="code-label">.*?<\/div>/g, '').replace(/<[^>]*>/g, ' ')
+        .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')
+        .replace(/\s+/g, ' ').trim()
+    }))
+  })) : [];
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><meta name="description" content="${escapeHtml(description)}"><link rel="canonical" href="${canonical}"><meta property="og:type" content="website"><meta property="og:title" content="${escapeHtml(title)}"><meta property="og:description" content="${escapeHtml(description)}"><meta property="og:url" content="${canonical}"><meta name="theme-color" content="#f8f9fc">${styles.map(style => `<link rel="stylesheet" href="/${style}">`).join('')}</head><body class="af-site">${doc ? documentPage(doc) : home()}<script id="search-index" type="application/json">${JSON.stringify(searchIndex).replace(/</g, '\\u003c')}</script><script type="module" src="/${script}"></script></body></html>`;
 }
 export { docs };

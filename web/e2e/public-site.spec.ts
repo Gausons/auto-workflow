@@ -24,6 +24,7 @@ test('documentation full text search supports results, empty state and keyboard 
   await expect(search).toBeFocused();
   await search.fill('PGPASSWORD');
   await expect(page.locator('#search-results')).toContainText('自托管部署');
+  await expect(page.locator('#search-results').getByRole('link', { name: /自托管部署/ })).toHaveAttribute('href', /^\/docs\/self-hosting#[a-z-]+$/);
   await page.locator('#search-results').getByRole('link', { name: /自托管部署/ }).click();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('自托管部署');
   await search.fill('<img src=x onerror=alert(1)>');
@@ -31,6 +32,24 @@ test('documentation full text search supports results, empty state and keyboard 
   await expect(page.locator('#search-results img')).toHaveCount(0);
   await page.keyboard.press('Escape');
   await expect(page.locator('#search-results')).toBeHidden();
+});
+
+test('documentation deep links stay public even when anchors match old workbench routes', async ({ page }) => {
+  for (const path of ['/docs/workspaces#devices', '/docs/sessions#history', '/docs/jira#assignment', '/docs/quickstart#account']) {
+    await page.goto(path);
+    await expect(page.locator('section:target h2')).toBeInViewport();
+    await expect(page).toHaveURL(path);
+  }
+});
+
+test('search on the current page opens the matching section and dismisses results', async ({ page }) => {
+  await page.goto('/docs/devices');
+  await page.getByRole('searchbox', { name: '搜索文档' }).fill('WORKBENCH_DEVICE_DIR');
+  const results = page.locator('#search-results');
+  await results.getByRole('link', { name: /^设备与 Agent/ }).click();
+  await expect(page).toHaveURL(/\/docs\/devices#config$/);
+  await expect(page.locator('section:target')).toContainText('WORKBENCH_DEVICE_DIR');
+  await expect(results).toBeHidden();
 });
 
 test('code copying and persisted theme work', async ({ page, context }) => {
@@ -48,10 +67,11 @@ test('code copying and persisted theme work', async ({ page, context }) => {
 test('public pages fit desktop and phone, with usable mobile document navigation', async ({ page }, testInfo) => {
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 900 });
-    for (const route of ['/', '/docs', '/docs/workspaces', '/docs/api', '/docs/self-hosting']) {
+    for (const route of ['/', '/docs', '/docs/quickstart', '/docs/workspaces', '/docs/api', '/docs/self-hosting']) {
       await page.goto(route);
       await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth), `${route} at ${width}`).toBe(width);
+      if (route === '/docs') await page.screenshot({ path: testInfo.outputPath(`guides-${width}.png`) });
       if (route === '/' || route === '/docs/api') await page.screenshot({ path: testInfo.outputPath(`public-${route === '/' ? 'home' : 'docs'}-${width}.png`), fullPage: true });
     }
     if (width === 390) {

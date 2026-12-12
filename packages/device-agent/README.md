@@ -6,6 +6,8 @@
 
 ## 安装与启动
 
+接入前先确认[历史同步范围](#历史同步范围)和目标空间。连接器默认允许远程执行并同步历史正文与图片。
+
 推荐在工作台“设备与 Agent → 连接设备”点击“生成并复制部署命令”，在开发机终端粘贴运行。页面默认生成 macOS 常驻命令，使用 Node.js 自带的 `npm` 将连接器安装到用户目录。Linux、Windows PowerShell 或临时接入可选择“普通后台”，使用 Node.js 自带的 `npx`。两种模式均兑换一次性临时令牌，Google 登录账号也适用。
 
 macOS 直接连接内网 HTTPS 工作台时，如果 Node.js 无法建立证书信任链，连接器会用钥匙串验证该连接的证书、有效期和访问地址。只要工作台 CA 已受钥匙串信任，普通后台和 macOS 常驻都可以直接运行页面命令，无需手动导出证书。此校验也用于 HTTPS API 和安全 WebSocket 重连，以及停止常驻服务时撤销授权。显式启用 Node.js 环境代理时，连接器沿用 Node.js 的代理和 CA 设置。
@@ -14,7 +16,8 @@ macOS 直接连接内网 HTTPS 工作台时，如果 Node.js 无法建立证书�
 
 ```bash
 npx --yes agent-workbench-connector@latest --status
-npx --yes agent-workbench-connector@latest --stop <连接标识>
+# 需要停止时，将下方占位符替换为 --status 显示的连接标识
+npx --yes agent-workbench-connector@latest --stop '<连接标识>'
 ```
 
 日志和本机控制信息位于 `~/.workflow-data/connectors/`，仅当前用户可读；控制信息不包含工作台登录凭据或设备会话令牌。停止会取消同步、关闭连接并保留待核对的执行状态，不会自动重发 Agent 指令。重复连接同一设备会明确失败；先正常停止旧连接器，再生成新的部署命令。旧版前台进程仍需 Ctrl+C 退出。普通后台进程在退出系统登录、进程崩溃或电脑重启后需要重新接入。普通设备会话在 24 小时后过期。
@@ -67,13 +70,19 @@ npm install --global --prefix "$HOME/.workflow-data/connector-install" --registr
 
 包名与命令名统一为 `agent-workbench-connector`。为兼容已有安装，默认配置目录仍保留 `~/.bugflow/agent.env`，设备状态目录也不变；无需迁移凭据或重建设备。若安装过旧命令，先停止旧进程，再使用新命令启动，避免两个连接器同时工作。
 
-默认工作目录是当前用户主目录，可通过 `CODEX_WORKSPACE_DIR` 设置代码仓库。默认设备状态位于 `~/.workflow-data/devices/<连接标识>/`，按工作台地址、租户和账号隔离，从不同目录启动仍使用同一设备身份。安装目录不保存密码、会话或执行日志，升级 npm 包不会清除设备状态。
+默认工作目录是当前用户主目录，可通过 `CODEX_WORKSPACE_DIR` 设置代码仓库。默认设备状态位于 `~/.workflow-data/devices/` 下的独立目录，按工作台地址、租户和账号隔离，从不同目录启动仍使用同一设备身份。安装目录不保存密码、会话或执行日志，升级 npm 包不会清除设备状态。
 
 从源码版连接器迁移时，先正常停止旧进程，在配置中将 `WORKBENCH_DEVICE_DIR` 设置为旧状态目录的**绝对路径**，再启动新命令。保留该目录才能继续核对旧执行，不要同时运行两个连接器处理同一设备。显式相对状态目录仍相对于启动目录解析。
 
 其他配置沿用源码版：`WORKBENCH_DEVICE_NAME` 设置设备名，`WORKBENCH_SYNC_EXCERPTS=false` 关闭摘要、逐条历史记录和图片预览同步，`ACP_*`、`CODEX_EXECUTABLE` 和 `IDE_HISTORY_*` 配置本机 Agent 及历史来源。连接器只负责连接和调度，不包含 Codex / Claude 可执行程序，也不复制用户业务仓库。
 
-历史正文预览保留最近 30 条消息的角色、工具记录和轮次信息，每个会话最多 23,000 字符。新增或发生变化的会话会单独同步图片，不受 30 条窗口限制；在历史页“会话图片”中点击查看或下载原图。支持嵌入的 PNG、JPEG、GIF、WebP，单张最多 12 MiB、每个会话最多 50 MiB 或 1000 张，不缩放、不读取远程地址或任意本地路径。上传失败时保留待同步状态，重试只补传缺失图片。先更新工作台，再更新并重启连接器；图片功能不重置旧增量索引，也不全量回填旧会话。更早的文字记录仍在来源设备查看；关闭正文同步也会清除服务端已同步图片。
+### 历史同步范围
+
+默认扫描所有工作区。若只想同步一个仓库，请在启动前同时设置 `CODEX_WORKSPACE_DIR` 为仓库绝对路径、`IDE_HISTORY_SCOPE=workspace`。直接接入团队空间时，已同步的历史对该空间成员可见。
+
+- 当前版本按变化同步结构化正文，包含用户与助手消息、工具记录和轮次信息。源文件读取上限为 64 MiB、10,000 条记录，单份同步正文的 JSON 上限为 64 MiB。历史详情可以向前翻页。最近 30 条、合计 23,000 字符的预览限制适用于旧版格式。
+- 新增或发生变化的会话会单独同步嵌入的 PNG、JPEG、GIF、WebP 原图，单张最多 12 MiB，每个会话最多 50 MiB、1,000 张。不会读取远程地址或任意本地路径。上传失败时保留待同步状态，重试只补传缺失图片。
+- 设为 `WORKBENCH_SYNC_EXCERPTS=false` 后，下一次同步会清除相应的服务端历史正文和图片预览。会话标题、工作目录等元数据仍会同步。更多细节见[设备与 Agent](https://autoworkflow.top/docs/devices#config)。
 
 ## 维护者打包
 
@@ -81,4 +90,4 @@ npm install --global --prefix "$HOME/.workflow-data/connector-install" --registr
 
 在工作台仓库运行 `pnpm agent:pack`，生成 `dist/device-agent/agent-workbench-connector-<版本>.tgz`。包内只包含编译后的连接器、说明、许可证和包元数据；上下文工作区代码已打包，无 `workspace:*` 运行时依赖，ACP SDK 和 Undici 由包管理器安装。源码改动后必须重新打包。
 
-CI / CD 在 `agent-vX.Y.Z` 标签推送后执行完整检查，再发布同一次构建的 tgz。标签版本必须与本包版本一致，提交必须已合入 main；PR 和普通 main 提交只打包不发布。发布使用独立的 GitHub `npm` Environment 和 npm Trusted Publisher（`Gausons/auto-workflow`、`ci-cd.yml`、Environment `npm`），首次发布也可配置临时 `NPM_TOKEN` Secret。具体初始化步骤见仓库 README 的“连接器 npm 发布”。本机 npm 登录状态不会传递给 CI；包版本一旦发布不能覆盖。安装或构建本身不会自动发布，也不会要求用户在安装机器上构建。
+CI / CD 在 `agent-vX.Y.Z` 标签推送后执行完整检查，再发布同一次构建的 tgz。标签版本必须与本包版本一致，提交必须已合入 main；PR 和普通 main 提交只打包不发布。发布使用独立的 GitHub `npm` Environment 和 npm Trusted Publisher（`Gausons/auto-workflow`、`ci-cd.yml`、Environment `npm`），首次发布也可配置临时 `NPM_TOKEN` Secret。具体初始化步骤见[连接器 npm 发布](https://github.com/Gausons/auto-workflow/blob/main/docs/operations.md#连接器-npm-发布)。本机 npm 登录状态不会传递给 CI；包版本一旦发布不能覆盖。安装或构建本身不会自动发布，也不会要求用户在安装机器上构建。
