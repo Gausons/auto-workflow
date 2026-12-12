@@ -15,6 +15,7 @@ export const stopConnectorCommand = (id: string) => `${connectorControlCommand} 
 export const stopConnectorInstructions = (id: string) => `请先运行下面的命令停止旧连接。\n${stopConnectorCommand(id)}`;
 export const connectorDirectory = (root: string) => path.join(root, '.workflow-data', 'connectors');
 export const connectorId = (stateDir: string) => createHash('sha256').update(stateDir).digest('hex').slice(0, 24);
+export const connectorPort = (id: string) => 20000 + Number.parseInt(id.slice(0, 8), 16) % 40000;
 export function serviceProfilePath(root: string, id: string) {
   if (!/^[a-f0-9]{24}$/.test(id)) throw new Error('连接标识无效，请先运行 --status');
   return path.join(connectorDirectory(root), `${id}.service.json`);
@@ -91,7 +92,7 @@ export async function openConnectorControl(options: {
 }) {
   const id = connectorId(options.stateDir);
   // The OS owns the lease: it is released even after a crash, and no stored PID is ever killed.
-  const port = 20000 + Number.parseInt(id.slice(0, 8), 16) % 40000;
+  const port = connectorPort(id);
   const record: ControlRecord = { id, pid: process.pid, port, ...options.identity, stateDir: options.stateDir,
     logFile: options.logFile, status: 'starting', secret: randomBytes(32).toString('base64url') };
   const publicStatus = (): ConnectorStatus => { const { secret: _secret, ...status } = record; return status; };

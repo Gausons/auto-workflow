@@ -1,16 +1,19 @@
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, realpath, readdir, rm } from 'node:fs/promises';
+import { lstat, mkdir, open, realpath, readdir, rename, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { deviceDeploymentOrigin } from '../../../shared/deviceDeployment.js';
 import { deviceFetch } from '../../../src/deviceTransport.js';
 import { resolveDeviceStateDirectory } from '../../../src/deviceConnector.js';
-import { bindDeviceConnection } from '../../../src/deviceConnectionIdentity.js';
+import { bindDeviceConnection, verifyDeviceConnection } from '../../../src/deviceConnectionIdentity.js';
 import { runManagedConnector } from './background.js';
-import { connectorDirectory, connectorId, listConnectors, serviceProfilePath, stopConnectorInstructions } from './control.js';
+import { connectorDirectory, connectorId, connectorPort, listConnectors, serviceProfilePath, stopConnectorInstructions } from './control.js';
 
 type Launchctl = (args: string[]) => Promise<void>;
 type Authorization = { origin: string; token: string; tenantId: string; userId: string };
@@ -28,25 +31,44 @@ const label = (id: string) => `top.autoworkflow.connector.${id}`;
 const domain = () => `gui/${process.getuid?.()}`;
 const plistPath = (root: string, id: string) => path.join(root, 'Library', 'LaunchAgents', label(id) + '.plist');
 const serviceLog = (root: string, id: string) => path.join(connectorDirectory(root), id + '.service.log');
+const maxServiceFileBytes = 65_536;
 const errorCode = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
 const reconnectInstructions = (id: string) => `${stopConnectorInstructions(id)}\n然后在「设备与 Agent → 连接设备」重新生成部署命令并运行。`;
+
+async function acquireLease(port: number) {
+  const lease = createServer(socket => socket.destroy());
+  lease.listen({ host: '127.0.0.1', port, exclusive: true });
+  await once(lease, 'listening');
+  return () => new Promise<void>(resolve => lease.close(() => resolve()));
+}
 
 // Serialize installation and removal separately from the running worker's
 // control lease. The OS releases this lease even if the CLI crashes.
 async function withServiceMutation<T>(id: string, action: () => Promise<T>) {
   const port = 61_000 + Number.parseInt(id.slice(0, 8), 16) % 4000;
-  const lease = createServer(socket => socket.destroy());
-  try {
-    await new Promise<void>((resolve, reject) => {
-      lease.once('error', reject);
-      lease.listen({ host: '127.0.0.1', port, exclusive: true }, resolve);
-    });
-  } catch (error) {
+  const release = await acquireLease(port).catch(error => {
     if (errorCode(error) === 'EADDRINUSE') throw new Error('常驻配置正在修改或管理端口被占用，请稍后重试');
     throw error;
-  }
+  });
   try { return await action(); }
-  finally { await new Promise<void>(resolve => lease.close(() => resolve())); }
+  finally { await release(); }
+}
+
+// bootout can return before the worker finishes writing its execution journal.
+// An unresponsive control socket alone is not proof that the worker has exited.
+async function waitForWorkerExit(id: string) {
+  const deadline = Date.now() + 90_000;
+  for (;;) {
+    try {
+      const release = await acquireLease(connectorPort(id));
+      await release();
+      return;
+    } catch (error) {
+      if (errorCode(error) !== 'EADDRINUSE') throw error;
+      if (Date.now() >= deadline) throw new Error('旧连接器的控制端口仍被占用，未启动新连接。请用 --status 核对状态后重新接入');
+      await delay(100);
+    }
+  }
 }
 
 const serviceSettings = [
@@ -102,28 +124,95 @@ export async function checkServiceInstall(entry: string) {
   catch { throw new Error('无法访问 macOS 登录会话，请登录桌面后运行常驻接入命令'); }
 }
 
-async function readProfile(root: string, id: string): Promise<ServiceProfile | undefined> {
-  const file = await open(serviceProfilePath(root, id), constants.O_RDONLY | constants.O_NOFOLLOW).catch(error => {
+async function readServiceFile(filename: string) {
+  const file = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW).catch(error => {
     if (errorCode(error) !== 'ENOENT') throw error;
   });
   if (!file) return;
   try {
     const metadata = await file.stat();
-    if (!metadata.isFile() || (metadata.mode & 0o077) !== 0 || metadata.uid !== process.getuid?.() || metadata.size > 65_536) {
-      throw new Error('常驻凭据文件权限或格式无效');
+    if (!metadata.isFile() || (metadata.mode & 0o077) !== 0 || metadata.uid !== process.getuid?.() || metadata.size > maxServiceFileBytes) {
+      throw new Error('常驻配置文件权限或格式无效');
     }
-    let value: unknown;
-    try { value = JSON.parse(await file.readFile('utf8')); }
-    catch { throw new Error('常驻凭据文件无效，请重新接入'); }
-    if (!value || typeof value !== 'object' || !('origin' in value) || typeof value.origin !== 'string' ||
-        !('token' in value) || typeof value.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(value.token) ||
-        !('stateDir' in value) || typeof value.stateDir !== 'string' || !path.isAbsolute(value.stateDir) ||
-        connectorId(value.stateDir) !== id || !('environment' in value) || !value.environment || typeof value.environment !== 'object') {
-      throw new Error('常驻凭据文件无效，请重新接入');
-    }
-    return { origin: deviceDeploymentOrigin(value.origin), token: value.token, stateDir: value.stateDir,
-      environment: serviceEnvironment(value.environment as NodeJS.ProcessEnv) };
+    return await file.readFile('utf8');
   } finally { await file.close(); }
+}
+
+async function readProfile(root: string, id: string): Promise<ServiceProfile | undefined> {
+  const contents = await readServiceFile(serviceProfilePath(root, id));
+  if (contents === undefined) return;
+  let value: unknown;
+  try { value = JSON.parse(contents); }
+  catch { throw new Error('常驻凭据文件无效，请重新接入'); }
+  if (!value || typeof value !== 'object' || !('origin' in value) || typeof value.origin !== 'string' ||
+      !('token' in value) || typeof value.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(value.token) ||
+      !('stateDir' in value) || typeof value.stateDir !== 'string' || !path.isAbsolute(value.stateDir) ||
+      connectorId(value.stateDir) !== id || !('environment' in value) || !value.environment || typeof value.environment !== 'object') {
+    throw new Error('常驻凭据文件无效，请重新接入');
+  }
+  return { origin: deviceDeploymentOrigin(value.origin), token: value.token, stateDir: value.stateDir,
+    environment: serviceEnvironment(value.environment as NodeJS.ProcessEnv) };
+}
+
+// Keep the profile visible throughout replacement: ordinary connectors use its
+// presence to avoid taking over a service's device directory.
+async function writeServiceFile(filename: string, contents: string, replace: boolean) {
+  const target = replace ? `${filename}.${randomUUID()}.pending` : filename;
+  const file = await open(target, 'wx', 0o600);
+  try {
+    try { await file.writeFile(contents); }
+    finally { await file.close(); }
+    if (replace) await rename(target, filename);
+  } catch (error) {
+    await rm(target, { force: true });
+    throw error;
+  }
+}
+
+async function unloadService(id: string, control: Launchctl) {
+  const target = `${domain()}/${label(id)}`;
+  try { await control(['print', target]); }
+  catch (error) {
+    if (errorCode(error) === 113) return false;
+    throw new Error('无法检查 macOS 常驻连接器状态，请登录桌面后重试');
+  }
+  try { await control(['bootout', target]); }
+  catch { throw new Error('macOS 无法停止常驻连接器，请稍后重试'); }
+  return true;
+}
+
+async function registerService(root: string, id: string, entry: string, profile: ServiceProfile, previous: ServiceProfile | undefined, control: Launchctl) {
+  const plist = plistPath(root, id);
+  const files = [
+    { filename: serviceProfilePath(root, id), contents: JSON.stringify(profile), original: previous && JSON.stringify(previous) },
+    { filename: plist, contents: launchAgent(root, id, entry), original: previous ? await readServiceFile(plist) : undefined }
+  ];
+  if (files.some(file => Buffer.byteLength(file.contents) > maxServiceFileBytes)) {
+    throw new Error('常驻配置过大，请检查 PATH 和设备环境变量后重新接入');
+  }
+  const wasLoaded = previous && await unloadService(id, control);
+  if (previous) await waitForWorkerExit(id);
+  const written: typeof files = [];
+  try {
+    for (const file of files) {
+      await writeServiceFile(file.filename, file.contents, file.original !== undefined);
+      written.push(file);
+    }
+    try { await control(['bootstrap', domain(), plist]); }
+    catch { throw new Error('macOS 无法加载常驻连接器，请检查登录会话和系统登录项设置'); }
+  } catch (error) {
+    try {
+      for (const { filename, original } of written) {
+        if (original === undefined) await rm(filename, { force: true });
+        else await writeServiceFile(filename, original, true);
+      }
+      if (wasLoaded) await control(['bootstrap', domain(), plist]);
+    } catch (recoveryError) {
+      throw new Error('常驻接入失败，未能恢复原配置，请用 --status 核对状态后重新接入', { cause: recoveryError });
+    }
+    if (wasLoaded) throw new Error('macOS 无法加载新的常驻连接器，已重新加载原配置，请用 --status 核对状态', { cause: error });
+    throw error;
+  }
 }
 
 async function revokeAuthorization({ origin, token }: Pick<Authorization, 'origin' | 'token'>) {
@@ -143,40 +232,31 @@ export async function installDeviceService({ root, entry, authorization, environ
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const stateDir = await realpath(directory);
     const { origin, tenantId, userId, token } = authorization;
-    await bindDeviceConnection(stateDir, { origin, tenantId, userId });
     const id = connectorId(stateDir);
     return await withServiceMutation(id, async () => {
-      const active = (await listConnectors(root)).find(item => item.id === id && item.status !== 'stopped');
-      if (active) throw new Error(`该连接器已在运行。${reconnectInstructions(id)}`);
-      const profileFile = serviceProfilePath(root, id);
-      const plist = plistPath(root, id);
-      await mkdir(connectorDirectory(root), { recursive: true, mode: 0o700 });
-      await mkdir(path.dirname(plist), { recursive: true, mode: 0o700 });
-      const file = await open(profileFile, 'wx', 0o600).catch(error => {
-        if (errorCode(error) === 'EEXIST') throw new Error(`该设备已配置常驻连接。${reconnectInstructions(id)}`);
-        throw error;
+      const logFile = serviceLog(root, id);
+      const previous = await readProfile(root, id).catch(error => {
+        throw new Error(`无法验证旧常驻凭据。${reconnectInstructions(id)}`, { cause: error });
       });
-      let wrotePlist = false;
-      try {
-        const profile: ServiceProfile = { origin, token, stateDir, environment: serviceEnvironment(environment) };
-        try { await file.writeFile(JSON.stringify(profile)); }
-        finally { await file.close(); }
-        const logFile = serviceLog(root, id);
-        const log = await open(logFile, constants.O_NOFOLLOW | constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY, 0o600);
-        try { await log.chmod(0o600); }
-        finally { await log.close(); }
-        const registration = await open(plist, 'wx', 0o600);
-        wrotePlist = true;
-        try { await registration.writeFile(launchAgent(root, id, entry)); }
-        finally { await registration.close(); }
-        try { await control(['bootstrap', domain(), plist]); }
-        catch { throw new Error('macOS 无法加载常驻连接器，请检查登录会话和系统登录项设置'); }
-        return { id, logFile };
-      } catch (error) {
-        if (wrotePlist) await rm(plist, { force: true });
-        await rm(profileFile, { force: true });
-        throw error;
+      if (previous) {
+        // Never create a new binding to justify stopping an existing service.
+        await verifyDeviceConnection(stateDir, { origin, tenantId, userId });
+        if (previous.origin !== origin || previous.stateDir !== stateDir) throw new Error('旧常驻连接属于其他工作台或设备，未替换');
+      } else {
+        await bindDeviceConnection(stateDir, { origin, tenantId, userId });
+        const active = (await listConnectors(root)).find(item => item.id === id && item.status !== 'stopped');
+        if (active) throw new Error(`该连接器已在运行。${reconnectInstructions(id)}`);
       }
+      await mkdir(connectorDirectory(root), { recursive: true, mode: 0o700 });
+      await mkdir(path.dirname(plistPath(root, id)), { recursive: true, mode: 0o700 });
+      const log = await open(logFile, constants.O_NOFOLLOW | constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY, 0o600);
+      try { await log.chmod(0o600); }
+      finally { await log.close(); }
+
+      const profile: ServiceProfile = { origin, token, stateDir, environment: serviceEnvironment(environment) };
+      await registerService(root, id, entry, profile, previous, control);
+      const previousRevoked = previous && previous.token !== token ? await revokeAuthorization(previous) : undefined;
+      return { id, logFile, previousRevoked };
     });
   } catch (error) {
     if (!(await revokeAuthorization(authorization))) {
@@ -207,17 +287,7 @@ export async function stopDeviceService(root: string, id: string, control: Launc
     if (!(await exists())) return;
     // A damaged local credential still needs to be removable.
     const profile = await readProfile(root, id).catch(() => undefined);
-    const target = `${domain()}/${label(id)}`;
-    let loaded = true;
-    try { await control(['print', target]); }
-    catch (error) {
-      if (errorCode(error) !== 113) throw new Error('无法检查 macOS 常驻连接器状态，请登录桌面后重试');
-      loaded = false;
-    }
-    if (loaded) {
-      try { await control(['bootout', target]); }
-      catch { throw new Error('macOS 无法停止常驻连接器，请稍后重试'); }
-    }
+    await unloadService(id, control);
     await rm(plistPath(root, id), { force: true });
     await rm(filename, { force: true });
     return { revoked: profile ? await revokeAuthorization(profile) : false };
@@ -236,7 +306,7 @@ export async function runServiceConnector(id: string) {
   try { await runManagedConnector(environment, { serviceId: id, logFile: serviceLog(root, id) }); }
   catch (error) {
     if (error instanceof Error && 'status' in error && [401, 403].includes(Number(error.status))) {
-      console.error(`常驻设备授权已失效。${reconnectInstructions(id)}`);
+      console.error('常驻设备授权已失效。请在「设备与 Agent → 连接设备」重新生成 macOS 常驻部署命令并运行。');
       return;
     }
     if (error instanceof Error && error.name === 'AbortError') return;

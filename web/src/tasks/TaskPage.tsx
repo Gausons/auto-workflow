@@ -27,6 +27,20 @@ function Icon({ name }: { name: 'search' | 'refresh' | 'plus' | 'back' | 'arrow'
   return <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;
 }
 
+function EmptyTaskArt() {
+  return <svg className={styles.emptyArt} viewBox="0 0 148 110" fill="none" aria-hidden="true">
+    <circle cx="74" cy="55" r="53" fill="var(--bg)" />
+    <g strokeLinecap="round" strokeLinejoin="round">
+      <rect x="36" y="19" width="72" height="70" rx="10" transform="rotate(-12 72 54)" fill="var(--accent-soft)" stroke="currentColor" strokeOpacity=".25" />
+      <rect x="41" y="21" width="72" height="70" rx="10" fill="var(--surface)" stroke="currentColor" strokeOpacity=".45" />
+      <path d="M55 37h22" stroke="currentColor" strokeWidth="4" />
+      <path d="M55 51h43M55 63h34M55 75h18" stroke="var(--line)" strokeWidth="4" />
+      <circle cx="106" cy="83" r="17" fill="currentColor" stroke="var(--surface)" strokeWidth="3" />
+      <path d="M106 77v12m-6-6h12" stroke="var(--surface)" strokeWidth="2" />
+    </g>
+  </svg>;
+}
+
 const handoffLabels: Record<string, string> = { pending: '待接收', received: '已接收 · 待执行', started: '已开始执行', cancelled: '已取消', failed: '失败' };
 const executionLabels: Record<string, string> = { blocked: '会话被占用 · 未发送', queued: '等待执行', launching: '正在创建会话', running: 'Agent 执行中', waiting: '等待你处理', completed: '本轮已完成', interrupted: '已停止', failed: '执行失败', unknown: '结果待核对' };
 const modeLabels: Record<string, string> = { continue: '接着做', branch: '另开分支', reference: '引用信息' };
@@ -170,7 +184,12 @@ export function TaskPage() {
       </aside>
       <section className={styles.detail} aria-label="任务详情">
         <button className={styles.back} type="button" onClick={() => { setMobileDetail(false); requestAnimationFrame(() => list.current?.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus()); }}><Icon name="back" />返回任务列表</button>
-        {!task ? <div className={styles.empty}><span className={styles.emptyMark}><Icon name={data.tasks.length ? 'search' : 'plus'} /></span><h2>{data.tasks.length ? '没有匹配的任务' : '从一件事开始'}</h2><p>{data.tasks.length ? '试试其他关键词，或清除筛选查看全部任务。' : '描述你的目标，让 Agent 帮你推进工作。'}</p>{data.tasks.length ? <button className="button secondary" type="button" onClick={() => { setSearch(''); setFilter('all'); }}>查看全部任务</button> : canEdit && <a className="button primary" href="#new-task">创建第一个任务</a>}</div> : <>
+        {!task ? <div className={styles.empty}>
+          {data.tasks.length ? <span className={styles.emptyMark}><Icon name="search" /></span> : <EmptyTaskArt />}
+          <h2>{data.tasks.length ? '没有匹配的任务' : '从一件事开始'}</h2>
+          <p>{data.tasks.length ? '试试其他关键词，或清除筛选查看全部任务。' : '描述你的目标，让 Agent 帮你推进工作。'}</p>
+          {data.tasks.length ? <button className="button secondary" type="button" onClick={() => { setSearch(''); setFilter('all'); }}>查看全部任务</button> : canEdit && <a className="button primary" href="#new-task">创建第一个任务</a>}
+        </div> : <>
           <header className={styles.detailHead}><div className={styles.detailTitle}><div className={styles.status} data-status={task.status}><i className={styles.dot} data-status={task.status} aria-hidden="true" />{labels[task.status] || task.status}</div><h2 ref={detailHeading} tabIndex={-1} title={task.title}>{task.title}</h2><p>{task.sessionIds.length} 段会话<span>·</span>更新于 {time(new Date(taskActivity(task, data)).toISOString())}</p></div>{canEdit && <div className={styles.detailActions}><button className="button secondary" type="button" onClick={() => open({ kind: 'edit' })}>编辑任务</button>{!task.collaborationId && <button className="button secondary" type="button" onClick={() => open({ kind: 'handoff' })}>转交 / 分支</button>}</div>}</header>
           <div ref={detailScroll} className={styles.detailScroll}><div className={styles.reading}>
             <details className={styles.context} key={`context:${task.id}`} open={timeline.length === 0}><summary>任务上下文<span>查看目标与约束</span></summary><SafeMarkdown content={taskContent(task)} className="tc-task-content" /></details>

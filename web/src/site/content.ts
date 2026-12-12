@@ -132,7 +132,9 @@ export const docs: DocPage[] = [
       code('npx --yes agent-workbench-connector@latest --status') +
       '<p>要停止连接，将下方命令中的连接标识替换为实际值。停止常驻连接还会移除登录启动项。删除网页中的设备卡片只会隐藏它，连接、任务和历史会话仍保留。</p>' +
       code('npx --yes agent-workbench-connector@latest --stop "连接标识"') +
-      '<ul><li><strong>短暂断线</strong>　地址和授权仍有效时，运行中的连接器会自动重连并补报状态，不会重复发送 Agent 指令。进程退出或授权过期时，重新生成命令。普通后台模式可追加 <code>--foreground</code> 查看前台输出。</li><li><strong>升级或迁移</strong>　先更新工作台，确认没有执行需要处理，再停止旧连接器，升级并重新接入。独立包默认在 <code>~/.workflow-data/devices/</code> 下按服务、空间和账号保存状态。保留原状态目录，避免两个进程同时处理同一设备。</li></ul>' }
+      '<ul><li><strong>短暂断线</strong>　地址和授权仍有效时，运行中的连接器会自动重连并补报状态，不会重复发送 Agent 指令。进程退出或授权过期时，重新生成命令。普通后台模式可追加 <code>--foreground</code> 查看前台输出。</li>' +
+      '<li><strong>重新部署 macOS 常驻连接</strong>　确认没有任务正在执行，再生成并运行新的常驻命令。工作台地址、空间、账号和状态目录都相同时，连接器会自动停用旧常驻连接，使用新授权和本次终端设置，保留设备标识和执行记录。</li>' +
+      '<li><strong>升级或迁移</strong>　先更新工作台。切换模式、迁移设备或重启普通后台时，请先手动停止旧连接。独立包默认在 <code>~/.workflow-data/devices/</code> 下按服务、空间和账号保存状态。保留原状态目录，避免两个进程同时处理同一设备。</li></ul>' }
   ] },
   { slug: 'jira', group: '使用指南', title: 'Jira 与智能分配', description: '按 JQL 同步 Jira Cloud 问题，从缺陷生成任务。需要分配经办人时，再配置候选人和模型。', sections: [
     { id: 'credentials', title: '为当前空间配置 Jira', html: '<p>Jira 地址、JQL 和凭据由工作台部署者在服务端环境文件中配置。“设置 → 对接配置”显示配置状态，可用于管理同步和智能分配。</p>' +
@@ -316,7 +318,7 @@ export const docs: DocPage[] = [
       code('npx --yes agent-workbench-connector@latest --status') +
       table(['现象', '下一步'], [
         ['没有设备卡片', '核对工作台地址和当前空间，再检查“已删除的卡片”。服务器设置 LOCAL_EXECUTION_ENABLED=false 时隐藏本机卡片，需接入开发机。'],
-        ['连接器已停止或授权失效', '核对成员的执行权限。确认旧连接已停止后，在“设备与 Agent → 连接设备”重新生成命令。一次性令牌最长有效 10 分钟，普通后台设备会话有效 24 小时。'],
+        ['连接器已停止或授权失效', '核对成员的执行权限，在“设备与 Agent → 连接设备”重新生成命令。macOS 常驻模式会自动停用同一设备的旧常驻连接。普通后台需先停止旧连接。一次性令牌最长有效 10 分钟，普通后台设备会话有效 24 小时。'],
         ['运行中但显示离线', '从开发机访问工作台的 /api/health。若使用代理，检查域名、证书信任链和 /api/realtime 的 WebSocket 升级。服务重启后，授权有效的连接器会自动重连。'],
         ['显示“仅同步”或没有执行项目', '检查是否设置了 WORKBENCH_EXECUTE_CODEX=false。用运行连接器的系统账号检查 Agent 登录状态、可执行文件路径和项目目录。']
       ]) + '<p>参见<a href="/docs/devices">设备与 Agent</a>和<a href="/docs/self-hosting#https">反向代理配置</a>。</p>' },

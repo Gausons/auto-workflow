@@ -29,6 +29,7 @@ async function main() {
                     默认后台运行，上线后释放终端；不保存设备会话令牌
   --foreground      一键连接时保持前台运行，Ctrl+C 退出
   --service         macOS 常驻连接，登录系统后自动启动并续期设备授权
+                    重新部署会自动停用同一设备的旧常驻连接
   --status          查看本机连接器状态、连接标识及日志路径
   --stop <连接标识>  正常停止指定连接器，不终止其他连接
   --env-file <文件>  加载连接配置，已有环境变量优先
@@ -89,6 +90,10 @@ async function main() {
       await checkServiceInstall(entry);
       const authorization = await renewableDeployment(values.connect);
       const service = await installDeviceService({ root: homedir(), entry, authorization, environment: process.env });
+      if (service.previousRevoked !== undefined) {
+        console.log('已自动停用旧常驻连接，保留原设备标识和执行记录。');
+        if (!service.previousRevoked) console.warn('服务端未确认撤销旧设备授权，请检查网络及账号状态。新常驻连接已配置。');
+      }
       console.log(`已启用 macOS 常驻连接，正在接入 ${deployment.url}。\n连接标识：${service.id}\n日志：${service.logFile}`);
       console.log(`查看状态：${connectorControlCommand} --status\n停止并移除：${stopConnectorCommand(service.id)}`);
       return;

@@ -47,8 +47,8 @@ export function DeviceConnectionGuide({ username = '' }: { username?: string }) 
       </select>
     </label>
     <p className="tc-meta">{mode === 'service'
-      ? '需 Node.js 22.16+（含 npm）和已登录的 Agent。连接器安装在用户目录，启用登录后自动上线和设备授权续期。'
-      : '需 Node.js 22.16+ 和已登录的 Agent。设备上线后自动转入后台，可关闭终端。'}</p>
+      ? '需 Node.js 22.16+（含 npm）和已登录的 Agent。连接器安装在用户目录，启用登录后自动上线和设备授权续期。重新部署会自动停用同一设备的旧常驻连接，请先确认没有任务正在执行。'
+      : '需 Node.js 22.16+ 和已登录的 Agent。重新部署前，请先手动停止同一设备的旧连接。设备上线后自动转入后台，可关闭终端。'}</p>
     <button className="button primary" type="button" disabled={deployment.isPending} onClick={() => deployment.mutate()}>{deployment.isPending ? '正在生成临时令牌…' : deployment.data ? '重新生成部署命令' : '生成并复制部署命令'}</button>
     {deployment.isError && <p role="alert">生成失败：{deployment.error.message}。请重试；此前的命令可能已失效。</p>}
     {command && <>
@@ -62,7 +62,7 @@ export function DeviceConnectionGuide({ username = '' }: { username?: string }) 
       <p>工作台：{location.origin} · 连接账号：{username || '当前账号'}。</p>
       <p>临时令牌有效期最长 10 分钟，重新生成会使旧命令失效。命令含一次性接入凭据，请勿分享；不会包含浏览器登录令牌，Google 账号也可直接接入。</p>
       {mode === 'service'
-        ? <p>常驻凭据保存在仅当前用户可读的本机文件中，连续 30 天未续期后需要重新接入。已有连接器时，请先停止旧进程，再生成新命令。</p>
+        ? <p>常驻凭据仅当前用户可读，连续 30 天未续期后需要重新接入。工作台、空间、账号和状态目录都相同时，重新部署会保留设备标识和执行记录。从普通后台切换时，请先手动停止旧连接。</p>
         : <p>普通后台设备会话有效 24 小时，保存在进程内存中。电脑重启、会话过期或兑换失败后，请重新生成命令。</p>}
       <p>默认使用用户主目录，允许远程执行并同步历史摘要。终端会显示日志路径和停止命令；使用 <code>npx --yes agent-workbench-connector@latest --status</code> 查看状态，使用 <code>--stop 连接标识</code> 正常停止。旧版前台连接器请先按 Ctrl+C 退出。</p>
       <a href="/docs/devices" target="_blank" rel="noreferrer">查看高级配置与 Agent 安装说明 ↗</a>

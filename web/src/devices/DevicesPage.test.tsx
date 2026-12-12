@@ -42,6 +42,7 @@ describe('DevicesPage', () => {
     await user.click(await screen.findByRole('button', { name: '连接设备' }));
     expect(screen.getByRole('combobox', { name: '部署模式' })).toHaveProperty('value', 'service');
     expect(screen.getByText(/启用登录后自动上线和设备授权续期/)).toBeTruthy();
+    expect(screen.getByText(/自动停用同一设备的旧常驻连接/).textContent).toContain('请先确认没有任务正在执行');
     expect(screen.queryByLabelText('一键部署命令')).toBeNull();
     await user.click(screen.getByRole('button', { name: '生成并复制部署命令' }));
     const command = (await screen.findByLabelText('一键部署命令') as HTMLTextAreaElement).value;
@@ -68,6 +69,8 @@ describe('DevicesPage', () => {
     await user.selectOptions(screen.getByRole('combobox', { name: '部署模式' }), 'background');
     expect(output.value).toBe(`npx --yes --registry=https://registry.npmjs.org agent-workbench-connector@latest --connect ${encoded}`);
     expect(screen.getByText(/设备上线后自动转入后台，可关闭终端/)).toBeTruthy();
+    expect(screen.queryByText(/自动停用同一设备的旧常驻连接/)).toBeNull();
+    expect(screen.getByText(/请先手动停止同一设备的旧连接/)).toBeTruthy();
     await user.click(screen.getByRole('button', { name: '复制部署命令' }));
     expect(await navigator.clipboard.readText()).toBe(output.value);
     expect(fetchMock.mock.calls.filter(([path]) => path === '/api/auth/device-deployment')).toHaveLength(1);

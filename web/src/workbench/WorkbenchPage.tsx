@@ -26,6 +26,12 @@ type CommandResult = Bootstrap | { bug: Bug } | { attachments: Attachment[] } | 
 
 const bootstrapKey = ['bootstrap'] as const;
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
+const overview = [
+  { key: 'total', label: '缺陷总数', path: 'M12 2 2 7l10 5 10-5-10-5ZM2 12l10 5 10-5M2 17l10 5 10-5' },
+  { key: 'pending', label: '未处理', path: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 7v5l3 2' },
+  { key: 'processing', label: '处理中', path: 'M3 10a9 9 0 0 1 15-4l3 3m0-5v5h-5M21 14a9 9 0 0 1-15 4l-3-3m0 5v-5h5' },
+  { key: 'resolved', label: '已解决', path: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM8 12l3 3 5-6' }
+] as const;
 
 function isWorkbenchRoute() { return location.pathname === '/workbench' || location.hash === '#workbench'; }
 function safeAttachmentUrl(value: string | undefined) {
@@ -119,13 +125,19 @@ export function WorkbenchPage() {
     {query.isPending ? <p role="status">正在读取缺陷…</p> : query.isError ?
       <p role="alert">加载失败：{errorMessage(query.error)} <button className="button secondary" type="button" onClick={() => query.refetch()}>重试</button></p> : <>
       <section className="metric-grid" aria-label="缺陷概览">
-        {([['total', '缺陷总数'], ['pending', '未处理'], ['processing', '处理中'], ['resolved', '已解决']] as const).map(([key, label]) =>
-          <div className="metric" key={key}><span>{label}</span><strong>{query.data?.metrics[key] || 0}</strong></div>)}
+        {overview.map(({ key, label, path }) =>
+          <div className="metric" key={key}>
+            <svg className={styles.metricIcon} data-metric={key} aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d={path} /></svg>
+            <span>{label}</span><strong>{query.data?.metrics[key] || 0}</strong>
+          </div>)}
       </section>
       <section className="workbench" id="workbench">
         <div className="bug-list-panel">
           <div className="panel-title"><h2>个人缺陷</h2><span>{filtered.length} 项</span></div>
-          <label className={styles.search}><span aria-hidden="true">⌕</span><input type="search" aria-label="搜索缺陷" placeholder="搜索标题、编号或经办人" maxLength={200} value={search} onChange={event => setSearch(event.target.value)} /></label>
+          <label className={styles.search}>
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><circle cx="10" cy="10" r="7" /><path d="m15 15 6 6" /></svg>
+            <input type="search" aria-label="搜索缺陷" placeholder="搜索标题、编号或经办人" maxLength={200} value={search} onChange={event => setSearch(event.target.value)} />
+          </label>
           {semantic.message && <p role={semantic.warning ? 'alert' : 'status'}>{semantic.message}</p>}
           <details className={styles.sync}><summary>同步信息{/failed|error|失败|异常|超时/i.test(query.data?.scheduler.lastRunMessage || '') && <span className={styles.syncError}> · 同步异常</span>}</summary><p>{query.data?.scheduler.lastRunMessage || '尚未同步'}</p></details>
           <div className="bug-list">{filtered.length ? filtered.map(bug => <button className={`bug-item ${bug.id === selected?.id ? 'active' : ''}`} key={bug.id} aria-pressed={bug.id === selected?.id} type="button" onClick={() => { setSelectedId(bug.id); setMessage(''); setPreview(null); }}>

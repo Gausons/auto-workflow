@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1440 640" preserveAspectRatio="none" fill="none">
+  <defs>
+    <!-- Repeated curves fan out from the same two crossing points. -->
+    <path id="strand" d="M-100 64C92 546 221 86 392 393S738 570 882 530C1196 443 1182 98 1540 324"/>
+    <g id="four">
+      <use xlink:href="#strand"/>
+      <use xlink:href="#strand" transform="matrix(1 0 0 .988 0 4.8)"/>
+      <use xlink:href="#strand" transform="matrix(1 0 0 .976 0 9.6)"/>
+      <use xlink:href="#strand" transform="matrix(1 0 0 .964 0 14.4)"/>
+    </g>
+    <g id="silk">
+      <use xlink:href="#four"/>
+      <use xlink:href="#four" transform="matrix(1 0 0 .952 0 19.2)"/>
+      <use xlink:href="#four" transform="matrix(1 0 0 .904 0 38.4)"/>
+      <use xlink:href="#four" transform="matrix(1 0 0 .856 0 57.6)"/>
+      <use xlink:href="#four" transform="matrix(1 0 0 .808 0 76.8)"/>
+      <use xlink:href="#four" transform="matrix(1 0 0 .76 0 96)"/>
+      <use xlink:href="#four" transform="matrix(1 0 0 .712 0 115.2)"/>
+      <use xlink:href="#four" transform="matrix(1 0 0 .664 0 134.4)"/>
+    </g>
+    <linearGradient id="stream">
+      <stop stop-color="#61acff"/>
+      <stop offset=".19" stop-color="#5564ff"/>
+      <stop offset=".38" stop-color="#8d91ff" stop-opacity=".04"/>
+      <stop offset=".63" stop-color="#87a3ff" stop-opacity=".05"/>
+      <stop offset=".84" stop-color="#5174ff"/>
+      <stop offset="1" stop-color="#aa68ff"/>
+    </linearGradient>
+    <g id="point">
+      <circle r="11" fill="#657fff" opacity=".12"/>
+      <circle r="5" fill="#6582ff" stroke="#fff" stroke-width="2"/>
+    </g>
+  </defs>
+  <g stroke="url(#stream)" stroke-width=".9">
+    <use xlink:href="#silk" opacity=".47"/>
+    <use xlink:href="#silk" opacity=".3" transform="matrix(-1 .045 0 1.2 1440 -86)"/>
+    <use xlink:href="#silk" opacity=".15" transform="matrix(1 -.05 0 1.55 0 -106)"/>
+  </g>
+  <g stroke="url(#stream)" opacity=".7">
+    <path d="M-40 82C162 487 211 53 428 409S860 462 1038 343 1307 71 1490 204" stroke-dasharray="3 6"/>
+    <path d="M-20 465C237 205 325 549 590 517S900 550 1117 380 1320 349 1510 320"/>
+  </g>
+  <use xlink:href="#point" x="90" y="392"/>
+  <use xlink:href="#point" x="378" y="341"/>
+  <use xlink:href="#point" x="1117" y="380"/>
+  <use xlink:href="#point" x="1338" y="163"/>
+</svg>
