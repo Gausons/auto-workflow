@@ -74,8 +74,8 @@ export function DevicesPage() {
   return <div className={styles.page}>
     <PageHeading title="设备与 Agent" description="你的开发设备，随时连接">
       <button className="button secondary" type="button" disabled={snapshot.isFetching} onClick={() => { void snapshot.refetch(); void client.invalidateQueries({ queryKey: ['task-center', 'targets'] }); }}>刷新</button>
-      {canShare && <button className="button" type="button" aria-expanded={pickerOpen} aria-controls="personal-device-picker" onClick={() => { setGuideOpen(false); setPickerOpen(open => !open); }}>{pickerOpen ? '收起个人设备' : '添加我的设备'}</button>}
-      {canExecute && <button className="button" type="button" aria-expanded={guideOpen} aria-controls="device-connection-guide" onClick={() => { setPickerOpen(false); setGuideOpen(open => !open); }}>{guideOpen ? '收起连接指南' : '连接设备'}</button>}
+      {canShare && <button className="button secondary" type="button" aria-expanded={pickerOpen} aria-controls="personal-device-picker" onClick={() => { setGuideOpen(false); setPickerOpen(open => !open); }}>{pickerOpen ? '收起个人设备' : '添加我的设备'}</button>}
+      {canExecute && <button className="button primary" type="button" aria-expanded={guideOpen} aria-controls="device-connection-guide" onClick={() => { setPickerOpen(false); setGuideOpen(open => !open); }}>{guideOpen ? '收起连接指南' : '连接设备'}</button>}
     </PageHeading>
     <div className={styles.content}>
       {pickerOpen && canShare && <PersonalDevicePicker />}

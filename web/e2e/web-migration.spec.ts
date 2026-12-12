@@ -205,6 +205,10 @@ test('all tabs share sidebar geometry, typography and page headings at every bre
     expect(baseline.sidebar.width).toBe(width > 1100 ? 232 : width > 860 ? 208 : width);
     expect(baseline.navigation.every(link => link.fontSize === '14px' && link.height === 42)).toBe(true);
     expect(baseline.title.fontSize).toBe('18px');
+    const navigation = page.getByRole('navigation', { name: '主导航' });
+    for (const name of ['协作空间', '新建任务', '任务中心', '缺陷工作台', 'Agent 历史会话', '设备与 Agent']) {
+      await expect(navigation.getByRole('link', { name, exact: true })).toBeInViewport({ ratio: 1 });
+    }
     const destinations = [
       ['/tasks/new', '新建任务', 'a[href="/tasks/new"]'], ['/tasks', '任务中心', '.nav-list a[href="/tasks"]'],
       ['/inbox', '未归属会话', '.main a[href="#inbox"]'], ['/devices', '设备与 Agent', '.nav-list a[href="/devices"]'],

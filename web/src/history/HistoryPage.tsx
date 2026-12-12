@@ -247,7 +247,7 @@ export function HistoryPage() {
           <button className="button secondary" type="button" disabled={!data || data.offset + data.limit >= data.total} aria-label="下一页" onClick={() => setFilters(previous => ({ ...previous, offset: previous.offset + 30 }))}>→</button></div>
         <details className="history-source-details"><summary>数据来源</summary><p className="history-meta">{sourceText}</p></details>
       </aside>
-      {route.id ? <HistoryDetail key={route.id} id={route.id} canExecute={identity.data?.permissions.includes('work.execute') === true} /> : <div className="history-detail" aria-live="polite"><div className="history-empty"><span>◎</span><h2>从一个会话开始</h2><p>选择历史会话，查看对话与工作过程</p></div></div>}
+      {route.id ? <HistoryDetail key={route.id} id={route.id} canExecute={identity.data?.permissions.includes('work.execute') === true} /> : <div className="history-detail" aria-live="polite"><div className="history-empty"><svg aria-hidden="true" width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 5H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2v4l5-4h9a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2ZM7 10h10m-10 4h6" /></svg><h2>从一个会话开始</h2><p>选择历史会话，查看对话与工作过程</p></div></div>}
     </div>
   </>;
 }

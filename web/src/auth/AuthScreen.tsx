@@ -70,16 +70,28 @@ export function AuthScreen({ hasSession, reload = () => ['/', '/index.html'].inc
 
   return <main className={styles.panel}>
     <header className={styles.header}>
-      <svg className={styles.mark} viewBox="0 0 48 48" fill="none" aria-hidden="true"><rect width="48" height="48" rx="14" fill="currentColor" /><g stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="10" y="11" width="28" height="26" rx="6" /><path d="M17 20h14M17 27h7M30 26l4 4-4 4" /></g></svg>
+      <i className={styles.mark} aria-hidden="true" />
       <h1>{mode === 'login' ? '登录 AgentFlow' : '注册个人账号'}</h1>
       <p>{mode === 'login' ? '你的缺陷、任务与 Agent 会话，尽在一处。' : '创建账号，开启你的个人工作台。'}</p>
     </header>
     <form id={mode === 'login' ? 'loginForm' : 'registerForm'} onSubmit={submit}>
       <label htmlFor="authUsername">用户名{mode === 'register' ? '（推荐使用邮箱）' : ''}</label>
-      <input id="authUsername" name="username" required minLength={3} maxLength={254} autoComplete="username" autoCapitalize="none" spellCheck={false} />
-      {mode === 'register' && <><label htmlFor="authDisplayName">显示名称</label><input id="authDisplayName" name="displayName" required maxLength={80} autoComplete="name" /></>}
+      <div className={styles.field}>
+        <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4" /><path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1" /></svg>
+        <input id="authUsername" placeholder="请输入用户名" name="username" required minLength={3} maxLength={254} autoComplete="username" autoCapitalize="none" spellCheck={false} />
+      </div>
+      {mode === 'register' && <>
+        <label htmlFor="authDisplayName">显示名称</label>
+        <div className={styles.field}>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="15" rx="3" /><path d="M6 10h12M6 15h7" /></svg>
+          <input id="authDisplayName" name="displayName" placeholder="请输入显示名称" required maxLength={80} autoComplete="name" />
+        </div>
+      </>}
       <label htmlFor="authPassword">密码{mode === 'register' ? '（12–128 位）' : ''}</label>
-      <input id="authPassword" name="password" type="password" required minLength={mode === 'register' ? 12 : undefined} maxLength={128} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} />
+      <div className={styles.field}>
+        <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="3" /><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 4v3" /></svg>
+        <input id="authPassword" placeholder="请输入密码" name="password" type="password" required minLength={mode === 'register' ? 12 : undefined} maxLength={128} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} />
+      </div>
       {(error || notice) && <p className={styles.error} role="alert">{error ? messageOf(error) : notice}</p>}
       <button className={styles.submit} type="submit" disabled={pending}>{pending ? '请稍候…' : mode === 'login' ? '登录' : '注册并进入'}</button>
     </form>

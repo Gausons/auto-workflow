@@ -58,14 +58,18 @@ function SettingsPage() {
 function NavIcon({ name }: { name: 'new' | 'tasks' | 'bugs' | 'history' | 'devices' | 'settings' | 'space' }) {
   const paths = {
     new: 'M12 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M16 3l5 5M10 14l2-5 6-6 3 3-6 6-5 2',
-    tasks: 'M8 5h12M8 12h12M8 19h12M3 5h.01M3 12h.01M3 19h.01',
+    tasks: 'M10 6h11M10 12h11M10 18h11M3 6l1 1 2-2M3 12l1 1 2-2M3 18l1 1 2-2',
     bugs: 'M12 3l9 9-9 9-9-9 9-9M12 8v5M12 16h.01',
     history: 'M3 11a9 9 0 1 1 2 7M3 4v7h7M12 7v5l3 2',
-    devices: 'M3 4h18v12H3zM8 21h8M12 16v5',
-    space: 'M3 4h7l2 3h9v13H3zM8 12h8M8 16h5',
+    devices: 'M4 4h16q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM8 21h8m-4-4v4',
+    space: 'M12 3 2 8l10 5 10-5-10-5ZM2 12l10 5 10-5M2 16l10 5 10-5',
     settings: 'M4 7h16M4 17h16M8 4v6M16 14v6'
   };
   return <svg className={`nav-icon ${styles.navIcon}`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;
+}
+
+function NavLabel({ children, short }: { children: string; short: string }) {
+  return <><span className={styles.fullName}>{children}</span><span className={styles.shortName} aria-hidden="true">{short}</span></>;
 }
 
 function Shell() {
@@ -117,8 +121,15 @@ function Shell() {
   return <div className={`app-shell ${styles.shell}`} id="workspaceShell">{bootstrap.permissions?.includes('read') && <CompletionNotifications key={`${bootstrap.tenant?.id}:${bootstrap.user?.username}`} activeSessionId={activeSessionId} activeCollaborationId={activeCollaborationId} onOpen={notice => {
     if (notice.sessionId) navigate(`/history/${encodeURIComponent(notice.sessionId)}`);
     else if (notice.taskId) window.dispatchEvent(new CustomEvent('bugflow:open-task', { detail: { taskId: notice.taskId } }));
-  }} />}<aside className={`sidebar ${styles.sidebar}`}><div className={`brand ${styles.brand}`}><svg className={`brand-mark ${styles.brandMark}`} viewBox="0 0 36 36" aria-hidden="true"><rect x="4" y="5" width="28" height="26" rx="6" /><path d="M11 14h18M11 21h10M24 20l4 4-4 4" /></svg><div><strong>AgentFlow</strong><span>多设备 Agent 工作台</span></div></div>
-    <WorkspaceSwitcher /><nav className={`nav-list ${styles.navigation}`} aria-label="主导航"><Link className={view === 'space' ? 'active' : ''} aria-current={view === 'space' ? 'page' : undefined} to="/space"><NavIcon name="space" /><span>协作空间</span></Link><Link className={`nav-create-task ${view === 'new-task' ? 'active' : ''}`} aria-current={view === 'new-task' ? 'page' : undefined} to="/tasks/new"><NavIcon name="new" /><span>新建任务</span></Link><Link className={['tasks', 'inbox'].includes(view) ? 'active' : ''} aria-current={['tasks', 'inbox'].includes(view) ? 'page' : undefined} to="/tasks"><NavIcon name="tasks" /><span>任务中心</span></Link><Link className={view === 'workbench' ? 'active' : ''} aria-current={view === 'workbench' ? 'page' : undefined} to="/workbench"><NavIcon name="bugs" /><span>缺陷工作台</span></Link><Link className={view === 'history' ? 'active' : ''} aria-current={view === 'history' ? 'page' : undefined} to="/history"><NavIcon name="history" /><span>Agent 历史会话</span></Link><Link className={view === 'devices' ? 'active' : ''} aria-current={view === 'devices' ? 'page' : undefined} to="/devices"><NavIcon name="devices" /><span>设备与 Agent</span></Link></nav>
+  }} />}<aside className={`sidebar ${styles.sidebar}`}><div className={`brand ${styles.brand}`}><i className={`brand-mark ${styles.brandMark}`} aria-hidden="true" /><div><strong>AgentFlow</strong><span>多设备 Agent 工作台</span></div></div>
+    <WorkspaceSwitcher /><nav className={`nav-list ${styles.navigation}`} aria-label="主导航">
+      <Link className={view === 'space' ? 'active' : ''} aria-current={view === 'space' ? 'page' : undefined} to="/space"><NavIcon name="space" /><NavLabel short="协作">协作空间</NavLabel></Link>
+      <Link className={`nav-create-task ${view === 'new-task' ? 'active' : ''}`} aria-current={view === 'new-task' ? 'page' : undefined} to="/tasks/new"><NavIcon name="new" /><NavLabel short="新建">新建任务</NavLabel></Link>
+      <Link className={['tasks', 'inbox'].includes(view) ? 'active' : ''} aria-current={['tasks', 'inbox'].includes(view) ? 'page' : undefined} to="/tasks"><NavIcon name="tasks" /><NavLabel short="任务">任务中心</NavLabel></Link>
+      <Link className={view === 'workbench' ? 'active' : ''} aria-current={view === 'workbench' ? 'page' : undefined} to="/workbench"><NavIcon name="bugs" /><NavLabel short="缺陷">缺陷工作台</NavLabel></Link>
+      <Link className={view === 'history' ? 'active' : ''} aria-current={view === 'history' ? 'page' : undefined} to="/history"><NavIcon name="history" /><NavLabel short="会话">Agent 历史会话</NavLabel></Link>
+      <Link className={view === 'devices' ? 'active' : ''} aria-current={view === 'devices' ? 'page' : undefined} to="/devices"><NavIcon name="devices" /><NavLabel short="设备">设备与 Agent</NavLabel></Link>
+    </nav>
     <Link className={`settings-link ${styles.settings} ${view === 'settings' ? 'active' : ''}`} aria-current={view === 'settings' ? 'page' : undefined} to="/settings/assignment"><NavIcon name="settings" /><span>设置</span></Link><div className={`sidebar-note ${styles.note}`}><span className={`status-dot ${bootstrap.config?.issueSourceConfigured ? 'online' : ''}`} /><span>{bootstrap.config?.issueSourceConfigured ? '数据源已配置' : '数据源未配置'}</span></div><div className={`tenant-panel ${styles.account}`}><span className={styles.avatar} aria-hidden="true">{(bootstrap.user?.displayName || bootstrap.user?.username || 'B').slice(0, 1).toUpperCase()}</span><div className={styles.identity}><strong>{bootstrap.user?.displayName || bootstrap.user?.username}</strong><span>{bootstrap.user?.username}</span></div><button className={styles.logout} type="button" onClick={() => void logout()}>退出登录</button></div></aside>
     <main className={`main ${styles.main}`}>{view === 'workbench' ? <><PageHeading title={title[0]} description={title[1]}><div className={styles.workbenchActions} id="workbenchActions" /></PageHeading><div className={styles.content}><Outlet /></div></> : <Outlet />}</main></div>;
 }

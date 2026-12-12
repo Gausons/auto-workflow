@@ -180,7 +180,12 @@ export function TaskPage() {
           <div className={styles.filters} role="group" aria-label="任务状态筛选">{filters.map(item => <button key={item.id} type="button" aria-pressed={filter === item.id} onClick={() => { setFilter(item.id); open(null); }}>{item.label}</button>)}</div>
         </div>
         <div className={styles.listSummary}><span>{filter === 'all' ? '最近任务' : filters.find(item => item.id === filter)?.label}</span><span aria-live="polite">{visible.length} 个任务</span></div>
-        <div ref={list} className={styles.listScroll}>{visible.length ? visible.map(item => <button key={item.id} className={styles.task} type="button" aria-pressed={task?.id === item.id} onClick={() => { setSelected(item.id); setMobileDetail(true); open(null); }}><div className={styles.taskTitle}><i className={styles.dot} data-status={item.status} aria-hidden="true" /><strong title={item.title}>{item.title}</strong></div><div className={styles.taskMeta}><span>{labels[item.status] || item.status} · {item.sessionIds.length} 段会话</span><time>{time(new Date(taskActivity(item, data)).toISOString())}</time></div></button>) : <div className={styles.listEmpty}><Icon name="search" /><p>{data.tasks.length ? '没有匹配的任务' : '还没有任务'}</p>{data.tasks.length > 0 && <button className={styles.textButton} type="button" onClick={() => { setSearch(''); setFilter('all'); }}>清除筛选</button>}</div>}</div>
+        <div ref={list} className={styles.listScroll}>{visible.length ? visible.map(item => <button key={item.id} className={styles.task} type="button" aria-pressed={task?.id === item.id} onClick={() => { setSelected(item.id); setMobileDetail(true); open(null); }}><div className={styles.taskTitle}><i className={styles.dot} data-status={item.status} aria-hidden="true" /><strong title={item.title}>{item.title}</strong></div><div className={styles.taskMeta}><span>{labels[item.status] || item.status} · {item.sessionIds.length} 段会话</span><time>{time(new Date(taskActivity(item, data)).toISOString())}</time></div></button>) : <div className={styles.listEmpty}>
+          {data.tasks.length ? <>
+            <Icon name="search" /><p>没有匹配的任务</p>
+            <button className={styles.textButton} type="button" onClick={() => { setSearch(''); setFilter('all'); }}>清除筛选</button>
+          </> : <><EmptyTaskArt /><p>还没有任务</p></>}
+        </div>}</div>
       </aside>
       <section className={styles.detail} aria-label="任务详情">
         <button className={styles.back} type="button" onClick={() => { setMobileDetail(false); requestAnimationFrame(() => list.current?.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus()); }}><Icon name="back" />返回任务列表</button>

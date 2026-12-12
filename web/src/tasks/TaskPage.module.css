@@ -90,6 +90,7 @@
 .footer :global(.button) { width: auto; display: inline-flex; align-items: center; gap: 10px; min-height: 36px; font-size: 13px; padding: 8px 14px; }
 
 .listEmpty { padding: 40px 12px; text-align: center; color: var(--muted); font-size: 13px; }
+.listEmpty .emptyArt { display: none; }
 .listEmpty p { margin: 8px 0; }
 .textButton { background: transparent; border: 0; cursor: pointer; }
 .empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 32px; text-align: center; }
@@ -124,6 +125,7 @@
   .navigation { padding: 0 18px; gap: 20px; overflow-x: auto; }
   .layout { grid-template-columns: minmax(0, 1fr); }
   .list { border-right: 0; }
+  .listEmpty .emptyArt { display: block; margin: 0 auto 12px; }
   .detail { display: none; }
   .layout[data-mobile-detail="true"] .list { display: none; }
   .layout[data-mobile-detail="true"] .detail { display: flex; }

@@ -82,7 +82,7 @@ function home() { return `${header(false)}<main id="main">
   <div class="wrap">
     <a class="eyebrow" href="/docs"><span class="live-dot"></span> 开源的多设备 Agent 工作台 ${icon('arrow')}</a>
     <h1>让 Agent 工作，<br><span>让上下文流动。</span></h1>
-    <p class="hero-copy">从 Jira 缺陷到代码交付，<br>在同一个工作台连接任务、开发机与 AI Agent。</p>
+    <p class="hero-copy">从 Jira 缺陷到代码交付，<br>在一处管理任务、开发机与 AI Agent。</p>
     <div class="hero-actions">
       <a class="button" href="/tasks">开始使用 ${icon('arrow')}</a>
       <a class="button secondary" href="/docs/quickstart">${icon('book')} 阅读快速开始</a>

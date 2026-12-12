@@ -1,3 +1,4 @@
+import brandMark from '../styles/brand.svg?inline';
 import addStyles from './ComposerAddMenu.module.css';
 import { ComposerAddMenu } from './ComposerAddMenu.js';
 import { taskDraftContent } from './taskDraft.js';
@@ -187,7 +188,7 @@ export function NewTaskPage() {
     <PageHeading title="新建任务"><a className="button secondary" href="#tasks">返回任务中心</a></PageHeading>
     {!canEdit && !identity.isPending ? <p role="alert">当前账号没有创建任务权限。</p> : null}
     <section className="tc-create" aria-label="新建任务会话"><div className="tc-create-log" role="log" aria-live="polite">
-      {created.length ? created.map(item => <div key={item.taskId}><p className="tc-create-message">{item.content}</p><div className="tc-create-reply">{item.executed ? '任务已创建并提交 Agent。' : '任务已创建。'}<a className="button secondary" href="#tasks" onClick={() => window.dispatchEvent(new CustomEvent('bugflow:open-task', { detail: { taskId: item.taskId } }))}>查看任务</a></div></div>) : <div className="tc-empty"><h2>想让 Agent 完成什么？</h2><p>描述你的目标，让 Agent 帮你完成。</p></div>}
+      {created.length ? created.map(item => <div key={item.taskId}><p className="tc-create-message">{item.content}</p><div className="tc-create-reply">{item.executed ? '任务已创建并提交 Agent。' : '任务已创建。'}<a className="button secondary" href="#tasks" onClick={() => window.dispatchEvent(new CustomEvent('bugflow:open-task', { detail: { taskId: item.taskId } }))}>查看任务</a></div></div>) : <div className="tc-empty"><img src={brandMark} width="56" height="56" alt="" /><h2>想让 Agent 完成什么？</h2><p>描述你的目标，让 Agent 帮你完成。</p></div>}
     </div><form className="tc-create-shell" aria-busy={blocked} onSubmit={submit}>
       <div className="tc-create-context" aria-label="任务运行环境">
         {targets.isPending ? <p className="tc-create-hint" role="status">正在读取运行配置…</p> : targets.isError ? <p role="alert">{errorMessage(targets.error)}</p> : project ? <>
