@@ -50,6 +50,8 @@ export interface IssueSource {
   validate(): void;
   sync(options: { lastSyncTime?: string | null }): Promise<WorkIssue[]>;
   attachments(issue: Pick<WorkIssue, 'aid'>): Promise<IssueAttachment[]>;
+  /** Recheck remote eligibility immediately before an unattended assignment. */
+  canAutoAssign?(issue: WorkIssue): Promise<boolean>;
   assign(issue: Pick<WorkIssue, 'aid'>, assigneeId: string): Promise<unknown>;
   diagnose(): Promise<Diagnostic[]>;
   /** Optional authenticated attachment download, enforcing a byte limit. */

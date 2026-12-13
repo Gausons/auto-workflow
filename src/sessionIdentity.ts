@@ -10,6 +10,11 @@ export function executionResult(job: Execution): Execution {
   return error ? { ...job, status: 'failed', message: error } : job;
 }
 
+export function publicExecution(job: Execution): Execution {
+  const { deviceReportDigest, sharedDeviceReportDigest, manualResolution, ...view } = job;
+  return view;
+}
+
 export function executionMatchesSession(job: Execution, session: Session): boolean {
   if (session.source === 'conversation') return job.conversationId === session.id;
   return !job.conversationId && job.deviceId === session.deviceId && (job.agent || 'codex') === session.agent &&
@@ -19,8 +24,27 @@ export function executionMatchesSession(job: Execution, session: Session): boole
 export function sessionExecutionResult(session: Session, data: TaskCenterData): Session {
   const job = (data.executions || []).filter(item => executionMatchesSession(item, session))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
-  if (!job) return session;
-  const result = executionResult(job);
+  return applySessionResult(session, job && executionResult(job));
+}
+
+// Snapshots already have normalized results. Index them once for all sessions,
+// keeping the first match at equal timestamps, as in the single-session view.
+export function indexSessionResults(results: Execution[]) {
+  const conversations = new Map<string, Execution>(), native = new Map<string, Execution>();
+  for (const job of results) {
+    const nativeId = job.sessionId || job.threadId;
+    if (!job.conversationId && !nativeId) continue;
+    const index = job.conversationId ? conversations : native;
+    const key = job.conversationId || nativeSessionKey({ deviceId: job.deviceId, agent: job.agent || 'codex', nativeId });
+    const prior = index.get(key);
+    if (!prior || job.updatedAt.localeCompare(prior.updatedAt) > 0) index.set(key, job);
+  }
+  return (session: Session) => applySessionResult(session, session.source === 'conversation'
+    ? conversations.get(session.id) : native.get(nativeSessionKey(session)));
+}
+
+function applySessionResult(session: Session, result?: Execution): Session {
+  if (!result) return session;
   // A later native turn can supersede a managed execution. Do not overwrite it.
   if (result.updatedAt < session.updatedAt && !executionSession(session) && session.status && session.status !== 'completed') return session;
   return { ...session, status: result.status, ...(result.status === 'failed' ? { executionError: result.message || 'Agent 本轮执行失败' } : {}) };

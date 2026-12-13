@@ -8,7 +8,7 @@ import { attachmentError, encodeFile } from '../components/fileAttachments.js';
 import { PageHeading } from '../components/PageHeading.js';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { apiRequest, hasSessionToken } from '../api/client.js';
+import { ApiError, apiRequest, hasSessionToken } from '../api/client.js';
 import { useBrowserPreference } from '../api/browserPreference.js';
 import { defaultNewTaskPreference, parseNewTaskPreference } from './newTaskPreference.js';
 import { TaskDirectoryMenu, useTaskDirectoryPicker } from './TaskDirectoryMenu.js';
@@ -106,9 +106,14 @@ export function NewTaskPage() {
       let executionError = '';
       if (project) {
         try {
-          await apiRequest('/api/task-center/execute', { method: 'POST', body: JSON.stringify({ taskId: task.taskId, revision: task.revision || 1, attachments, projectId: project.id, cwd: cwd.trim(), model, reasoningEffort: effort, deviceId: project.deviceId }) });
+          const receipt = await apiRequest<{ executionId?: string }>('/api/task-center/execute', { method: 'POST', body: JSON.stringify({ taskId: task.taskId, revision: task.revision || 1, attachments, projectId: project.id, cwd: cwd.trim(), model, reasoningEffort: effort, deviceId: project.deviceId }) });
+          if (typeof receipt?.executionId !== 'string' || !receipt.executionId) throw new Error('未收到执行标识');
           executed = true;
-        } catch (failure) { executionError = `任务已创建，但 Agent 启动失败：${errorMessage(failure)}`; }
+        } catch (failure) {
+          const rejected = failure instanceof ApiError && failure.status >= 400 && failure.status < 500 && failure.status !== 408;
+          executionError = rejected ? `任务已创建，但 Agent 启动失败：${errorMessage(failure)}`
+            : `任务已创建，Agent 启动结果待核对。请先检查原任务的执行记录，避免重复发送。原因：${errorMessage(failure)}`;
+        }
       }
       return { taskId: task.taskId, content: description, executed, executionError };
     },

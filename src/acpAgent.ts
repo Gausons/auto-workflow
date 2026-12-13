@@ -40,7 +40,7 @@ interface RunnerLike {
   respond?(id: string, input: RunnerInput): Promise<unknown>;
   stop?(id: string): Promise<unknown>;
   reconcile?(job: RunnerJob): Promise<unknown>;
-  close(): void;
+  close(): void | Promise<void>;
 }
 interface ConnectionLike extends EventEmitter {
   closed: boolean; promptStarted: boolean; sessionId?: string | null;
@@ -613,7 +613,7 @@ export class AcpPreferredRunner {
   async respond(id: string, input: RunnerInput) { return this.route(id).respond!(id, input); }
   async stop(id: string) { return this.route(id).stop!(id); }
   async reconcile(job: RunnerJob) { return this.route(job).reconcile!(job); }
-  close() { this.primary.close(); this.fallback.close(); }
+  async close() { await Promise.all([this.primary.close(), this.fallback.close()]); }
 }
 
 /** Routes task-center jobs across every locally available Agent while keeping
@@ -638,5 +638,5 @@ export class AgentRunnerSet {
   async respond(id: string, input: RunnerInput) { return this.runner(this.routes.get(id) || 'codex').respond!(id, input); }
   async stop(id: string) { return this.runner(this.routes.get(id) || 'codex').stop!(id); }
   async reconcile(job: RunnerJob) { return this.runner(job.agent || this.routes.get(job.id) || 'codex').reconcile!(job); }
-  close() { for (const runner of this.runners.values()) runner.close(); }
+  async close() { await Promise.all([...this.runners.values()].map(runner => runner.close())); }
 }

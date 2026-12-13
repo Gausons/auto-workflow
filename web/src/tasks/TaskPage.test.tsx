@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { BrowserRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -17,7 +17,7 @@ function setup(permissions = ['work.execute'], data: unknown = snapshot, postSta
   vi.stubGlobal('fetch', fetchMock);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   render(<QueryClientProvider client={client}><BrowserRouter><TaskPage /></BrowserRouter></QueryClientProvider>);
-  return fetchMock;
+  return Object.assign(fetchMock, { client });
 }
 
 describe('TaskPage', () => {
@@ -111,9 +111,60 @@ describe('TaskPage', () => {
     await user.click(screen.getByRole('button', { name: '保存任务' }));
 
     expect(await screen.findByRole('alert')).toHaveProperty('textContent', '任务版本已变化');
+    expect(screen.getByLabelText('任务内容 · Markdown')).toHaveProperty('value', '新内容');
     const writes = fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST');
     expect(writes).toHaveLength(1);
     expect(JSON.parse(String(writes[0]?.[1]?.body))).toEqual({ action: 'update', taskId: 'task-1', revision: 7, content: '新内容', status: 'ready' });
+  });
+
+  it('saves the task opened for editing when a different task moves to the top', async () => {
+    const other = { ...task, id: 'other', title: '另一个任务', revision: 2, content: '其他内容' };
+    const data = { ...snapshot, tasks: [task, other] };
+    const request = setup(['work.execute'], data);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: '编辑任务' }));
+    await user.type(screen.getByLabelText('任务内容 · Markdown'), '草稿');
+    await act(async () => {
+      request.client.setQueryData(['task-center', 'snapshot'], { ...data, tasks: [task, { ...other, status: 'waiting' }] });
+    });
+    const list = within(screen.getByRole('complementary', { name: '任务列表' }));
+    await list.findByRole('button', { name: /另一个任务.*等待输入/ });
+    expect(list.getByRole('button', { name: /<script>任务/, pressed: true })).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '保存任务' }));
+    const posts = request.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(posts).toHaveLength(1);
+    expect(JSON.parse(posts[0]![1].body)).toMatchObject({ taskId: task.id, revision: 7, content: '修复登录草稿' });
+  });
+
+  it('retains a conflicting draft when the edited task leaves the filter and blocks stale submissions', async () => {
+    const request = setup();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: '进行中' }));
+    await user.click(screen.getByRole('button', { name: '编辑任务' }));
+    await user.type(screen.getByLabelText('任务内容 · Markdown'), '草稿');
+    await act(async () => {
+      request.client.setQueryData(['task-center', 'snapshot'], { ...snapshot,
+        tasks: [{ ...task, revision: 8, status: 'completed', content: '他人的更新' }] });
+    });
+    expect((await screen.findByRole('alert')).textContent).toContain('任务已在其他位置更新');
+    expect(screen.getByLabelText('任务内容 · Markdown')).toHaveProperty('value', '修复登录草稿');
+    const save = screen.getByRole('button', { name: '保存任务' });
+    expect(save).toHaveProperty('disabled', true);
+    await user.click(save);
+    expect(request.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+  });
+
+  it('keeps the draft even if refreshing after a version conflict fails', async () => {
+    const request = setup();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: '编辑任务' }));
+    await user.type(screen.getByLabelText('任务内容 · Markdown'), '草稿');
+    request.mockResolvedValueOnce(Response.json({ message: '任务版本已变化' }, { status: 409 }))
+      .mockRejectedValueOnce(new Error('网络中断'));
+    await user.click(screen.getByRole('button', { name: '保存任务' }));
+    await screen.findByText(/任务版本已变化.*任务刷新失败/);
+    expect(screen.getByLabelText('任务内容 · Markdown')).toHaveProperty('value', '修复登录草稿');
+    expect(request.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
   });
 
   it('keeps unknown executions visible for manual reconciliation instead of resubmission', async () => {
@@ -145,6 +196,35 @@ describe('TaskPage', () => {
     expect(posts[0]![0]).toBe('/api/task-center/resolve-unknown');
     expect(JSON.parse(posts[0]![1].body)).toEqual({ requestId: expect.stringMatching(/^[a-f0-9-]{36}$/), executionId: job.id,
       taskId: task.id, revision: task.revision, updatedAt: job.updatedAt, confirmedStopped: true, evidence: '已在原设备确认停止' });
+  });
+
+  it('allows an approver to confirm a failed release on a completed session without changing its result', async () => {
+    const job = { id: 'legacy-job', taskId: task.id, status: 'completed', agent: 'codex', protocol: 'legacy', threadId: 'thread-123',
+      deviceId: 'local', cwd: '/repo', title: '任务', prompt: '第一轮', createdAt: task.createdAt, updatedAt: task.updatedAt, releaseStatus: 'failed' };
+    const request = setup(['work.execute', 'work.approve'], { ...snapshot, tasks: [{ ...task, status: 'review', sessionIds: ['session'] }],
+      sessions: [{ id: 'session', title: '已完成会话', nativeId: job.threadId, agent: 'codex', deviceId: 'local' }], executions: [job] });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: '人工确认连接已释放' }));
+    expect(screen.getByText(/thread-123/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '继续任务' })).toBeNull();
+    const submit = screen.getByRole('button', { name: '确认连接已释放' });
+    expect(submit).toHaveProperty('disabled', true);
+    await user.type(screen.getByRole('textbox', { name: '核对依据' }), '已检查原进程退出');
+    await user.click(screen.getByRole('checkbox', { name: /确认连接已释放/ }));
+    await user.click(submit);
+    const posts = request.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(posts).toHaveLength(1);
+    expect(posts[0]![0]).toBe('/api/task-center/resolve-unknown');
+    expect(JSON.parse(posts[0]![1].body)).toEqual({ requestId: expect.stringMatching(/^[a-f0-9-]{36}$/), executionId: job.id,
+      taskId: task.id, revision: task.revision, updatedAt: job.updatedAt, confirmedReleased: true, evidence: '已检查原进程退出' });
+  });
+
+  it('keeps an operator from bypassing a failed release', async () => {
+    const job = { id: 'failed-release', taskId: task.id, status: 'failed', releaseStatus: 'failed', deviceId: 'remote' };
+    setup(['work.execute'], { ...snapshot, executions: [job] });
+    expect(await screen.findByText(/请联系管理员核对原设备上的连接/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '人工确认连接已释放' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '继续任务' })).toBeNull();
   });
 
   it('offers stop while the Agent is still launching', async () => {
@@ -188,6 +268,24 @@ describe('TaskPage', () => {
 
 describe('TaskPage browsing', () => {
   afterEach(() => { cleanup(); sessionStorage.clear(); location.hash = ''; vi.unstubAllGlobals(); });
+
+  it('orders by most recent linked activity after waiting tasks and counts only unassigned sessions', async () => {
+    const data = { ...snapshot, tasks: [
+      { ...task, title: '执行任务' }, { ...task, id: 'linked', title: '关联任务', sessionIds: ['s', 'gone'] },
+      { ...task, id: 'waiting', title: '待处理任务', status: 'waiting' }
+    ], sessions: [{ id: 's', updatedAt: '2026-10-01T00:00:00Z' }, { id: 'free', updatedAt: '2026-10-04T00:00:00Z' }],
+      executions: [{ id: 'recent', taskId: task.id, updatedAt: '2026-10-02T00:00:00Z' }, { id: 'older', taskId: task.id, updatedAt: task.updatedAt }] };
+    const request = setup(['read'], data);
+    const list = within(await screen.findByRole('complementary', { name: '任务列表' }));
+    const titles = () => list.getAllByRole('button', { name: /任务.*段会话/ }).map(button => button.querySelector('strong')?.textContent);
+    expect(titles()).toEqual(['待处理任务', '执行任务', '关联任务']);
+    expect(screen.getByRole('link', { name: /未归属会话/ }).textContent).toContain('1');
+    await act(async () => {
+      request.client.setQueryData(['task-center', 'snapshot'], { ...data, sessions: [{ id: 's', updatedAt: '2026-10-03T00:00:00Z' }] });
+    });
+    await waitFor(() => expect(titles()).toEqual(['待处理任务', '关联任务', '执行任务']));
+    expect(screen.getByRole('link', { name: /未归属会话/ }).textContent).toContain('0');
+  });
 
   it('combines status and session searches and keeps the detail inside the visible results', async () => {
     const user = userEvent.setup();

@@ -2,6 +2,7 @@ import path from 'node:path';
 import { parsePreparedContextBrief } from '../shared/contextBriefTypes.js';
 import { agentDisplayName } from '../shared/agentLabels.js';
 import { taskContent } from '../shared/taskContent.js';
+import { isExecutionTerminal, isExecutionUnresolved } from '../shared/executionState.js';
 import { readGitBranchState, validateGitReadMode, switchGitBranch, decodeAttachments, saveAttachments, attachmentPrompt } from './taskWorkspace.js';
 import { collectChatDelivery, discardChatDelivery, prepareChatDelivery, type ChatDelivery } from './chatDelivery.js';
 import { stageChatDelivery } from './groupChatAttachments.js';
@@ -16,7 +17,7 @@ import { httpError } from './rbac.js';
 import { insideRemoteDirectory, selectedRemoteDirectory } from './remoteDirectory.js';
 import { localAgentEnvironment, localExecutionEnabled, resolveLocalDirectory } from './localExecution.js';
 import { remoteContinuationProject } from './remoteSession.js';
-import { executionMatchesSession } from './sessionIdentity.js';
+import { executionMatchesSession, executionResult, publicExecution } from './sessionIdentity.js';
 import { assertNoRemoteGitMutation, type DeviceActivity } from './remoteGit.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -66,7 +67,7 @@ interface ExecutionRunner {
   respond?(id: string, input: InteractionInput): Promise<unknown>;
   stop?(id: string): Promise<unknown>;
   reconcile?(job: RunnerJob): Promise<unknown>;
-  close(): void;
+  close(): void | Promise<void>;
 }
 interface HistoryService {
   detail(id: string, query: URLSearchParams): Promise<{ session: import('../shared/taskTypes.js').Session }>;
@@ -434,9 +435,16 @@ export class CodexRunner {
     this.publish(job, { status, turnId: turn.id, request: null, output: job.conversationId ? output : boundedOutput(output), message: '已核对 Codex 执行记录' });
     await this.release(job);
   }
-  close() {
+  async close() {
     for (const preparation of this.preparing.values()) preparation.abort();
-    this.client?.close(); for (const client of this.jobClients.values()) client.close(); this.jobClients.clear();
+    // A pending release owns its client until unsubscribe and exit finish.
+    // Closing that client twice can race its final release notification.
+    const closing = [...this.releases.values(), this.client?.close()];
+    for (const [id, client] of this.jobClients) if (!this.releases.has(id)) {
+      this.jobClients.delete(id);
+      closing.push(client.close());
+    }
+    await Promise.all(closing);
   }
 }
 
@@ -446,6 +454,9 @@ export function recordExecution(data: TaskCenterData, job: RunnerJob) {
       const saved = data.executions?.find((item) => item.id === job.id); if (!saved) return;
       if (saved.manualResolution || (saved.deviceId === 'local' && !active.has(saved.status) && saved.status !== job.status)) return;
       const previous = saved.status;
+      // A late receipt or connection cleanup does not make the original turn
+      // newer. In particular, pre-upgrade journals have no saved digest.
+      if (isExecutionTerminal(previous) && previous === job.status) job = { ...job, updatedAt: saved.updatedAt };
       // The per-run delivery instruction belongs only to the runner.
       if (saved.chatDelivery) job = { ...job, prompt: saved.prompt };
       Object.assign(saved, job);
@@ -453,7 +464,7 @@ export function recordExecution(data: TaskCenterData, job: RunnerJob) {
       const nativeSessionId = job.sessionId || job.threadId;
       if (job.conversationId) {
         const session = data.sessions.find((item) => item.id === job.conversationId);
-        if (session) Object.assign(session, { ...(nativeSessionId ? { nativeId: nativeSessionId } : {}), ...(job.contextSourcePartial !== undefined ? { partial: job.contextSourcePartial } : {}),
+        if (session && data.executions.findLast(item => item.conversationId === session.id)?.id === saved.id) Object.assign(session, { ...(nativeSessionId ? { nativeId: nativeSessionId } : {}), ...(job.contextSourcePartial !== undefined ? { partial: job.contextSourcePartial } : {}),
           ...(job.contextCoverage ? { contextCoverage: job.contextCoverage } : {}), protocol: job.protocol, status: job.status, updatedAt: job.updatedAt, excerpt: `${job.userMessage || ''}\n\n${job.output || ''}` });
       }
       if (nativeSessionId && !job.historySessionId && !job.conversationId) {
@@ -463,7 +474,9 @@ export function recordExecution(data: TaskCenterData, job: RunnerJob) {
         const id = session?.id || createHash('sha256').update(JSON.stringify(['agent-execution', deviceId, agent, nativeSessionId])).digest('hex');
         const newlyCreated = !session;
         if (!session) { session = { id, source: 'agentExecution', deviceId: job.deviceId || 'local', agent, agentLabel: job.agentLabel || agentDisplayName(agent), nativeId: nativeSessionId, title: job.title, cwd: job.cwd, partial: true, protocol: job.protocol || 'legacy', createdAt: job.createdAt || timestamp(), updatedAt: job.updatedAt || timestamp() }; data.sessions.push(session); }
-        Object.assign(session, { createdAt: session.createdAt || job.createdAt, sourceSessionId: job.sourceSessionId || null, status: job.status, updatedAt: job.updatedAt, excerpt: `${job.userMessage ?? job.prompt}\n\n${job.output || ''}` });
+        if (newlyCreated || data.executions.findLast(item => executionMatchesSession(item, session))?.id === saved.id) {
+          Object.assign(session, { createdAt: session.createdAt || job.createdAt, sourceSessionId: job.sourceSessionId || null, status: job.status, updatedAt: job.updatedAt, excerpt: `${job.userMessage ?? job.prompt}\n\n${job.output || ''}` });
+        }
         if (newlyCreated && !task.sessionIds.includes(id)) task.sessionIds.push(id);
       }
       const taskStatus = ({ launching: 'running', running: 'running', waiting: 'waiting', completed: 'review', failed: 'error', unknown: 'error', interrupted: 'ready' } as Partial<Record<string, TaskStatus>>)[job.status];
@@ -486,7 +499,7 @@ function frequentDirectories(data: TaskCenterData, deviceId: string, fallback = 
 }
 
 export function createCodexExecution({ database, tenantId, workspace, history, attachmentRoot, environment = {}, runnerFactory, directoryPicker = pickNativeDirectory }: CreateCodexExecutionOptions) {
-  let closing = false;
+  let closing = false, closed = false;
   let localProjectCache: { at: number; root: string; projects: TargetProject[] } = { at: 0, root: '', projects: [] };
   const localBranchChanges = new Map<string, ReturnType<typeof switchGitBranch>>();
   const localControls = new Set<string>();
@@ -507,7 +520,7 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
     }
   }
   const update = (job: RunnerJob) => {
-    if (closing) return;
+    if (closed || (closing && job.releaseStatus !== 'released' && job.releaseStatus !== 'failed')) return;
     const state = deliveries.get(job.id);
     if (state && !state.published && job.status === 'completed') {
       // Completion, desktop status and connection release can arrive together.
@@ -545,7 +558,10 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
   })();
   database.mutateTaskCenter(tenantId, (data) => {
     data.executions ||= [];
-    for (const job of data.executions) if (job.deviceId === 'local' && job.status !== 'unknown' && active.has(job.status) && !(job.status === 'queued' && job.contextSourceDeviceId && job.contextSourceDeviceId !== 'local' && !job.resumeSessionId && !job.resumeThreadId)) {
+    for (const job of data.executions) {
+      if (job.deviceId !== 'local') continue;
+      if (job.releaseStatus === 'releasing') job.releaseStatus = 'failed';
+      if (job.status === 'unknown' || !active.has(job.status) || (job.status === 'queued' && job.contextSourceDeviceId && job.contextSourceDeviceId !== 'local' && !job.resumeSessionId && !job.resumeThreadId)) continue;
       job.status = 'unknown'; job.request = null; job.message = '工作台已重启，请核对原 Agent 会话，避免重复执行';
       const task = data.tasks.find((item) => item.id === job.taskId); if (task) { task.status = 'error'; task.revision++; }
     }
@@ -639,7 +655,7 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
       if (!['switch', 'create'].includes(input.action || '')) throw httpError(400, '分支操作无效');
       if (localBranchChanges.has(repo)) throw httpError(409, '此仓库正在处理分支操作，请稍后重试');
       const change = (async () => {
-        const activeJobs = database.readTaskCenter(tenantId).executions.filter(job => job.deviceId === 'local' && (active.has(job.status) || job.releaseStatus === 'releasing'));
+        const activeJobs = database.readTaskCenter(tenantId).executions.filter(job => job.deviceId === 'local' && isExecutionUnresolved(job));
         const activeRepos = await Promise.all(activeJobs.map(job => gitRoot(job.cwd).catch(() => '')));
         if (activeRepos.includes(repo)) throw httpError(409, '此仓库有任务正在执行，请结束后再切换分支');
         return switchGitBranch(cwd, input.branch, input.action === 'create');
@@ -712,7 +728,7 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
         const selection = deviceId === 'local' ? undefined : selectedRemoteDirectory(data.directoryRequests, deviceId, actor.id, cwd);
         if (deviceId !== 'local' && !insideRemoteDirectory(project.cwd, cwd) && !selection) throw httpError(403, '请先在目标设备使用“选择目录”授权此工作目录');
         if (task.revision !== input.revision) throw httpError(409, '任务已更新，请刷新后执行');
-        if (task.status === 'running' || (data.executions || []).some((item) => item.taskId === task.id && (active.has(item.status) || item.releaseStatus === 'releasing'))) throw httpError(409, '该任务已有执行，请先等待完成或停止，结果未知时请核对原会话');
+        if (task.status === 'running' || (data.executions || []).some((item) => item.taskId === task.id && isExecutionUnresolved(item))) throw httpError(409, '该任务已有执行，请先等待完成或停止，结果未知时请核对原会话');
         if (data.handoffs.some((item) => item.taskId === task.id && item.mode === 'continue' && ['pending', 'received'].includes(item.status))) throw httpError(409, '请先取消原手动接续请求，再直接执行');
         const sourceId = input.sourceSessionId || null;
         if (sourceId && !task.sessionIds.includes(sourceId)) throw httpError(400, '接续来源必须属于当前任务');
@@ -753,12 +769,12 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
         const currentRemote = remote && data.sessions.find(item => item.id === id);
         const remoteProject = currentRemote && remoteContinuationProject(data, currentRemote);
         if (remote && (!remoteProject || currentRemote?.nativeId !== nativeSessionId || currentRemote.cwd !== session.cwd)) throw httpError(409, '目标连接器未启用原会话续聊，或会话工作目录不在可执行项目中，请刷新设备后重试');
-        if (data.executions?.some((item) => item.deviceId === deviceId && (active.has(item.status) || item.releaseStatus === 'releasing') && [item.resumeThreadId, item.threadId, item.sessionId].includes(nativeSessionId))) throw httpError(409, '该会话已有执行或结果待核对，请先处理当前执行');
+        if (data.executions?.some((item) => item.deviceId === deviceId && isExecutionUnresolved(item) && [item.resumeThreadId, item.threadId, item.sessionId].includes(nativeSessionId))) throw httpError(409, '该会话已有执行或结果待核对，请先处理当前执行');
         const aliases = [id, ...data.sessions.filter((item) => item.deviceId === deviceId && item.agent === 'codex' && item.nativeId === nativeSessionId).map((item) => item.id)];
         if (data.tasks.some(task => task.collaborationId && task.sessionIds.some(sessionId => aliases.includes(sessionId)))) throw httpError(409, '请进入协作空间，通过对应分工继续原会话');
         let task = data.tasks.find((item) => item.sessionIds.some((sessionId) => aliases.includes(sessionId)));
         const existingTaskId = task?.id;
-        if (existingTaskId && (data.executions?.some((item) => item.taskId === existingTaskId && (active.has(item.status) || item.releaseStatus === 'releasing')) || data.handoffs.some((item) => item.taskId === existingTaskId && item.mode === 'continue' && ['pending', 'received'].includes(item.status)))) throw httpError(409, '任务已有执行或交接，请先处理');
+        if (existingTaskId && (data.executions?.some((item) => item.taskId === existingTaskId && isExecutionUnresolved(item)) || data.handoffs.some((item) => item.taskId === existingTaskId && item.mode === 'continue' && ['pending', 'received'].includes(item.status)))) throw httpError(409, '任务已有执行或交接，请先处理');
         if (!task) {
           task = { id: randomUUID(), title: session.title.slice(0, 120), status: 'ready', revision: 1, contextVersion: 1, content: session.title, sessionIds: [id], events: [], createdAt: timestamp(), updatedAt: timestamp() };
           data.tasks.push(task);
@@ -777,7 +793,7 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
         if (!history) throw httpError(503, '历史会话服务不可用');
         await history.resolveSource(id);
       }
-      const executions = database.readTaskCenter(tenantId).executions?.filter((item) => item.historySessionId === id) || [];
+      const executions = database.readTaskCenter(tenantId).executions?.filter((item) => item.historySessionId === id).map(publicExecution) || [];
       const job = executions.at(-1);
       return { executions, execution: job?.status === 'failed' && /already has an active writer/i.test(job.message || '') ? { ...job, status: 'blocked', errorCode: 'CODEX_THREAD_BUSY', message: writerConflictMessage } : job || null };
     },
@@ -787,11 +803,16 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
       if (!job) throw httpError(404, '执行不存在');
       if (actor.connectorDeviceId !== undefined && actor.connectorDeviceId !== job.deviceId) throw httpError(403, '执行不属于此设备');
       checkControlState(job, input.action);
-      const sharedReceipt = input.action === 'report' && actor.id && actor.sharedDeviceId === job.deviceId && job.sharedDeviceMemberId === actor.id
+      const receipt = input.action === 'report' && job.deviceId !== 'local'
         ? createHash('sha256').update(JSON.stringify([input.report, input.controlAck, input.controlError])).digest('hex') : undefined;
-      // Only the original claimant can replay a receipt after unsharing.
-      // A manually closed job may acknowledge new evidence, but never apply it.
-      if (sharedReceipt && (job.manualResolution || sharedReceipt === job.sharedDeviceReportDigest)) return { executionId: job.id };
+      const duplicate = (saved: Execution) => Boolean(receipt && receipt === (saved.deviceReportDigest ?? saved.sharedDeviceReportDigest)
+        && executionResult(saved).status === saved.status);
+      if (receipt && (job.manualResolution || duplicate(job))) {
+        // Only the original shared claimant may replay an accepted receipt
+        // after unsharing. Ordinary devices still require a current owner.
+        if (!actor.id || actor.sharedDeviceId !== job.deviceId || job.sharedDeviceMemberId !== actor.id) reportingDevice(snapshot, job, actor);
+        return { executionId: job.id };
+      }
       if (input.action === 'attachments') {
         const device = database.readTaskCenter(tenantId).devices.find(item => item.id === job.deviceId);
         if (job.deviceId === 'local' || !actor.id || device?.owner !== actor.id || (device.sharedFromPersonal && actor.sharedDeviceId !== device.id)) throw httpError(403, '只有目标设备的连接器账号可以读取附件');
@@ -818,7 +839,7 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
           const commit = (delivery?: Awaited<ReturnType<typeof stageChatDelivery>>) => database.mutateTaskCenter(tenantId, (data) => {
             const saved = data.executions.find((item) => item.id === job.id)!;
             const device = reportingDevice(data, saved, actor);
-            if (saved.manualResolution) {
+            if (saved.manualResolution || duplicate(saved)) {
               if (input.action === 'report') return { executionId: saved.id };
               throw httpError(409, '该执行已人工核对并关闭');
             }
@@ -854,7 +875,7 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
               ? codexProviderError(report.output ?? saved.output) : undefined;
             const previousError = saved.agent === 'codex' && saved.protocol === 'acp' && saved.status === 'completed' ? codexProviderError(saved.output) : undefined;
             const terminalStatus = previousError ? 'failed' : saved.status;
-            if (['completed', 'failed', 'interrupted'].includes(terminalStatus) && (incomingError ? 'failed' : reportStatus) !== terminalStatus) throw httpError(409, '执行已经结束');
+            if (isExecutionTerminal(terminalStatus) && (incomingError ? 'failed' : reportStatus) !== terminalStatus) throw httpError(409, '执行已经结束');
             const patch: Partial<ExecutionRecord> & Record<string, unknown> = {};
             if (report.collaborationSessionNotCreated !== undefined) {
               if (report.collaborationSessionNotCreated !== true || !saved.collaborationId || !['launching', 'failed', 'interrupted'].includes(saved.status) ||
@@ -864,7 +885,8 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
             }
             if (report.releaseStatus !== undefined) {
               if (!['releasing', 'released', 'failed'].includes(report.releaseStatus)) throw httpError(400, '连接释放状态无效');
-              patch.releaseStatus = report.releaseStatus;
+              // An out-of-order receipt must never reopen a finished release.
+              if (saved.releaseStatus !== 'released' && !(saved.releaseStatus === 'failed' && report.releaseStatus === 'releasing')) patch.releaseStatus = report.releaseStatus;
             }
             if (report.contextEvidenceError !== undefined) {
               if (!saved.conversationId || typeof report.contextEvidenceError !== 'string' || !report.contextEvidenceError.trim() || report.contextEvidenceError.length > 2000) throw httpError(400, '执行记录同步错误无效');
@@ -902,8 +924,9 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
               patch.contextBrief = brief;
             }
             if (JSON.stringify(report.request || null).length > 64000) throw httpError(400, '交互请求过大');
-            if (sharedReceipt) saved.sharedDeviceReportDigest = sharedReceipt;
-            recordExecution(data, { ...saved, ...patch, status: reportStatus, request: report.request as InteractionRequest || null, desktopOpened: Boolean(report.desktopOpened), updatedAt: timestamp() });
+            saved.deviceReportDigest = receipt;
+            recordExecution(data, { ...saved, ...patch, status: reportStatus, request: report.request as InteractionRequest || null,
+              desktopOpened: report.desktopOpened === undefined ? saved.desktopOpened : Boolean(report.desktopOpened), updatedAt: timestamp() });
             delivery?.commit(data);
             if (saved.control?.id === input.controlAck) { saved.control = null; saved.controlError = input.controlError ? String(input.controlError).slice(0, 2000) : null; }
             return { executionId: saved.id };
@@ -945,9 +968,13 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
       return { executionId: job.id };
     },
     async close() {
-      closing = true; runner.close();
-      await Promise.all([...deliveries.values()].map(state => state.pending ?? discardChatDelivery(state.target)));
-      deliveries.clear();
+      closing = true;
+      try { await runner.close(); }
+      finally {
+        closed = true;
+        await Promise.all([...deliveries.values()].map(state => state.pending ?? discardChatDelivery(state.target)));
+        deliveries.clear();
+      }
     }
   };
 }

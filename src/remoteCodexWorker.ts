@@ -10,6 +10,7 @@ import { syncRemoteGit, type GitReadClaim, type GitSnapshot } from './remoteGitW
 import { insideRemoteDirectory, resolveRemoteDirectory } from './remoteDirectory.js';
 import { localAgentEnvironment } from './localExecution.js';
 import { isAdditionalAcpAgent } from '../shared/acpAgents.js';
+import { isExecutionTerminal } from '../shared/executionState.js';
 import { AcpPreferredRunner, AcpTaskRunner, AgentRunnerSet, configuredAcpAgents } from './acpAgent.js';
 import { contextPrompt, freezeContext, readContext, type ContextDelivery, type ContextEntry, type SessionContext } from './contextCompiler.js';
 import { verifyBundle, verifySnapshot } from '@auto-workflow/context-engine';
@@ -39,7 +40,7 @@ interface RemoteJob {
   contextEvidenceError?: string;
 }
 type ChatReceipt = { digest: string } | { acknowledged: true };
-type JournalEntry = RemoteJob & { chatReceipt?: ChatReceipt & { reported: boolean } };
+type JournalEntry = RemoteJob & { reported?: true; chatReceipt?: ChatReceipt & { reported: boolean } };
 type Request = (method: string, body?: unknown, endpoint?: string) => unknown;
 interface RemoteRunner {
   projects(root: string): Promise<AgentProject[]>;
@@ -47,7 +48,7 @@ interface RemoteRunner {
   respond(id: string, input: unknown): Promise<unknown>;
   stop(id: string): Promise<unknown>;
   reconcile(job: RemoteJob): Promise<unknown>;
-  close(): void;
+  close(): void | Promise<void>;
 }
 interface WorkerOptions {
   environment?: NodeJS.ProcessEnv;
@@ -125,7 +126,7 @@ export class RemoteCodexWorker {
       await discardChatDelivery(delivery);
     }
     const receipt = this.chatReceipts.get(job.id);
-    const journal: JournalEntry = receipt ? { ...job, chatReceipt: { ...receipt, reported } } : job;
+    const journal: JournalEntry = receipt ? { ...job, chatReceipt: { ...receipt, reported } } : reported ? { ...job, reported: true } : job;
     await writeFile(file + '.pending', JSON.stringify(journal), { mode: 0o600 });
     await rename(file + '.pending', file);
   }
@@ -144,11 +145,15 @@ export class RemoteCodexWorker {
     try { await rm(path.join(this.directory, id + '.json.delivery'), { force: true }); }
     catch { console.warn(`执行 ${id} 的文件已送达，临时副本清理失败，连接器重启时将重试`); }
   }
-  private async acknowledgeChat(report: RemoteJob) {
+  private async acknowledgeReport(report: RemoteJob, completedDelivery: boolean) {
     // A release/control update may have been journaled while uploading. Keep
     // that newer status pending, but never upload the acknowledged bytes again.
     const current = this.pending.get(report.id);
     if (!current) return;
+    if (!completedDelivery) {
+      if (current === report) await this.persist(current, true);
+      return;
+    }
     const previous = this.chatReceipts.get(report.id);
     this.chatReceipts.set(report.id, { acknowledged: true });
     await this.persist(current, current === report);
@@ -283,8 +288,8 @@ export class RemoteCodexWorker {
       if (completedDelivery) Object.assign(wire, await this.readChatReceipt(id));
       try {
         await this.request('POST', { action: 'report', executionId: id, report: wire, controlAck: wire.controlAck, controlError: wire.controlError }, '/api/task-center/execution-action');
-        if (completedDelivery) {
-          this.queue = this.queue.then(() => this.acknowledgeChat(report)).catch((error: unknown) => { this.storageError = error; });
+        if (completedDelivery || isExecutionTerminal(report.status || '')) {
+          this.queue = this.queue.then(() => this.acknowledgeReport(report, completedDelivery)).catch((error: unknown) => { this.storageError = error; });
           await this.queue;
           if (this.storageError) throw this.storageError;
         }
@@ -325,17 +330,20 @@ export class RemoteCodexWorker {
         if (!/^[a-f0-9-]{36}\.json$/.test(file)) continue;
         const parsed: unknown = JSON.parse(await readFile(path.join(this.directory, file), 'utf8'));
         if (!isRemoteJob(parsed)) continue;
-        const { chatReceipt, ...job } = parsed as JournalEntry;
+        const { chatReceipt, reported, ...job } = parsed as JournalEntry;
         if (job.id + '.json' !== file || job.deviceId !== this.deviceId) continue;
+        const releaseInterrupted = job.releaseStatus === 'releasing';
+        if (releaseInterrupted) job.releaseStatus = 'failed';
         if (typeof job.status === 'string' && ['launching', 'running', 'waiting'].includes(job.status)) { job.status = 'unknown'; job.request = null; job.message = '连接器已重启，请核对原 Agent 会话，不会重复执行'; }
         this.saved.set(job.id, job);
         if (job.chatDelivery === true && chatReceipt) {
           if ('acknowledged' in chatReceipt && chatReceipt.acknowledged === true) {
             this.chatReceipts.set(job.id, { acknowledged: true });
             if (files.has(file + '.delivery')) await this.removeChatReceipt(job.id);
-            if (chatReceipt.reported === true) continue;
+            if (chatReceipt.reported === true && !releaseInterrupted) continue;
           } else if ('digest' in chatReceipt) this.chatReceipts.set(job.id, { digest: chatReceipt.digest });
         }
+        if (reported === true && isExecutionTerminal(job.status || '') && !releaseInterrupted) continue;
         this.pending.set(job.id, job);
       }
       this.loaded = true;
@@ -513,13 +521,17 @@ export class RemoteCodexWorker {
         }
       } else if (['launching', 'running', 'waiting'].includes(job.status) && !this.saved.has(job.id)) {
         this.update({ ...job, status: 'unknown', request: null, message: '本机没有这次执行的运行记录，请核对 Agent 会话' });
+      } else if (isExecutionTerminal(job.status) && job.releaseStatus === 'releasing' && !this.saved.has(job.id)) {
+        // A lost journal cannot prove that the process exited. Report only
+        // cleanup uncertainty, keeping the accepted output and chat delivery.
+        this.update({ id: job.id, deviceId: this.deviceId, status: job.status, releaseStatus: 'failed' });
       }
     }
     await this.flush();
     await this.syncControls();
   }
   async shutdown() {
-    this.close();
+    await this.close();
     for (const job of this.saved.values()) if (['launching', 'running', 'waiting'].includes(job.status || '')) {
       this.update({ ...job, status: 'unknown', request: null, message: '连接器已退出，请核对原 Agent 会话；不会自动重复执行' });
     }
@@ -530,10 +542,11 @@ export class RemoteCodexWorker {
     }
   }
   close() {
-    this.runner.close();
+    const closing = this.runner.close();
     this.queue = this.queue.then(async () => {
       for (const delivery of this.deliveries.values()) await discardChatDelivery(delivery);
       this.deliveries.clear();
     });
+    return closing;
   }
 }

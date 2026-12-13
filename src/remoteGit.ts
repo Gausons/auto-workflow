@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isExecutionUnresolved } from '../shared/executionState.js';
 import type { Device, GitBranchState, GitRequest, TaskCenterData } from '../shared/taskTypes.js';
 import type { GitReadOrder, RemoteGitReadStore } from './storage/remoteGitReads.js';
 import { httpError } from './rbac.js';
@@ -68,7 +69,7 @@ function applyAction(r: GitRequest, input: Action, activity: () => DeviceActivit
   if (input.action === 'claim' || input.action === 'claim-read') {
     if (input.action === 'claim-read' && (r.deviceId !== input.deviceId || r.action !== 'list' || !r.refsOnly)) throw httpError(409, '分支读取请求不匹配');
     if (r.status !== 'pending') throw httpError(409, '分支请求已被领取或过期');
-    if (r.action !== 'list' && activity().some(data => data.executions?.some(j => j.deviceId === r.deviceId && (['launching', 'running', 'waiting', 'unknown'].includes(j.status) || j.releaseStatus === 'releasing')))) throw httpError(409, '目标设备有任务正在执行');
+    if (r.action !== 'list' && activity().some(data => data.executions?.some(j => j.deviceId === r.deviceId && j.status !== 'queued' && isExecutionUnresolved(j)))) throw httpError(409, '目标设备有任务正在执行');
     r.status = 'running'; r.updatedAt = new Date().toISOString(); return;
   }
   if (input.action === 'verify') {
@@ -115,7 +116,7 @@ export function createRemoteGit(database: Database, tenantId: string) {
         if (input.action !== 'list') {
           for (const activity of [data, ...database.otherDeviceActivity(tenantId, device)]) {
             assertNoRemoteGitMutation(activity, deviceId);
-            if (activity.executions?.some(j => j.deviceId === deviceId && (['queued', 'launching', 'running', 'waiting', 'unknown'].includes(j.status) || j.releaseStatus === 'releasing'))) throw httpError(409, '目标设备有任务正在执行或结果待核对，请结束后再切换分支');
+            if (activity.executions?.some(j => j.deviceId === deviceId && isExecutionUnresolved(j))) throw httpError(409, '目标设备有任务正在执行或结果待核对，请结束后再切换分支');
           }
         }
         // Retain mutation receipts for idempotency and age out old list reads.

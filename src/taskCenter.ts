@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { agentDisplayName } from '../shared/agentLabels.js';
 import { taskContent, taskTitle } from '../shared/taskContent.js';
+import { isExecutionUnresolved } from '../shared/executionState.js';
 import { hostname } from 'node:os';
 import { localExecutionEnabled } from './localExecution.js';
-import { executionSession, nativeSessionKey, sameNativeSession, sessionExecutionResult, executionResult } from './sessionIdentity.js';
+import { executionSession, nativeSessionKey, indexSessionResults, publicExecution, executionResult } from './sessionIdentity.js';
 import { findCollaboration, requireFinishedCollaborationRuns } from './collaborationValidation.js';
 import { httpError } from './rbac.js';
 import { validateRemoteHistory, remoteHistorySummary } from './remoteHistory.js';
@@ -89,24 +90,32 @@ export function createTaskCenter({ database, tenantId, history, environment = {}
     };
   }
   function snapshot(local: LocalCatalog, data = database.readTaskCenter(tenantId)): TaskCenterData {
-    const synthetic = new Set(data.sessions.filter(s => s.nativeId && (executionSession(s) || s.source === 'conversation')).map(nativeSessionKey));
-    const sessions = [...local.sessions.filter(s => !synthetic.has(nativeSessionKey(s))), ...data.sessions.filter(s => executionSession(s) || s.source === 'conversation' || !synthetic.has(nativeSessionKey(s))).map(s => {
-      if (!executionSession(s)) return s;
-      const imported = [...local.sessions, ...data.sessions].find(other => !executionSession(other) && other.source !== 'conversation' && sameNativeSession(s, other));
-      return { ...s, historyId: imported?.historyId || imported?.id };
-    })].map(s => sessionExecutionResult(s, data));
+    const correctedTasks = new Set<string>();
     const executions = (data.executions || []).map(job => {
-      const result = executionResult(job);
+      const result = publicExecution(executionResult(job));
+      // Task status follows the last appended turn, not the last receipt.
+      if (job.status === 'completed' && result.status === 'failed') correctedTasks.add(job.taskId);
+      else correctedTasks.delete(job.taskId);
       // Chat uploads are downloaded through their room, never via runner-local paths.
       return result.attachments?.length && result.userMessage
         ? { ...result, prompt: result.userMessage, attachments: undefined } : result;
     });
+    const applyResult = indexSessionResults(executions);
+    const synthetic = new Set(data.sessions.filter(s => s.nativeId && (executionSession(s) || s.source === 'conversation')).map(nativeSessionKey));
+    const imported = new Map<string, string>();
+    const allSessions = [...local.sessions, ...data.sessions];
+    for (const s of allSessions) {
+      if (!s.nativeId || executionSession(s) || s.source === 'conversation') continue;
+      const key = nativeSessionKey(s);
+      if (synthetic.has(key) && !imported.has(key)) imported.set(key, s.historyId || s.id);
+    }
+    const sessions = allSessions.filter(s => executionSession(s) || s.source === 'conversation' || !synthetic.has(nativeSessionKey(s)))
+      .map(s => applyResult(executionSession(s) ? { ...s, historyId: imported.get(nativeSessionKey(s)) } : s));
     // Directed handoff documents and request metadata are served by the team collaboration API.
     const { collaborations: _collaborations, ...publicData } = data;
     return { ...publicData, devices: [local.device, ...data.devices].map(d => ({ ...d, online: online(d), cardHidden: data.hiddenDeviceIds?.includes(d.id) || false })),
       executions, sessions: sessions.map(remoteHistorySummary), tasks: sortTasks(data.tasks.map(task => {
-        const latest = executions.filter(job => job.taskId === task.id).at(-1);
-        const corrected = latest?.status === 'failed' && data.executions?.find(job => job.id === latest.id)?.status === 'completed' && task.status === 'review';
+        const corrected = correctedTasks.has(task.id) && task.status === 'review';
         return { ...task, ...(corrected ? { status: 'error' as const } : {}), content: taskContent(task) };
       })) };
   }
@@ -126,6 +135,11 @@ export function createTaskCenter({ database, tenantId, history, environment = {}
       const allDevices = [local.device, ...data.devices];
       const taskFor = () => find(data.tasks, input.taskId);
       const editable = (task: Task) => { if (input.revision !== task.revision) throw httpError(409, '任务已在其他位置更新，请刷新后重试'); };
+      const requireIdleSource = (task: Task) => {
+        if (task.status === 'running' || data.executions?.some(job => job.taskId === task.id && isExecutionUnresolved(job))) {
+          throw httpError(409, '请先在原 Agent 停止或完成当前步骤，并核对执行和连接释放状态');
+        }
+      };
       const saveTask = (titleValue: unknown, context: InputRecord | Partial<TaskContext> = {}, contentValue?: unknown) => {
         let title = titleValue, content = contentValue === undefined ? undefined : required(contentValue, 64000);
         if (content !== undefined) title = taskTitle(content);
@@ -161,7 +175,7 @@ export function createTaskCenter({ database, tenantId, history, environment = {}
         }
         case 'update': {
           const task = taskFor(); editable(task);
-          if (data.executions?.some(j => j.taskId === task.id && ['queued', 'launching', 'running', 'waiting', 'unknown'].includes(j.status))) throw httpError(409, 'Agent 正在执行或结果待核对，请先处理执行记录');
+          if (data.executions?.some(j => j.taskId === task.id && isExecutionUnresolved(j))) throw httpError(409, 'Agent 正在执行或结果待核对，请先处理执行记录');
           const previousContent = taskContent(task);
           const content = input.content !== undefined ? required(input.content, 64000) : undefined;
           if (task.collaborationId) {
@@ -204,7 +218,7 @@ export function createTaskCenter({ database, tenantId, history, environment = {}
           const task = taskFor(); editable(task);
           const sessionId = required(input.sessionId, 250);
           if (!task.sessionIds.includes(sessionId)) throw httpError(404, '会话不属于此任务');
-          const busy = (id: string) => data.executions?.some(j => j.taskId === id && ['queued', 'launching', 'running', 'waiting', 'unknown'].includes(j.status)) || data.handoffs.some(h => (h.taskId === id || h.destinationTaskId === id) && ['pending', 'received'].includes(h.status));
+          const busy = (id: string) => data.executions?.some(j => j.taskId === id && isExecutionUnresolved(j)) || data.handoffs.some(h => (h.taskId === id || h.destinationTaskId === id) && ['pending', 'received'].includes(h.status));
           if (busy(task.id)) throw httpError(409, '请先处理当前执行或交接，再调整归属');
           let target: Task | undefined;
           if (input.action === 'move') {
@@ -279,7 +293,7 @@ export function createTaskCenter({ database, tenantId, history, environment = {}
           const mode = input.mode as HandoffMode;
           const device = find(allDevices, input.deviceId), agent = required(input.agent, 80);
           if (!device.agents.includes(agent)) throw httpError(400, '目标 Agent 不存在');
-          if (input.mode === 'continue' && task.status === 'running') throw httpError(409, '请先在原 Agent 停止或完成当前步骤，再将任务设为待接续');
+          if (mode === 'continue') requireIdleSource(task);
           if (input.mode === 'continue' && data.handoffs.some(h => h.taskId === task.id && h.mode === 'continue' && ['pending', 'received'].includes(h.status))) throw httpError(409, '已有待完成的接续，请先处理或取消');
           let targetSessionId: string | null = null;
           if (input.mode === 'reference') {
@@ -309,6 +323,7 @@ export function createTaskCenter({ database, tenantId, history, environment = {}
           if (input.status === 'started' && (h.status !== 'received' || h.mode === 'reference')) throw httpError(409, '请先确认接收，引用信息不改变执行状态');
           if (input.status === 'received' && h.status !== 'pending') throw httpError(409, '交接状态已变化');
           if (input.status === 'started') {
+            if (h.mode === 'continue') requireIdleSource(task);
             const session = find(allSessions, input.sessionId);
             if (session.deviceId !== h.deviceId || session.agent !== h.agent) throw httpError(400, '请选择目标设备和 Agent 上的新会话');
             if (task.sessionIds.includes(session.id)) throw httpError(409, '请选择新接续会话，不能使用已关联的原会话');

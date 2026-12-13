@@ -90,7 +90,7 @@ export const docs: DocPage[] = [
         ['新建任务', '已选执行项目时，发送会创建任务并提交给 Agent。所选设备离线时，执行会排队。没有可用项目时，仍可先创建任务。'],
         ['缺陷工作台 → 生成任务', '只生成任务，不启动 Agent。再次生成会打开已有任务。任务上下文保留编号、描述及附件链接。有复现步骤、预期或实际结果时也会带入。']
       ]) +
-      '<p>打开<a href="/tasks/new">新建任务</a>，写清目标和验收条件。检查设备、Agent、项目、工作目录和 Git 分支，按需调整模型与思考强度。点击发送或按 ⌘ / Ctrl + Enter。遇到“任务已创建，但 Agent 启动失败”，请检查原任务的执行记录，避免重复提交。</p>' +
+      '<p>打开<a href="/tasks/new">新建任务</a>，写清目标和验收条件。检查设备、Agent、项目、工作目录和 Git 分支，按需调整模型与思考强度。点击发送或按 ⌘ / Ctrl + Enter。遇到“任务已创建，但 Agent 启动失败”或“启动结果待核对”，请检查原任务的执行记录和目标设备，避免重复提交。</p>' +
       '<p>要接着处理已有任务（包括<a href="/docs/jira#sync">从缺陷生成的任务</a>），在<a href="/tasks">任务中心</a>点击“继续任务”直接进入会话页。打开页面不会自动执行。</p>' +
       '<ul><li>已有会话时，页面显示最近更新的关联会话，远端只显示已同步内容。支持续聊时，发送消息即可继续原对话。其他会话可从“活动记录”打开。要换 Agent，选择<a href="/docs/sessions#continue">“带上下文新开会话”</a>。</li><li>还没有会话时，核对任务正文，选择执行位置和工作目录，按需补充指令。点击发送后在原任务下执行。</li></ul>' },
     { id: 'composer', title: '目标、计划模式与附件', html: '<p>在新建任务输入框左下角点“＋”。</p><ul><li><strong>目标</strong>　填写完成条件，例如“订单为空时显示空状态，已有订单仍可打开详情”。</li><li><strong>计划模式</strong>　要求 Agent 先给出计划，等你确认后再实施。可与目标同时开启，发送前可分别关闭。</li><li><strong>添加文件</strong>　最多 10 个，单个不超过 5 MB，合计不超过 10 MB。附件只用于本次执行。远端需支持附件的连接器，下载后校验大小和 SHA-256，校验失败不会启动 Agent。</li></ul>' +
@@ -164,7 +164,7 @@ export const docs: DocPage[] = [
       table(['操作', '对 Jira 的影响'], [
         ['刷新建议', '调用模型，更新建议与理由，不修改 Jira 经办人。'],
         ['分配给某人 / 一键分配', '手动写回单条或批量可用建议，即使自动分配已关闭也会修改 Jira。'],
-        ['开启自动分配', '同步后自动应用可用建议。启用前核对候选人、建议质量与 Jira 分配权限。']
+        ['开启自动分配', '定时同步只处理本轮新增或影响建议的内容有变化的问题。自动写回前再次检查 Jira 版本、处理状态和经办人，已有经办人时跳过。']
       ]) +
       '<p>生成建议时会向所选模型服务发送问题信息和候选人员职责。测试连接也可能产生模型用量。自托管可在对应空间的环境文件中设置初始值，已保存的页面配置优先。</p>' +
       code('ENABLE_AI_ASSIGNMENT=true\nENABLE_AUTO_ASSIGNMENT=false\nAI_ASSIGNMENT_MODEL=your-model-id\nOPENAI_API_KEY=replace-with-your-key\nOPENAI_BASE_URL=https://api.openai.com/v1', 'dotenv') },
@@ -258,10 +258,11 @@ export const docs: DocPage[] = [
       code('{\n  "action": "create",\n  "content": "整理登录模块的现有测试，列出遗漏场景。"\n}', 'POST /api/task-center') +
       table(['方法与路径', '请求与结果'], [
         ['POST /api/sync', '触发缺陷同步。请先确认数据源和自动分配设置，启用自动分配后可能改写经办人。'],
+        ['POST /api/bugs/:id/assignment/apply', '传 assigneeId 指定经办人。采纳页面建议时同时传 recommendationId。建议已变化时返回 409，请刷新后重新确认。'],
         ['POST /api/bugs/:id/task', '使用缺陷 id，无需请求体。新建返回 201，已有任务返回 200。两者都包含 taskId、revision 和 existing。'],
         ['POST /api/task-center', '用上例创建，返回 200、taskId 和 revision。更新时传 action 为 update、taskId、当前 revision、status 和要修改的 content。'],
         ['POST /api/task-center/execute', '提交普通任务的 taskId、当前 revision、deviceId、projectId，可附 instruction。返回 202 和 executionId。协作任务使用下方的分工接口。'],
-        ['POST /api/task-center/resolve-unknown', '所有者和管理员核实 ACP 执行已停止后，提交 taskId、executionId、任务 revision、执行 updatedAt、requestId、confirmedStopped=true 和 evidence。只按中断处理，保留审计记录。']
+        ['POST /api/task-center/resolve-unknown', '所有者和管理员提交 taskId、executionId、任务 revision、执行 updatedAt、requestId 和核对依据 evidence。核实待核对的 ACP 执行已停止时传 confirmedStopped=true，按中断处理。已结束但连接释放失败时，核实原设备连接已释放后传 confirmedReleased=true，保留原结果。两种操作都会记录审计。']
       ]) +
       note('202 表示已受理。请用 executionId 在任务快照的 executions 中跟进。普通任务创建和执行接口不按 requestId 去重。请求超时或结果未知时，先核对任务和原执行，不要自动重发、换通道或另建会话。') },
     { id: 'history-api', title: '历史会话与接续', html:
@@ -338,7 +339,7 @@ export const docs: DocPage[] = [
   ] },
   { slug: 'troubleshooting', group: '资源', title: '故障排查', description: '根据任务状态、设备日志或 HTTP 响应定位问题。涉及执行的请求，先核对原记录再操作。', sections: [
     { id: 'unknown', title: '执行显示“结果待核对”', html: note('指令可能已经到达 Agent。此时请保留原会话和连接器状态目录，不要重发指令、另建会话或切换执行通道。') +
-      '<ol><li>在任务中心打开原任务，核对执行时间、设备、项目和最近输出。</li><li>在目标设备查看原 Agent 会话、连接器日志和代码变更，确认该轮是否仍在运行。</li><li>原生 Codex 可点击“核对执行结果”。无法唯一匹配本轮时，继续在原客户端核实。</li><li>ACP 执行确认已停止后，所有者或管理员可点“人工核对”，填写依据、勾选确认并点“按中断处理”。这会解除任务阻塞，保留原记录，不会标记成功或重发指令。</li></ol>' },
+      '<ol><li>在任务中心打开原任务，核对执行时间、设备、项目和最近输出。</li><li>在目标设备查看原 Agent 会话、连接器日志和代码变更，确认该轮是否仍在运行。</li><li>原生 Codex 可点击“核对执行结果”。无法唯一匹配本轮时，继续在原客户端核实。</li><li>ACP 执行确认已停止后，所有者或管理员可点“人工核对”，填写依据、勾选确认并点“按中断处理”。原记录会保留，系统不会标记成功或重发指令。</li><li>连接释放失败时，请单独核实原设备连接已释放。所有者或管理员可点“人工确认连接已释放”并填写依据，保留本轮结果。</li></ol>' },
     { id: 'offline', title: '设备离线、仅同步或找不到 Agent', html: '<p>通过网页命令接入的设备，可在运行连接器的用户账号下查看连接标识、状态和日志路径。</p>' +
       code('npx --yes agent-workbench-connector@latest --status') +
       table(['现象', '下一步'], [

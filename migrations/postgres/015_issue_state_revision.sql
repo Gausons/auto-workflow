@@ -1,0 +1,2 @@
+ALTER TABLE user_states
+  ADD COLUMN IF NOT EXISTS revision BIGINT NOT NULL DEFAULT 1 CHECK (revision > 0);

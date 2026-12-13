@@ -1,0 +1,61 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { setImmediate as settle } from 'node:timers/promises';
+import { scheduleTaskCenterCheck } from '../src/taskCenterMaintenance.js';
+
+test('tenant checks run at startup, coalesce changes and periodically reconcile other processes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let calls = 0;
+  const check = scheduleTaskCenterCheck(async () => { calls++; }, error => assert.fail(String(error)));
+  const advance = async (ms: number) => { t.mock.timers.tick(ms); await settle(); };
+  await advance(1500);
+  assert.equal(calls, 1);
+  await advance(20_000);
+  assert.equal(calls, 1);
+  check.wake();
+  await advance(1000);
+  check.wake();
+  await advance(500);
+  assert.equal(calls, 2);
+  await advance(30_000);
+  assert.equal(calls, 3);
+  await check.close();
+  check.wake();
+  await advance(60_000);
+  assert.equal(calls, 3);
+});
+
+test('changes during a check are retained, errors can recover and closing drains in-flight work', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let releaseFirst!: () => void, releaseLast!: () => void;
+  const first = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const last = new Promise<void>(resolve => { releaseLast = resolve; });
+  let calls = 0, errors = 0;
+  const check = scheduleTaskCenterCheck(async () => {
+    calls++;
+    if (calls === 1) return first;
+    if (calls === 2) throw new Error('temporary failure');
+    if (calls === 3) return 'busy';
+    return last;
+  }, () => { errors++; });
+  const advance = async (ms: number) => { t.mock.timers.tick(ms); await settle(); };
+  await advance(1500);
+  check.wake();
+  await advance(60_000);
+  assert.equal(calls, 1);
+  releaseFirst();
+  await settle();
+  await advance(1500);
+  assert.equal(errors, 1);
+  await advance(1500);
+  await advance(1500);
+  assert.equal(calls, 4);
+  let done = false;
+  const closing = check.close().then(() => { done = true; });
+  await settle();
+  assert.equal(done, false);
+  releaseLast();
+  await closing;
+  await advance(60_000);
+  assert.equal(calls, 4);
+});

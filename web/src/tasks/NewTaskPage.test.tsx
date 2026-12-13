@@ -18,7 +18,7 @@ function setup(permissions = ['work.execute'], failExecute = false, remote = fal
   const completeGit = (id: string) => client.setQueryData(['task-center', 'snapshot'], { ...snapshot, gitRequests: [{ id, status: 'completed' }] });
   const fetchMock = vi.fn().mockImplementation((path: string, init?: RequestInit) => {
     const body = init?.body ? JSON.parse(String(init.body)) : {};
-    const status = path === '/api/task-center/execute' && failExecute ? 500 : 200;
+    const status = path === '/api/task-center/execute' && failExecute ? 409 : 200;
     if (path === '/api/task-center/git' && remote && body.action !== 'create') queueMicrotask(() => completeGit(body.requestId));
     const payload = path === '/api/bootstrap' ? { permissions }
       : path === '/api/task-center/codex' ? projects ? { projects } : empty ? { projects: [], localError, localExecutionEnabled } : remote ? { localError, localExecutionEnabled, projects: [{ ...targets.projects[0], online, deviceId: 'remote', deviceName: '开发机', gitBranches: true }] } : targets
@@ -28,7 +28,7 @@ function setup(permissions = ['work.execute'], failExecute = false, remote = fal
         : path === '/api/task-center/git' ? { repository: true, current: body.cwd === '/repo/work' ? 'feature/work' : 'main', changes: 0, branches: ['main', 'feature/work'] }
         : path === '/api/task-center' && init?.method !== 'POST' ? snapshot
           : path === '/api/task-center' && body.action === 'create' ? { taskId: 'task-1', revision: 1 }
-            : path === '/api/task-center/execute' && failExecute ? { message: 'Agent 未启动' } : {};
+            : path === '/api/task-center/execute' ? failExecute ? { message: 'Agent 未启动' } : { executionId: 'job-1' } : {};
     return Promise.resolve(new Response(JSON.stringify(payload), { status }));
   });
   vi.stubGlobal('fetch', fetchMock);
@@ -380,6 +380,20 @@ describe('NewTaskPage', () => {
     await user.click(screen.getByRole('button', { name: '创建并发送任务' }));
     expect(await screen.findByRole('alert')).toHaveProperty('textContent', '任务已创建，但 Agent 启动失败：Agent 未启动');
     expect(fetchMock.mock.calls.filter(([path, init]) => path === '/api/task-center' && init?.method === 'POST')).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(([path]) => path === '/api/task-center/execute')).toHaveLength(1);
+  });
+
+  it.each([500, 202])('treats an unconfirmed execution response (HTTP %i) as uncertain without retrying', async status => {
+    const fetchMock = setup();
+    const user = userEvent.setup();
+    await screen.findByText('main');
+    await user.type(screen.getByLabelText('任务描述'), '修复登录');
+    const original = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((path: string, init?: RequestInit) => path === '/api/task-center/execute'
+      ? Promise.resolve(Response.json({ message: '服务器未返回执行标识' }, { status })) : original(path, init));
+    await user.click(screen.getByRole('button', { name: '创建并发送任务' }));
+    expect((await screen.findByRole('alert')).textContent).toMatch(/任务已创建.*待核对.*避免重复发送/);
+    expect(fetchMock.mock.calls.filter(([path]) => path === '/api/task-center/execute')).toHaveLength(1);
   });
 
   it('prefills from a source session without executing until submit', async () => {

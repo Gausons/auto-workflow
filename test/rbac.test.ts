@@ -72,6 +72,68 @@ test('only an approver in the owning space can close an externally verified ACP 
   assert.equal(events.length, 1);
   assert.match(JSON.stringify(events), /已核对设备原会话/);
 });
+test('a release interrupted by restart requires scoped, audited verification and preserves the terminal answer', async t => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), 'workflow-release-'));
+  const app = createApp({ rootDir, environment: { LOCAL_EXECUTION_ENABLED: 'false' } });
+  const db = openDatabase(app.databaseKey), sql = rawDatabase(app.databaseKey);
+  t.after(async () => { await app.close(); sql.close(); db.close(); await rm(rootDir, { recursive: true, force: true }); });
+  await db.createUser('default', { username: 'owner', password }, { bootstrap: true });
+  const owner = await db.login('default', 'owner', password);
+  const actor = db.authenticateSession(owner.token)!.user;
+  await db.createUser('default', { username: 'operator', password, role: 'operator' }, { actor });
+  const operator = await db.login('default', 'operator', password);
+  const other = await db.registerPersonal({ username: 'other', password });
+  const taskId = randomUUID(), executionId = randomUUID(), at = '2026-01-01T00:00:00.000Z';
+  db.mutateTaskCenter('default', data => {
+    data.tasks.push({ id: taskId, title: '已完成', status: 'review', revision: 4, contextVersion: 1, createdAt: at, updatedAt: at, sessionIds: [], events: [] });
+    (data.executions ||= []).push({ id: executionId, taskId, agent: 'codex', protocol: 'legacy', status: 'completed', releaseStatus: 'releasing',
+      threadId: 'original', cwd: rootDir, contextVersion: 1, title: '已完成', prompt: '一次指令', message: '本轮完成', output: '原始回答',
+      deviceId: 'local', createdAt: at, updatedAt: at });
+  });
+  app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening');
+  const address = app.server.address();
+  assert.ok(address && typeof address === 'object');
+  const base = `http://127.0.0.1:${address.port}`;
+  const snapshot = await fetch(base + '/api/task-center', { headers: { Authorization: 'Bearer ' + owner.token } });
+  await snapshot.json();
+  const interrupted = db.readTaskCenter('default');
+  assert.equal(interrupted.executions[0].status, 'completed');
+  assert.equal(interrupted.executions[0].releaseStatus, 'failed');
+  const body = { taskId, executionId, revision: interrupted.tasks[0].revision, updatedAt: interrupted.executions[0].updatedAt,
+    requestId: randomUUID(), confirmedReleased: true, evidence: '已在原设备核对连接已断开' };
+  const send = async (token: string, changes = {}) => {
+    const response = await fetch(base + '/api/task-center/resolve-unknown', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, ...changes }) });
+    await response.json(); return response.status;
+  };
+  assert.equal(await send('invalid'), 401);
+  assert.equal(await send(other.token), 404);
+  assert.equal(await send(operator.token), 403);
+  assert.equal(await send(owner.token, { evidence: '' }), 400);
+  assert.equal(await send(owner.token, { confirmedStopped: true }), 400);
+  assert.equal(await send(owner.token, { confirmedReleased: false, confirmedStopped: true }), 409);
+  assert.equal(await send(owner.token, { revision: 1 }), 409);
+  assert.equal(await send(owner.token, { updatedAt: 'stale' }), 409);
+  sql.prepare("ALTER TABLE audit_events ADD CONSTRAINT release_audit_failure CHECK (action <> 'execution.resolved') NOT VALID").run();
+  assert.equal(await send(owner.token), 500);
+  assert.equal(db.readTaskCenter('default').executions[0].releaseStatus, 'failed');
+  sql.prepare('ALTER TABLE audit_events DROP CONSTRAINT release_audit_failure').run();
+  assert.deepEqual(await Promise.all([send(owner.token), send(owner.token)]), [200, 200]);
+  assert.equal(await send(owner.token, { requestId: randomUUID() }), 409);
+  assert.equal(await send(owner.token, { evidence: 'changed' }), 409);
+  const state = db.readTaskCenter('default');
+  assert.equal(state.executions.length, 1);
+  assert.equal(state.executions[0].status, 'completed');
+  assert.equal(state.executions[0].output, '原始回答');
+  assert.equal(state.executions[0].message, '本轮完成');
+  assert.equal(state.executions[0].releaseStatus, 'released');
+  assert.equal(state.tasks[0].status, 'review');
+  assert.equal(state.tasks[0].revision, body.revision + 1);
+  assert.ok(!JSON.stringify(state).includes(body.evidence));
+  const events = db.listAudit('default').filter(event => event.action === 'execution.resolved');
+  assert.equal(events.length, 1);
+  assert.match(JSON.stringify(events), /已在原设备核对连接已断开/);
+});
+
 interface ApiUser { id: string; role: string; password_hash?: string; username?: string }
 interface AuditEvent { action: string; actorName?: string }
 interface ApiData {

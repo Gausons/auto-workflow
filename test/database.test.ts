@@ -11,6 +11,28 @@ import { detachSnapshot } from '@auto-workflow/context-engine/detached-bundle';
 const tokenA = 'a'.repeat(43), tokenB = 'b'.repeat(43);
 const snapshot = (title: string) => ({ bugs: [{ id: 'same-bug', title }] });
 
+test('issue snapshots reject stale writers, preserve batch order and roll back the entire revision on failure', async t => {
+  const key = randomUUID(), db = openDatabase(key), peer = openDatabase(key);
+  t.after(() => { db.close(); peer.close(); });
+  db.createTenant({ id: 'demo', token: tokenA });
+  const a = db.createStore('demo'), b = peer.createStore('demo');
+  const first = a.readUserState('scope');
+  assert.equal(first.revision, 0);
+  const bugs = Array.from({ length: 1050 }, (_, index) => ({ id: String(index), title: `🧪 #${index} \0\ud800` }));
+  await b.writeUserState('scope', { bugs }, 0);
+  await assert.rejects(a.writeUserState('scope', snapshot('stale'), first.revision), { statusCode: 409 });
+  const current = a.readUserState('scope');
+  assert.deepEqual(current.bugs, bugs);
+  assert.equal(current.revision, 1);
+  await assert.rejects(a.writeUserState('scope', { bugs: [...bugs, bugs[0]] }, current.revision));
+  assert.deepEqual(b.readUserState('scope'), current);
+  await b.writeUserState('scope', snapshot('newer'), current.revision);
+  await assert.rejects(a.writeUserState('scope', snapshot('stale'), current.revision), { statusCode: 409 });
+  assert.equal(a.readUserState('scope').bugs[0].title, 'newer');
+  await a.writeUserState('other', snapshot('independent'), 0);
+  assert.equal(b.readUserState('other').revision, 1);
+});
+
 test('PostgreSQL isolates identical user and entity IDs by tenant, rolls back failed snapshots and survives reopen', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'bugflow-db-'));
   const filename = path.join(root, 'workflow.database-key');

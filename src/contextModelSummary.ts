@@ -36,8 +36,8 @@ function validate(value: unknown, availableRefs: Set<number>): ModelSummary {
   return result;
 }
 
-export function createContextModelSummarizer({ apiKey, baseUrl, model, timeoutMs, fetchImpl = fetch }: {
-  apiKey?: string; baseUrl: string; model: string; timeoutMs: number; fetchImpl?: typeof fetch;
+export function createContextModelSummarizer({ apiKey, baseUrl, model, timeoutMs, fetchImpl = fetch, signal }: {
+  apiKey?: string; baseUrl: string; model: string; timeoutMs: number; fetchImpl?: typeof fetch; signal?: AbortSignal;
 }) {
   const pending = new Map<string, Promise<SummaryResult>>();
   const configurationVersion = createHash('sha256').update(JSON.stringify([baseUrl, model, contextPolicyVersion])).digest('hex').slice(0, 12);
@@ -54,8 +54,11 @@ export function createContextModelSummarizer({ apiKey, baseUrl, model, timeoutMs
       const file = path.join(root, `summary-${snapshot.id}-${configurationVersion}-${evidenceVersion}.json`);
       try { return { status: 'complete', summary: validate(JSON.parse(await readFile(file, 'utf8')), availableRefs), coverage }; }
       catch (error: unknown) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      signal?.throwIfAborted();
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const cancel = () => controller.abort();
+      signal?.addEventListener('abort', cancel, { once: true });
+      const timer = setTimeout(cancel, timeoutMs);
       try {
         const response = await fetchImpl(`${baseUrl.replace(/\/+$/, '')}/responses`, {
           method: 'POST', signal: controller.signal,
@@ -76,7 +79,10 @@ export function createContextModelSummarizer({ apiKey, baseUrl, model, timeoutMs
         try { await writeFile(file, JSON.stringify(summary), { flag: 'wx', mode: 0o600 }); }
         catch (error: unknown) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
         return { status: 'complete', summary, coverage };
-      } finally { clearTimeout(timer); }
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', cancel);
+      }
     })().catch((): SummaryResult => ({ status: 'failed', reason: '模型整理失败，已使用原文摘取；可核对逐条证据' })).finally(() => pending.delete(cacheKey));
     pending.set(cacheKey, work);
     return work;

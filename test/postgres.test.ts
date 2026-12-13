@@ -53,7 +53,7 @@ test('PostgreSQL initializes new schemas, upgrades version 1, preserves data and
   assert.equal(upgraded.getTenant('default')?.id, 'default');
   upgraded.close();
   const check = rawDatabase(key);
-  assert.equal(Number(check.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()?.version), 14);
+  assert.equal(Number(check.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()?.version), 15);
   assert.equal(check.prepare("SELECT to_regclass(current_schema() || '.import_receipts') AS table_name").get()?.table_name, null);
   assert.equal(Number(check.prepare('SELECT count(*) AS count FROM remote_session_history').get()?.count), 0);
   assert.equal(Number(check.prepare('SELECT count(*) AS count FROM remote_session_images').get()?.count), 0);
@@ -64,6 +64,26 @@ test('PostgreSQL initializes new schemas, upgrades version 1, preserves data and
   assert.throws(() => openDatabase(key), /PostgreSQL/);
   check.prepare('DELETE FROM schema_migrations WHERE version = 999').run();
   check.close();
+});
+
+test('version 15 preserves existing issue snapshots and starts their revisions at one', async t => {
+  const key = randomUUID(), db = openDatabase(key);
+  db.createTenant({ id: 'demo', token: 'd'.repeat(43) });
+  await db.createStore('demo').writeUserState('scope', { bugs: [{ id: 'first' }] });
+  db.close();
+  const raw = rawDatabase(key);
+  try {
+    raw.prepare('ALTER TABLE user_states DROP COLUMN revision').run();
+    raw.prepare('DELETE FROM schema_migrations WHERE version = 15').run();
+  } finally { raw.close(); }
+  const upgraded = openDatabase(key);
+  t.after(() => upgraded.close());
+  const store = upgraded.createStore('demo');
+  const initial = store.readUserState('scope');
+  assert.equal(initial.revision, 1);
+  assert.deepEqual(initial.bugs, [{ id: 'first' }]);
+  await store.writeUserState('scope', { bugs: [] }, initial.revision);
+  assert.equal(store.readUserState('scope').revision, 2);
 });
 
 test('version 12 adds Git list storage while preserving version 11 device shares and connector bindings', t => {

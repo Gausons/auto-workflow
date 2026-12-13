@@ -157,6 +157,14 @@ export const createJiraSource: IssueSourceFactory = ({ environment: env, fetch: 
       if (!Array.isArray(values)) throw new Error('Jira 附件响应格式无效。');
       return attachments(values);
     },
+    async canAutoAssign(issue) {
+      if (issue.assigneeId || issue.assignee || !issue.updatedAt) return false;
+      const current = object(await request(`issue/${encodeURIComponent(issue.aid)}?fields=assignee,status,updated`));
+      const fields = object(current.fields);
+      const category = text(object(object(fields.status).statusCategory).key);
+      return text(current.id) === issue.aid && fields.assignee === null && fields.updated === issue.updatedAt &&
+        (category === 'new' || category === 'indeterminate');
+    },
     async assign(issue, accountId) {
       if (!accountId.trim()) throw new Error('Jira 分配需要目标用户 accountId。');
       return request(`issue/${encodeURIComponent(issue.aid)}/assignee`, { accountId }, 'PUT');

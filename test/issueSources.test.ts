@@ -105,6 +105,21 @@ test('Jira assignment uses accountId and attachments use the issue endpoint, not
   assert.match(calls[1]![0], /issue\/100\?fields=attachment$/);
 });
 
+test('Jira automatic writes require a confirmed unassigned issue at the same actionable revision', async () => {
+  const raw = rawIssue();
+  const issue = normalizeJiraIssue({ ...raw, fields: { ...raw.fields, assignee: null } }, '');
+  const check = (fields: Record<string, unknown>) => source(async url => {
+    assert.match(String(url), /issue\/100\?fields=assignee,status,updated$/);
+    return json({ id: raw.id, fields });
+  }).canAutoAssign!(issue);
+  const open = { updated: issue.updatedAt, status: raw.fields.status, assignee: null };
+  assert.equal(await check(open), true);
+  assert.equal(await check({ ...open, updated: 'changed' }), false);
+  assert.equal(await check({ ...open, status: rawIssue('100', 'done').fields.status }), false);
+  assert.equal(await check({ ...open, assignee: raw.fields.assignee }), false);
+  assert.equal(await check({ ...open, assignee: undefined }), false);
+});
+
 test('authenticated attachments strip credentials on CDN redirects and enforce streaming byte limits', async () => {
   const seen: (string | null)[] = [];
   const jira = source(async (_input, init) => {

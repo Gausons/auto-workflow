@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { canConfirmRelease, isExecutionUnresolved } from '../../../shared/executionState.js';
 import { taskContent } from '../../../shared/taskContent.js';
 import type { AgentProject, TaskCenterData } from '../../../shared/taskTypes.js';
 import { ApiError, apiRequest } from '../api/client.js';
@@ -8,14 +9,13 @@ import speechStyles from '../components/SpeechInput.module.css';
 import { ExecutionTargetPicker } from '../tasks/ExecutionTargetPicker.js';
 import { ModelEffortMenu } from '../tasks/ModelEffortMenu.js';
 import { TaskDirectoryMenu, useTaskDirectoryPicker } from '../tasks/TaskDirectoryMenu.js';
-import { activeExecution } from '../tasks/taskTimeline.js';
 
 interface Targets { projects: AgentProject[]; localError?: string | null }
 
 export function TaskSessionStart({ taskId, data, canExecute }: { taskId: string; data: TaskCenterData; canExecute: boolean }) {
   const client = useQueryClient();
   const task = data.tasks.find(item => item.id === taskId);
-  const busy = data.executions.some(job => job.taskId === taskId && (activeExecution(job) || job.releaseStatus === 'releasing'));
+  const busy = data.executions.find(job => job.taskId === taskId && isExecutionUnresolved(job));
   const canStart = canExecute && !!task && !task.collaborationId && !task.sessionIds.length && !busy && !['running', 'completed'].includes(task.status);
   const targets = useQuery({
     queryKey: ['task-center', 'targets'],
@@ -62,7 +62,7 @@ export function TaskSessionStart({ taskId, data, canExecute }: { taskId: string;
     <header className="history-chat-header"><h2>{task.title}</h2><button type="button" className="button secondary" onClick={openTask}>返回任务</button></header>
     <div className="history-chat-scroll"><div className="history-chat-content">
       <SafeMarkdown content={taskContent(task)} />
-      {!canStart && <p className="history-warning" role="status">{task.sessionIds.length ? '无法在此发起首轮执行，请返回任务核对关联会话。' : !canExecute ? '当前账号没有执行权限。' : '任务状态已变化，请返回任务查看。'}</p>}
+      {!canStart && <p className="history-warning" role="status">{busy && canConfirmRelease(busy) ? '连接释放失败，请返回任务，由管理员核对原设备上的连接。' : task.sessionIds.length ? '无法在此发起首轮执行，请返回任务核对关联会话。' : !canExecute ? '当前账号没有执行权限。' : '任务状态已变化，请返回任务查看。'}</p>}
     </div></div>
     {canStart && <section className="history-composer" aria-label="会话输入框" aria-busy={start.isPending}>
       <div className="conversation-switch tc-create-shell">

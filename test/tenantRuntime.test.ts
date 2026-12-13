@@ -2,12 +2,102 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { once } from 'node:events';
+import { setImmediate as settle } from 'node:timers/promises';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../scripts/testing/database.js';
+import { createApp, openDatabase } from '../scripts/testing/database.js';
+import { createTenantRuntime } from '../src/tenantRuntime.js';
+import { createIssueSource } from '../src/issueSources/index.js';
 
 interface ApiData { token?: string; error?: string; [key: string]: unknown }
+
+test('closing an idle tenant never rewrites a peer’s newer issue snapshot', async t => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), 'tenant-close-'));
+  const db = openDatabase(rootDir), peer = openDatabase(rootDir);
+  t.after(async () => { db.close(); peer.close(); await rm(rootDir, { recursive: true, force: true }); });
+  const tenant = db.createTenant({ id: 'demo', token: 't'.repeat(43) })!;
+  const environment = { LOCAL_EXECUTION_ENABLED: 'false', ACP_ENABLED: 'false', CODEX_EXECUTABLE: '/nonexistent/codex' };
+  const key = createIssueSource({ environment, config: {} }).storageScope;
+  const store = peer.createStore(tenant.id);
+  await store.writeUserState(key, { bugs: [{ id: 'old' }] });
+  const runtime = createTenantRuntime({ database: db, tenant, environment, rootDir });
+  await store.writeUserState(key, { bugs: [{ id: 'updated' }, { id: 'new' }] });
+  const fresh = store.readUserState(key);
+  await runtime.close();
+  assert.deepEqual(store.readUserState(key), fresh);
+});
+
+test('idle tenant checks ignore unrelated commits but wake for its own pending work', async t => {
+  const db = openDatabase();
+  t.after(() => db.close());
+  const tenant = db.createTenant({ id: 'demo', token: 'a'.repeat(43) })!;
+  db.createTenant({ id: 'other', token: 'b'.repeat(43) });
+  const chats = t.mock.method(db, 'hasRunningGroupChat');
+  const conversations = t.mock.method(db, 'readConversationExecutionCandidates');
+  const sessions = t.mock.method(db, 'readConversationSessionCandidates');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const runtime = createTenantRuntime({ database: db, tenant, rootDir: os.tmpdir(),
+    environment: { LOCAL_EXECUTION_ENABLED: 'false', ACP_ENABLED: 'false', CODEX_EXECUTABLE: '/nonexistent/codex' } });
+  const advance = async (ms: number) => { t.mock.timers.tick(ms); await settle(); };
+  const counts = () => [chats, conversations, sessions].map(fn => fn.mock.callCount());
+  const createTask = (id: string) => db.mutateTaskCenter(id, data => {
+    const at = new Date().toISOString();
+    data.tasks.push({ id: 't', title: 'demo', status: 'ready', revision: 1, contextVersion: 1, sessionIds: [], events: [], createdAt: at, updatedAt: at });
+  });
+  try {
+    await advance(1500);
+    assert.deepEqual(counts(), [1, 1, 1]);
+    createTask('other');
+    await advance(15_000);
+    assert.deepEqual(counts(), [1, 1, 1]);
+    createTask('demo');
+    await advance(1500);
+    assert.deepEqual(counts(), [1, 2, 2]);
+  } finally { await runtime.close(); }
+  db.mutateTaskCenter('demo', data => { data.tasks[0].revision++; });
+  await advance(60_000);
+  assert.deepEqual(counts(), [1, 2, 2]);
+});
+
+test('an in-flight sync cannot replace a newer snapshot, and a subsequent refresh sees the committed state', async t => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), 'tenant-sync-'));
+  const environment = {
+    DEFAULT_TENANT_TOKEN: 's'.repeat(43), JIRA_BASE_URL: 'https://jira.example.com', JIRA_ACCESS_TOKEN: 'synthetic',
+    JIRA_JQL: 'project = TEST', ENABLE_AI_ASSIGNMENT: 'false', LOCAL_EXECUTION_ENABLED: 'false',
+    ACP_ENABLED: 'false', CODEX_EXECUTABLE: '/nonexistent/codex'
+  };
+  const app = createApp({ rootDir, environment }), peer = openDatabase(rootDir);
+  t.after(async () => { await app.close(); peer.close(); await rm(rootDir, { recursive: true, force: true }); });
+  const store = peer.createStore('default');
+  const key = createIssueSource({ environment, config: {} }).storageScope;
+  const originalFetch = globalThis.fetch;
+  let searches = 0;
+  t.mock.method(globalThis, 'fetch', async (input: string) => {
+    assert.match(input, /^https:\/\/jira\.example\.com\//);
+    if (++searches === 1) await store.writeUserState(key, { bugs: [{ id: 'new' }] });
+    return Response.json({ isLast: true, issues: [] });
+  });
+  app.server.listen(0, '127.0.0.1');
+  await once(app.server, 'listening');
+  const address = app.server.address();
+  assert.ok(address && typeof address === 'object');
+  const request = (route: string, token: string, body?: unknown) => originalFetch(`http://127.0.0.1:${address.port}/api/${route}`, {
+    method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+  });
+  const credentials = { username: 'owner', password: 'tenant-runtime-password' };
+  assert.equal((await request('auth/setup', environment.DEFAULT_TENANT_TOKEN, credentials)).status, 201);
+  const { token } = await (await request('auth/login', '', { ...credentials, tenantId: 'default' })).json() as { token: string };
+  assert.equal((await request('sync', token, {})).status, 409);
+  assert.deepEqual(store.readUserState(key).bugs, [{ id: 'new' }]);
+  const current = await (await request('bootstrap', token)).json() as { bugs: unknown[] };
+  assert.deepEqual(current.bugs, [{ id: 'new' }]);
+  await store.writeUserState(key, { bugs: [{ id: 'newer' }] });
+  assert.equal((await request('sync', token, {})).status, 409);
+  assert.equal(searches, 1);
+  assert.equal((await request('sync', token, {})).status, 200);
+  assert.deepEqual(store.readUserState(key).bugs, []);
+});
 
 test('defect sync protects its settings without blocking independent session and device requests', async t => {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), 'tenant-runtime-'));

@@ -164,6 +164,87 @@ test('restart preserves unknown execution and does not repeat an uncertain appro
   assert.match(job?.controlError || '', /不会自动重复提交/);
 });
 
+test('terminal receipts survive a lost reply, skip acknowledged journals and never refresh old activity', async t => {
+  const f = await fixture(t);
+  const { executionId } = await f.service.continueHistory(f.session.id, { requestId: randomUUID(), message: '第一轮' });
+  const worker = f.worker();
+  await worker.sync();
+  const request = worker.request;
+  let replay!: Parameters<Service['action']>[0];
+  worker.request = async (method, body, endpoint) => {
+    replay = body as Parameters<Service['action']>[0];
+    await request(method, body, endpoint);
+    throw new Error('lost response');
+  };
+  const report = { ...f.started[0]!, status: 'completed', threadId: f.nativeId, output: '第一轮结束', releaseStatus: 'released' as const };
+  worker.update(report);
+  await assert.rejects(worker.flush(), /lost response/);
+  worker.close();
+  const before = f.db.readTaskCenter('default');
+  assert.equal(replay.executionId, executionId);
+  await assert.rejects(f.service.action(replay, { id: 'other-owner' }), { statusCode: 403 });
+  await assert.rejects(f.service.action(replay, { ...f.owner, connectorDeviceId: 'wrong-device' }), { statusCode: 403 });
+  let reports = 0;
+  f.workerOptions.request = (method, body, endpoint) => {
+    if (method === 'POST') reports++;
+    return request(method, body, endpoint);
+  };
+  const restarted = f.worker();
+  await restarted.sync();
+  assert.equal(reports, 1);
+  assert.deepEqual(f.db.readTaskCenter('default'), before);
+  restarted.close();
+  await f.worker().sync();
+  assert.equal(reports, 1, 'acknowledged terminal journal is not uploaded again');
+  assert.equal(f.started.length, 1);
+  const second = await f.service.continueHistory(f.session.id, { requestId: randomUUID(), message: '第二轮' });
+  const later = f.db.readTaskCenter('default');
+  await f.service.action({ ...replay, report: { ...replay.report, releaseStatus: 'releasing' } }, f.owner);
+  const after = f.db.readTaskCenter('default');
+  assert.equal(after.executions[0].updatedAt, before.executions[0].updatedAt);
+  assert.equal(after.executions[0].releaseStatus, 'released');
+  assert.equal(after.executions[1].id, second.executionId);
+  assert.deepEqual(after.tasks, later.tasks);
+});
+
+test('connector restart preserves a finished turn and reports interrupted cleanup for verification', async t => {
+  const f = await fixture(t);
+  await f.service.continueHistory(f.session.id, { requestId: randomUUID(), message: '继续' });
+  const worker = f.worker();
+  await worker.sync();
+  worker.update({ ...f.started[0]!, status: 'completed', threadId: f.nativeId, output: '已完成', releaseStatus: 'releasing' });
+  await worker.flush();
+  worker.close();
+  await f.worker().sync();
+  const saved = f.db.readTaskCenter('default').executions[0];
+  assert.equal(saved.status, 'completed');
+  assert.equal(saved.output, '已完成');
+  assert.equal(saved.releaseStatus, 'failed');
+  assert.equal(f.started.length, 1);
+  await assert.rejects(f.service.continueHistory(f.session.id, { requestId: randomUUID(), message: '继续' }), { statusCode: 409 });
+});
+
+test('a missing release journal cannot leave a finished remote turn stuck or replace its output', async t => {
+  const f = await fixture(t);
+  const { executionId } = await f.service.continueHistory(f.session.id, { requestId: randomUUID(), message: '继续' });
+  const worker = f.worker();
+  await worker.sync();
+  worker.update({ ...f.started[0]!, status: 'completed', threadId: f.nativeId, output: '原始结果', releaseStatus: 'releasing' });
+  await worker.flush();
+  await worker.close();
+  const before = f.db.readTaskCenter('default').executions[0];
+  f.workerOptions.directory = path.join(f.root, 'empty');
+  await f.worker().sync();
+  const saved = f.db.readTaskCenter('default').executions[0];
+  assert.equal(saved.status, 'completed');
+  assert.equal(saved.output, '原始结果');
+  assert.equal(saved.updatedAt, before.updatedAt);
+  assert.equal(saved.releaseStatus, 'failed');
+  assert.equal(f.started.length, 1);
+  await f.service.action({ action: 'report', executionId, report: { status: 'completed', releaseStatus: 'released' } }, f.owner);
+  assert.equal(f.db.readTaskCenter('default').executions[0].releaseStatus, 'released');
+});
+
 test('graceful connector shutdown publishes unknown without restarting the agent', async t => {
   const f = await fixture(t);
   await f.service.continueHistory(f.session.id, { requestId: randomUUID(), message: '继续' });

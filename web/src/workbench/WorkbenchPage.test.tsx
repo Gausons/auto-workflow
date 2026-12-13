@@ -107,6 +107,24 @@ describe('WorkbenchPage', () => {
     expect(fetchMock.mock.calls.filter(([path]) => String(path).endsWith('/task'))).toHaveLength(1);
   });
 
+  it('submits the displayed assignee and recommendation, then refreshes a stale suggestion without retrying', async () => {
+    const data = bootstrap(['read', 'work.execute']);
+    const snapshot = (name: string, id: string) => Response.json({ ...data, bugs: [{
+      ...data.bugs[0], assignmentRecommendation: { status: 'ready', assigneeName: name, assigneeId: id, recommendationId: 'rec-' + id }
+    }] });
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(snapshot('张三', 'a'))
+      .mockResolvedValueOnce(Response.json({ message: '分配建议已更新，请重新确认' }, { status: 409 }))
+      .mockResolvedValueOnce(snapshot('李四', 'b'));
+    vi.stubGlobal('fetch', fetchMock);
+    renderWorkbench();
+    await userEvent.setup().click(await screen.findByRole('button', { name: '分配给 张三' }));
+    expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toEqual({ assigneeId: 'a', recommendationId: 'rec-a' });
+    expect(await screen.findByText('分配建议已更新，请重新确认')).toBeTruthy();
+    expect(await screen.findByRole('button', { name: '分配给 李四' })).toBeTruthy();
+    expect(fetchMock.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(1);
+  });
+
   it('shows a retryable failure instead of an empty defect list', async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ message: '暂时无法读取' }), { status: 503 }));
     vi.stubGlobal('fetch', fetchMock);

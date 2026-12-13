@@ -1,4 +1,5 @@
 import type { Execution, Handoff, Session, Task, TaskCenterData } from '../../../shared/taskTypes.js';
+export { isExecutionUnresolved as activeExecution } from '../../../shared/executionState.js';
 
 type TimelineTask = Pick<Task, 'id' | 'sessionIds'> & { updatedAt?: string; events?: Array<{ id: string; at?: string; message: string }> };
 type TimelineSession = Pick<Session, 'id'> & Partial<Session>;
@@ -10,8 +11,7 @@ type TimelineData = {
   handoffs: TimelineHandoff[];
 };
 
-export const stamp = (value?: string) => value && Number.isFinite(Date.parse(value)) ? Date.parse(value) : 0;
-export const activeExecution = (job: Execution) => ['queued', 'launching', 'running', 'waiting', 'unknown'].includes(job.status);
+export const stamp = (value?: string) => value ? Date.parse(value) || 0 : 0;
 
 export function latestTaskSession(task: Task, data: TaskCenterData) {
   // The snapshot folds imported history into its execution session. Either ID may be linked.
@@ -38,8 +38,30 @@ export function latestTaskSession(task: Task, data: TaskCenterData) {
   return latest;
 }
 
+export function taskListIndex(tasks: TimelineTask[], sessions: TimelineSession[], executions: TimelineExecution[]) {
+  const sessionById = new Map(sessions.map(session => [session.id, session]));
+  const linked = new Set<string>();
+  const activityById = new Map<string, number>();
+  for (const task of tasks) {
+    let latest = stamp(task.updatedAt);
+    for (const id of task.sessionIds) {
+      linked.add(id);
+      latest = Math.max(latest, stamp(sessionById.get(id)?.updatedAt));
+    }
+    activityById.set(task.id, latest);
+  }
+  for (const job of executions) {
+    activityById.set(job.taskId, Math.max(activityById.get(job.taskId) || 0, stamp(job.updatedAt)));
+  }
+  return {
+    sessionById,
+    activity: (task: TimelineTask) => activityById.get(task.id) || 0,
+    unassignedCount: sessions.reduce((count, session) => count + Number(!linked.has(session.id)), 0)
+  };
+}
+
 export function taskActivity(task: TimelineTask, data: TimelineData) {
-  return Math.max(stamp(task.updatedAt), ...data.sessions.filter(s => task.sessionIds.includes(s.id)).map(s => stamp(s.updatedAt)), ...data.executions.filter(j => j.taskId === task.id).map(j => stamp(j.updatedAt)));
+  return taskListIndex([task], data.sessions, data.executions).activity(task);
 }
 export type TimelineItem =
   | { kind: 'session'; id: string; at?: string; value: TimelineSession; jobs: TimelineExecution[] }

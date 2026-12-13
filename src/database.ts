@@ -6,11 +6,9 @@ import type { Connection } from './storage/connection.js';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { normalizeIssueState } from './issueStore.js';
+import { createIssueStorage } from './storage/issues.js';
 import { createWorkspaceDevices } from './workspaceDevices.js';
 import { createIdentityStore } from './identity.js';
-import type { IssueState } from './issueStore.js';
-import type { WorkIssue } from './issueSources/types.js';
 import type { Device, Execution, HistoryMessage, RemoteHistory, Session, TaskCenterData } from '../shared/taskTypes.js';
 import type { SessionImage, SessionImageInfo, SessionImageList } from '../shared/historyImageTypes.js';
 import { httpError } from './rbac.js';
@@ -101,36 +99,10 @@ export function openDatabase(environment: Record<string, string | undefined>) {
     if (config !== undefined) db.prepare('UPDATE tenant_settings SET config = ? WHERE tenant_id = ?').run(JSON.stringify(config), tenantId);
     if (assignmentPeople !== undefined) db.prepare('UPDATE tenant_settings SET assignment_people = ? WHERE tenant_id = ?').run(JSON.stringify(assignmentPeople), tenantId);
   }
-  function readState(tenantId: string, userKey: string): IssueState & { tenantId: string } {
-    const result: IssueState & { tenantId: string } = { tenantId, userKey, bugs: [], updatedAt: '' };
-    const stateRow = db.prepare('SELECT updated_at FROM user_states WHERE tenant_id = ? AND user_key = ?').get(tenantId, userKey) as unknown as { updated_at?: string } | undefined;
-    result.updatedAt = stateRow?.updated_at || '';
-    for (const row of db.prepare('SELECT payload FROM issue_items WHERE tenant_id = ? AND user_key = ? ORDER BY position').all(tenantId, userKey)) {
-      result.bugs.push(JSON.parse(String(row.payload)) as WorkIssue);
-    }
-    return result;
-  }
-  function writeStateRows(tenantId: string, userKey: string, snapshot: unknown) {
-    const normalized = normalizeIssueState(snapshot, userKey);
-    // The database uses the exact key; legacy filesystem normalization is only used during import.
-    db.prepare('INSERT INTO user_states VALUES (?, ?, ?) ON CONFLICT(tenant_id, user_key) DO UPDATE SET updated_at = excluded.updated_at')
-      .run(tenantId, userKey, normalized.updatedAt);
-    db.prepare('DELETE FROM issue_items WHERE tenant_id = ? AND user_key = ?').run(tenantId, userKey);
-    const insert = db.prepare('INSERT INTO issue_items VALUES (?, ?, ?, ?, ?)');
-    normalized.bugs.forEach((item, index) => insert.run(tenantId, userKey, String(item.id || `position-${index}`), index, JSON.stringify(item)));
-  }
-  function writeState(tenantId: string, userKey: string, snapshot: unknown) {
-    transaction(() => writeStateRows(tenantId, userKey, snapshot));
-  }
+  const issues = createIssueStorage(db, transaction);
   function createStore(tenantId: string) {
     if (!getTenant(tenantId)) throw new Error('租户不存在');
-    return {
-      readUserState: (userKey: string) => readState(tenantId, userKey),
-      writeUserState: async (userKey: string, snapshot: unknown) => writeState(tenantId, userKey, snapshot),
-      // Commit synchronously, including background progress, so no cross-user debounce can drop writes.
-      scheduleSave: (userKey: string, snapshot: unknown) => writeState(tenantId, userKey, snapshot),
-      flushSave: async () => {},
-    };
+    return issues.createStore(tenantId);
   }
   function importLegacy(rootDir: string, tenantId: string, defaults: Partial<TenantSettings> = {}) {
     const source = path.resolve(rootDir);
@@ -155,7 +127,7 @@ export function openDatabase(environment: Record<string, string | undefined>) {
     transaction(() => {
       if (db.prepare('SELECT 1 FROM user_states WHERE tenant_id = ? LIMIT 1').get(tenantId)) throw new Error('目标租户已有数据，拒绝覆盖；请迁移至空租户');
       writeSettings(tenantId, { config: record(config), assignmentPeople: Array.isArray(people) ? people : Array.isArray(record(people).people) ? record(people).people as unknown[] : [] });
-      for (const [userKey, snapshot] of snapshots) writeStateRows(tenantId, userKey, snapshot);
+      for (const [userKey, snapshot] of snapshots) issues.writeStateRows(tenantId, userKey, snapshot);
       db.prepare('INSERT INTO imports VALUES (?, ?, ?)').run(tenantId, source, new Date().toISOString());
     });
     return { skipped: false, users: snapshots.size };

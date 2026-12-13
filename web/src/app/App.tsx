@@ -99,8 +99,10 @@ function Shell() {
   useEffect(() => {
     const legacy = () => { const path = pathForHash(window.location.hash); if (path) navigate(path); };
     const openTask = (event: Event) => {
-      const detail = (event as CustomEvent<{ taskId?: string }>).detail;
-      if (detail?.taskId) { rememberTask(detail.taskId); navigate('/tasks'); }
+      const detail = (event as CustomEvent<{ taskId?: string; warning?: string }>).detail;
+      if (!detail?.taskId) return;
+      rememberTask(detail.taskId);
+      navigate('/tasks', { state: detail.warning ? { taskId: detail.taskId, warning: detail.warning } : null });
     };
     const newTask = (event: Event) => {
       const id = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;

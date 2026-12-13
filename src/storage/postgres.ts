@@ -1,6 +1,7 @@
 import { MessageChannel, receiveMessageOnPort, Worker } from 'node:worker_threads';
 import type { Connection, SqlRow, SqlValue } from './connection.js';
 
+export const postgresSchemaVersion = 15;
 export interface PostgresConfig { host: string; port: number; user: string; password: string; database: string; schema?: string; initializeSchema?: boolean }
 export function postgresConfig(env: Record<string, string | undefined>): PostgresConfig {
   const { PGHOST: host, PGUSER: user, PGPASSWORD: password, PGDATABASE: database } = env;

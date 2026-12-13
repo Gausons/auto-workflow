@@ -6,6 +6,7 @@ import { isAdditionalAcpAgent } from '../shared/acpAgents.js';
 import { agentDisplayName } from '../shared/agentLabels.js';
 import { taskContent } from '../shared/taskContent.js';
 import { isCollaborationRunUnresolved } from '../shared/collaborationTypes.js';
+import { isExecutionUnresolved } from '../shared/executionState.js';
 import type { AgentProject, Execution, HistoryFilterDevice, HistoryMessage, RemoteContextHandoff, Session, TaskCenterData } from '../shared/taskTypes.js';
 import { cleanContextEntries, contextPrompt, freezeContext, readContext, type ContextDelivery, type ContextEntry, type SessionContext } from './contextCompiler.js';
 import type { SummaryResult } from './contextModelSummary.js';
@@ -17,7 +18,7 @@ import { httpError } from './rbac.js';
 import { remoteContinuationProject } from './remoteSession.js';
 import { paginateHistoryTurns } from './historyPagination.js';
 import { remoteHistorySummary } from './remoteHistory.js';
-import { executionMatchesSession, executionSession, sameNativeSession, sessionExecutionResult } from './sessionIdentity.js';
+import { executionMatchesSession, executionSession, sameNativeSession, sessionExecutionResult, publicExecution } from './sessionIdentity.js';
 import { verifyBundle, verifySnapshot } from '@auto-workflow/context-engine';
 import { detachSnapshot, restoreDetachedSnapshot, verifyDetachedManifest, type DetachedManifest } from '@auto-workflow/context-engine/detached-bundle';
 
@@ -73,7 +74,6 @@ interface ConversationSource {
   aliases: string[];
 }
 
-const active = new Set(['queued', 'launching', 'running', 'waiting', 'unknown']);
 const now = () => new Date().toISOString();
 const contextSourceDevice = (session: Session) => session.contextTransferred ? 'local' : session.contextSourceDeviceId || session.deviceId || 'local';
 const workbenchHistory = (session: Session) => session.source === 'agentExecution' && isAdditionalAcpAgent(session.agent) && session.recordMode !== 'synced';
@@ -96,8 +96,8 @@ function sourceTask(data: TaskCenterData, origin: ConversationSource) {
 function checkManualResolution(before: TaskCenterData, current: TaskCenterData, taskId: string) {
   // A deliberate new action after resolution is allowed. An outstanding action
   // from before the operator's decision must not resume automatically.
-  const previous = new Set(before.executions.filter(job => job.taskId === taskId && job.manualResolution).map(job => job.id));
-  if (current.executions.some(job => job.taskId === taskId && job.manualResolution && !previous.has(job.id))) {
+  const previous = new Set(before.executions.filter(job => job.taskId === taskId).map(job => job.manualResolution?.requestId));
+  if (current.executions.some(job => job.taskId === taskId && job.manualResolution && !previous.has(job.manualResolution.requestId))) {
     throw httpError(409, '来源执行已人工核对，本次操作未发送，请确认后重新提交');
   }
 }
@@ -174,7 +174,7 @@ export function createConversations({ database, tenantId, history, delivery, exe
     return record && typeof record === 'object' && !Array.isArray(record) ? record as Record<string, unknown> : {};
   };
   function busy(data: TaskCenterData, taskId: string) {
-    return data.executions.some(job => job.taskId === taskId && (active.has(job.status) || job.releaseStatus === 'releasing')) ||
+    return data.executions.some(job => job.taskId === taskId && isExecutionUnresolved(job)) ||
       data.handoffs.some(handoff => handoff.taskId === taskId && handoff.mode === 'continue' && ['pending', 'received'].includes(handoff.status));
   }
   function currentMessages(jobs: Execution[]): HistoryMessage[] {
@@ -464,11 +464,11 @@ export function createConversations({ database, tenantId, history, delivery, exe
     },
     status(id: string) {
       if (!managed(id)) throw httpError(404, '会话不存在');
-      const executions = jobsFor(read(), id).map(job => ({ ...job, prompt: job.userMessage }));
+      const executions = jobsFor(read(), id).map(job => ({ ...publicExecution(job), prompt: job.userMessage }));
       const session = managed(id);
       if (!session) throw httpError(404, '会话不存在');
       const unresolved = session.status === 'preparing' && read().executions.find(job => job.taskId === session.taskId && job.status === 'unknown');
-      if (unresolved) return { executions, execution: { ...unresolved, message: '来源执行结果待核对，确认结束后将自动继续准备上下文', prompt: '' } };
+      if (unresolved) return { executions, execution: { ...publicExecution(unresolved), message: '来源执行结果待核对，确认结束后将自动继续准备上下文', prompt: '' } };
       return { executions, execution: session.preparationError ? { status: 'failed', message: session.preparationError, prompt: session.pendingMessage || '' } : session.status === 'preparing' ? { status: 'queued', message: '等待来源本轮结束，随后自动带上上下文', prompt: '' } : executions.at(-1) || null };
     },
     async create(id: string, input: ConversationInput, actor: { id?: string } = {}) {
@@ -557,6 +557,7 @@ export function createConversations({ database, tenantId, history, delivery, exe
       return { sessionId: result.sessionId, taskId: result.taskId };
     },
     async send(id: string, input: ConversationInput) {
+      if (closed) throw httpError(503, '服务正在关闭');
       const requestId = requestKey(input), message = messageText(input.message);
       const data = read(), session = managed(id, data);
       if (!session) throw httpError(404, '会话不存在');
@@ -574,6 +575,7 @@ export function createConversations({ database, tenantId, history, delivery, exe
       const contextSourceDeviceId = contextSourceDevice(session);
       const crossDevice = first && contextSourceDeviceId !== session.deviceId;
       const compiled = first && session.deviceId === 'local' && !crossDevice ? await contextPrompt(snapshot, message, contextRoot, 120000, true, summarize) : { prompt: message, compacted: false, images: [], markdownPath: '', preparedBrief: undefined };
+      if (closed) throw httpError(503, '服务正在关闭');
       const remote = first && contextSourceDeviceId !== 'local' ? remoteSource(session, data) : null;
       const job = database.mutateTaskCenter(tenantId, current => {
         const duplicate = current.executions.find(candidate => candidate.requestId === requestId);
@@ -619,6 +621,7 @@ export function createConversations({ database, tenantId, history, delivery, exe
             if (job.contextTransferError) throw new Error(job.contextTransferError);
             if (!transferred) throw new Error('跨设备交接包不可用');
             const compiled = await contextPrompt(transferred, job.userMessage || '', contextRoot, 120000, true, summarize);
+            if (closed) return;
             const ready = database.mutateTaskCenter(tenantId, data => {
               const saved = data.executions.find(item => item.id === job.id);
               if (!saved || saved.status !== 'queued') return null;
@@ -630,6 +633,7 @@ export function createConversations({ database, tenantId, history, delivery, exe
             });
             if (ready) execution.launch(ready);
           } catch (caught: unknown) {
+            if (closed) return;
             database.mutateTaskCenter(tenantId, data => {
               const saved = data.executions.find(item => item.id === job.id);
               if (saved?.status === 'queued') { saved.status = 'failed'; saved.message = `跨设备交接失败：${caught instanceof Error ? caught.message : String(caught)}`; saved.updatedAt = now(); }

@@ -8,9 +8,11 @@ import {
   buildAssignmentUserPayload,
   fallbackAssignmentPerson,
   isAssignmentCandidate,
+  mergeAssignmentUpdates,
   normalizeAssignmentPeople,
   normalizeAssignmentRecommendation
 } from "../src/assignmentEngine.js";
+import { normalizeJiraIssue } from "../src/issueSources/jira.js";
 
 const people = [
   { name: "张三", employeeId: "1001", responsibility: "负责会话管理" },
@@ -150,4 +152,25 @@ test("unconfigured organizations have no built-in personnel or fallback assignee
   assert.equal(fallbackAssignmentPerson(), undefined);
   assert.throws(() => buildAssignmentSystemPrompt(), /请先配置分配人员/);
   assert.throws(() => normalizeAssignmentRecommendation({}), /请先配置分配人员/);
+});
+
+test("incremental assignment ignores the overlap, preserves recommendations and only enqueues changed model inputs", () => {
+  const issue = normalizeJiraIssue({ id: '1', key: 'A-1', fields: {
+    summary: '原始描述', updated: '2026-01-02T00:00:00Z', status: { statusCategory: { key: 'new' } }
+  } }, '');
+  const ready = { ...issue, assignmentRecommendation: { status: 'ready', assigneeId: 'a' } };
+  const cached = [ready];
+  for (const updates of [[], [issue], [{ ...issue, updatedAt: '2026-01-01T00:00:00Z', title: '过期内容' }]]) {
+    const result = mergeAssignmentUpdates(cached, updates, true);
+    assert.equal(result.bugs, cached);
+    assert.deepEqual(result.changed, []);
+  }
+  const metadata = { ...issue, updatedAt: '2026-01-03T00:00:00Z' };
+  const added = { ...issue, id: 'jira:2' };
+  const next = mergeAssignmentUpdates(cached, [metadata, added], true);
+  assert.deepEqual(next.changed, [added]);
+  assert.deepEqual(next.bugs, [{ ...ready, updatedAt: metadata.updatedAt }, added]);
+  const changed = { ...metadata, title: '更新描述' };
+  assert.deepEqual(mergeAssignmentUpdates(next.bugs, [changed], true).changed, [changed]);
+  assert.deepEqual(mergeAssignmentUpdates(next.bugs, [], false).bugs, []);
 });

@@ -1,11 +1,10 @@
 import { workerData, type MessagePort } from 'node:worker_threads';
 import { readFileSync } from 'node:fs';
 import pg from 'pg';
-import type { PostgresConfig } from './postgres.js';
+import { postgresSchemaVersion as schemaVersion, type PostgresConfig } from './postgres.js';
 import type { SqlValue, SqlRow } from './connection.js';
 
 const { config, port, signal, reconnect } = workerData as { config: PostgresConfig; port: MessagePort; signal: Int32Array; reconnect: boolean };
-const schemaVersion = 14;
 let client: pg.Client | undefined;
 let transaction = false;
 let broken = false;
@@ -105,6 +104,10 @@ async function initialize() {
     if (version < 14) {
       await client.query(readFileSync(new URL('../../migrations/postgres/014_git_read_refs_only.sql', import.meta.url), 'utf8'));
       await client.query(`INSERT INTO "${schema}".schema_migrations VALUES (14)`);
+    }
+    if (version < 15) {
+      await client.query(readFileSync(new URL('../../migrations/postgres/015_issue_state_revision.sql', import.meta.url), 'utf8'));
+      await client.query(`INSERT INTO "${schema}".schema_migrations VALUES (15)`);
     }
     await client.query('COMMIT');
   } catch (error) { await client.query('ROLLBACK'); throw error; }

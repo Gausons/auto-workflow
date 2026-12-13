@@ -6,6 +6,33 @@ import path from 'node:path';
 import { freezeContext, contextPrompt } from '../src/contextCompiler.js';
 import { createContextModelSummarizer, type ModelSummary } from '../src/contextModelSummary.js';
 
+test('tenant shutdown cancels a running model summary and prevents another request', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'context-summary-close-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const snapshot = freezeContext([{ role: 'user', source: 'source', text: '继续任务' }], ['source']);
+  const shutdown = new AbortController();
+  let calls = 0;
+  let onStart!: () => void;
+  const started = new Promise<void>(resolve => { onStart = resolve; });
+  const summarize = createContextModelSummarizer({
+    apiKey: 'test-key', baseUrl: 'https://example.invalid/v1', model: 'test-model', timeoutMs: 1000,
+    signal: shutdown.signal,
+    fetchImpl: async (_url, init) => {
+      calls++;
+      onStart();
+      return new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      });
+    }
+  });
+  const running = summarize(snapshot, snapshot.entries, root);
+  await started;
+  shutdown.abort();
+  assert.equal((await running).status, 'failed');
+  assert.equal((await summarize(snapshot, snapshot.entries, root)).status, 'failed');
+  assert.equal(calls, 1);
+});
+
 test('model summary cites source records, excludes image data, and reuses the saved result', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'context-summary-'));
   t.after(() => rm(root, { recursive: true, force: true }));

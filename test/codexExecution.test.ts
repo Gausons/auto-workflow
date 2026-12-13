@@ -558,6 +558,33 @@ test('old ACP error reports remain idempotent after normalization and reject con
   assert.equal(db.readTaskCenter('default').tasks[0].status, 'error');
 });
 
+test('replaying a previous remote receipt cannot replace a later conversation summary or activity time', async t => {
+  const database = openDatabase();
+  database.createTenant({ id: 'default', token: 'x'.repeat(32) });
+  const service = createCodexExecution({ database, tenantId: 'default', workspace: () => '', environment: { LOCAL_EXECUTION_ENABLED: 'false' } });
+  t.after(async () => { await service.close(); database.close(); });
+  const owner = { id: 'owner' }, at = '2025-01-01T00:00:00.000Z', later = '2025-01-02T00:00:00.000Z';
+  const original = { id: 'first', taskId: 't', title: '原任务', deviceId: 'remote', agent: 'codex', cwd: '/repo', contextVersion: 1,
+    prompt: '第一轮', userMessage: '第一轮', output: '第一轮答复', conversationId: 's', sessionId: 'native', status: 'completed' as const, createdAt: at, updatedAt: at };
+  database.mutateTaskCenter('default', data => {
+    data.tasks.push({ id: 't', title: '原任务', revision: 8, contextVersion: 1, status: 'review', sessionIds: ['s'], events: [], createdAt: at, updatedAt: later });
+    data.devices.push({ id: 'remote', name: '设备', owner: owner.id, agents: ['codex'], transport: 'connector', lastSeen: later });
+    data.sessions.push({ id: 's', taskId: 't', title: '原任务', cwd: '/repo', deviceId: 'remote', agent: 'codex', source: 'conversation',
+      nativeId: 'native', status: 'completed', updatedAt: later, excerpt: '第二轮答复' });
+    data.executions.push(original, { ...original, id: 'second', userMessage: '第二轮', output: '第二轮答复', createdAt: later, updatedAt: later });
+  });
+  const before = database.readTaskCenter('default');
+  const replay = { action: 'report', executionId: original.id, report: { ...original, releaseStatus: 'released' as const } };
+  await service.action(replay, owner);
+  const saved = database.readTaskCenter('default');
+  assert.equal(saved.executions[0].releaseStatus, 'released');
+  assert.equal(saved.executions[0].updatedAt, at);
+  assert.deepEqual(saved.sessions, before.sessions);
+  assert.deepEqual(saved.tasks, before.tasks);
+  await service.action(replay, owner);
+  assert.deepEqual(database.readTaskCenter('default'), saved);
+});
+
 test('late shared ACP receipts after manual resolution are acknowledged only for the original claimant', async t => {
   const database = openDatabase();
   database.createTenant({ id: 'default', token: 'x'.repeat(32) });
@@ -737,6 +764,39 @@ test('release is not reported complete before the owned process actually exits',
   assert.equal(runner.jobs.get('job-1').releaseStatus, 'releasing');
   exit(); await finished;
   assert.equal(runner.jobs.get('job-1').releaseStatus, 'released');
+});
+
+test('closing waits for a pending release and saves its receipt before stopping', async t => {
+  const database = openDatabase();
+  database.createTenant({ id: 'default', token: 'x'.repeat(32) });
+  t.after(() => database.close());
+  const client = new FakeClient(), at = new Date().toISOString();
+  let exit!: () => void;
+  const exited = new Promise<void>(resolve => { exit = resolve; });
+  let closeCalls = 0;
+  client.close = () => { closeCalls++; return exited.then(() => { client.closed = true; }); };
+  let runner!: CodexRunner;
+  const service = createCodexExecution({ database, tenantId: 'default', workspace: () => process.cwd(),
+    runnerFactory(onUpdate) {
+      runner = new CodexRunner({ clientFactory: () => client, desktopOpener: async () => {}, onUpdate });
+      return runner;
+    } });
+  const initial = { ...job(), status: 'queued' as const, deviceId: 'local', contextVersion: 1, createdAt: at, updatedAt: at };
+  database.mutateTaskCenter('default', data => {
+    data.tasks.push({ id: initial.taskId, title: '任务', revision: 2, contextVersion: 1, status: 'running', sessionIds: [], events: [], createdAt: at, updatedAt: at });
+    data.executions.push(initial);
+  });
+  await runner.start(initial);
+  const finished = runner.notification({ method: 'turn/completed', params: { threadId: runner.jobs.get(initial.id).threadId, turn: { id: 'turn-1', status: 'completed' } } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(database.readTaskCenter('default').executions[0].releaseStatus, 'releasing');
+  let closed = false;
+  const closing = service.close().then(() => { closed = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  try { assert.equal(closed, false); }
+  finally { exit(); await Promise.all([finished, closing]); }
+  assert.equal(closeCalls, 1);
+  assert.equal(database.readTaskCenter('default').executions[0].releaseStatus, 'released');
 });
 
 test('busy original thread is submitted through its desktop owner without a second resume or direct turn', async () => {

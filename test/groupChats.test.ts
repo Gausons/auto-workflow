@@ -12,6 +12,7 @@ import { createGroupChats } from '../src/groupChats.js';
 import { stageChatDelivery } from '../src/groupChatAttachments.js';
 import { createTaskCenter } from '../src/taskCenter.js';
 import { createCodexExecution, recordExecution } from '../src/codexExecution.js';
+import { resolveUnknownExecution } from '../src/executionResolution.js';
 import type { AgentProject, Execution } from '../shared/taskTypes.js';
 import { applyTaskCenterDelta, taskCenterDelta } from '../shared/taskCenterSync.js';
 import { openDatabase } from '../scripts/testing/database.js';
@@ -692,6 +693,37 @@ test('group chat persists an idempotent round and agents read preceding replies 
   try { assert.equal(reopened.readTaskCenter(f.tenantId).groupChatRooms?.[0].messages.at(-1)?.text, '同意方案，补充安全校验'); } finally { reopened.close(); }
   assert.throws(() => f.service.send(f.id, { requestId: randomUUID(), message: '继续', revision: 1 }, f.actor), /已更新/);
   f.send('继续讨论'); await f.service.progress(); assert.equal(f.launched.length, 3);
+});
+
+test('confirming an ACP stop and a failed release separately never dispatches the next speaker', async t => {
+  const f = await fixture(t);
+  await f.send();
+  await f.service.progress();
+  f.database.mutateTaskCenter(f.tenantId, data => {
+    recordExecution(data, { ...data.executions[0], status: 'unknown', releaseStatus: 'failed', output: '已收到的部分回复' });
+  });
+  const resolve = (input: Record<string, unknown>) => resolveUnknownExecution(f.database, f.tenantId, f.actor.id, input);
+  const request = () => {
+    const state = f.database.readTaskCenter(f.tenantId);
+    return { taskId: state.tasks[0].id, revision: state.tasks[0].revision, executionId: state.executions[0].id,
+      updatedAt: state.executions[0].updatedAt, requestId: randomUUID() };
+  };
+  const stopped = { ...request(), confirmedStopped: true, evidence: '核对原会话已停止' };
+  assert.throws(() => resolve({ ...request(), confirmedReleased: true, evidence: '先核对连接' }), { statusCode: 409 });
+  resolve(stopped);
+  assert.equal(f.database.readTaskCenter(f.tenantId).executions[0].releaseStatus, 'failed');
+  const released = { ...request(), confirmedReleased: true, evidence: '设备上的连接已释放' };
+  resolve(released);
+  resolve(stopped);
+  resolve(released);
+  await f.service.progress();
+  const saved = f.database.readTaskCenter(f.tenantId).executions[0];
+  assert.equal(saved.status, 'interrupted');
+  assert.equal(saved.output, '已收到的部分回复');
+  assert.equal(saved.releaseStatus, 'released');
+  assert.equal(f.database.listAudit(f.tenantId).filter(event => event.action === 'execution.resolved').length, 2);
+  assert.equal(f.service.detail(f.id).room.messages[2].status, 'stopped');
+  assert.equal(f.launched.length, 1);
 });
 
 test('unknown and failed executions block later speakers and never replay a submitted instruction', async t => {

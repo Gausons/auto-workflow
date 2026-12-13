@@ -191,10 +191,13 @@ export interface ContextCoverage {
   partial: boolean;
 }
 
+interface ResolutionReceipt { requestId: string; actorId: string; fingerprint: string; at: string }
+
 export interface Execution {
-  manualResolution?: { requestId: string; actorId: string; fingerprint: string; at: string };
+  manualResolution?: ResolutionReceipt & { priorStop?: ResolutionReceipt };
   sharedDeviceMemberId?: string;
   sharedDeviceReportDigest?: string;
+  deviceReportDigest?: string;
   id: string;
   collaborationId?: string;
   /** A confirmed first-run failure before a native collaboration session existed. */

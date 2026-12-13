@@ -1,3 +1,5 @@
+import type { WorkIssue } from './issueSources/types.js';
+
 // Personnel are configured per organization; no built-in employee data.
 export interface AssignmentPerson {
   name: string;
@@ -194,6 +196,43 @@ export function isAssignmentCandidate(bug: AssignmentBug, isAssignableStatus: (s
     && !recommendation.assigned
     && typeof recommendation.status === 'string'
     && ["ready", "assign-failed"].includes(recommendation.status);
+}
+
+/** Keep cached rows for incremental reads, but only enqueue this sync's changed inputs. */
+export function mergeAssignmentUpdates<T extends WorkIssue & AssignmentBug>(current: T[], updates: T[], incremental: boolean) {
+  const changed: T[] = [];
+  if (incremental && !updates.length) return { bugs: current, changed };
+  const previous = new Map(current.map(bug => [bug.id, bug]));
+  const merged = incremental ? new Map(previous) : new Map<string, T>();
+  let modified = !incremental;
+  for (const issue of updates) {
+    const old = previous.get(issue.id);
+    if (old) {
+      // Search indexing can lag an acknowledged PUT. Never lose the receipt to its pre-write revision.
+      const assigned = old.assignmentRecommendation?.assigned;
+      if (Date.parse(issue.updatedAt) < Date.parse(old.updatedAt) || (assigned && issue.updatedAt && issue.updatedAt === old.updatedAt)) {
+        merged.set(issue.id, old);
+        continue;
+      }
+      if ((assigned && old.assigneeId === issue.assigneeId) ||
+          (incremental && issue.assigneeId === old.assigneeId &&
+            JSON.stringify(buildAssignmentUserPayload(issue).bug) === JSON.stringify(buildAssignmentUserPayload(old).bug))) {
+        const combined = { ...old, ...issue };
+        if (modified || JSON.stringify(combined) !== JSON.stringify(old)) {
+          modified = true;
+          merged.set(issue.id, combined);
+        }
+        continue;
+      }
+    }
+    merged.set(issue.id, issue);
+    changed.push(issue);
+    modified = true;
+  }
+  if (!modified) return { bugs: current, changed };
+  const bugs = [...merged.values()];
+  if (incremental) bugs.sort((a, b) => Date.parse(b.updatedAt || '0') - Date.parse(a.updatedAt || '0'));
+  return { bugs, changed };
 }
 
 export function buildAssignmentJsonSchema(people = DEFAULT_ASSIGNMENT_PEOPLE) {

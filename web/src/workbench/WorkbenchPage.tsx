@@ -2,12 +2,12 @@ import { useVectorSearch } from '../search/useVectorSearch.js';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { apiRequest, hasSessionToken } from '../api/client.js';
+import { ApiError, apiRequest, hasSessionToken } from '../api/client.js';
 import { IssueContent, formatIssueTime } from './IssueContent.js';
 import styles from './WorkbenchPage.module.css';
 
 interface Attachment { name?: string; url?: string }
-interface Recommendation { status?: string; reason?: string; error?: string; assigneeId?: string; assigneeName?: string }
+interface Recommendation { status?: string; reason?: string; error?: string; assigneeId?: string; assigneeName?: string; recommendationId?: string }
 interface Bug {
   id: string; code?: string; title: string; status?: string; priority?: string; severity?: string;
   assignee?: string; updatedAt?: string | number; description?: string; expected?: string; actual?: string;
@@ -20,8 +20,8 @@ interface Bootstrap {
   scheduler: { lastRunMessage?: string };
   permissions: string[];
 }
-type Command = 'sync' | 'apply-all' | 'recommend' | 'apply' | 'attachments' | 'task';
-interface CommandInput { command: Command; bugId?: string }
+type CommandInput = { command: 'sync' | 'apply-all' | 'recommend' | 'attachments' | 'task'; bugId?: string }
+  | { command: 'apply'; bugId: string; assigneeId: string; recommendationId: string };
 type CommandResult = Bootstrap | { bug: Bug } | { attachments: Attachment[] } | { taskId: string; existing?: boolean };
 
 const bootstrapKey = ['bootstrap'] as const;
@@ -75,16 +75,20 @@ export function WorkbenchPage() {
   const ranks = new Map(semantic.ids.map((id, index) => [id, index]));
   const filtered = bugs.filter(bug => ranks.has(bug.id) || `${bug.code || bug.id} ${bug.title} ${bug.assignee || ''}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())).sort((a, b) => (ranks.get(a.id) ?? -1) - (ranks.get(b.id) ?? -1));
   const selected = filtered.find(bug => bug.id === selectedId) || filtered[0] || null;
+  const { assigneeId, assigneeName, recommendationId, status } = selected?.assignmentRecommendation || {};
   const canExecute = query.data?.permissions.includes('work.execute') === true;
 
   const command = useMutation({
     retry: false,
-    mutationFn: ({ command, bugId }: CommandInput): Promise<CommandResult> => {
+    mutationFn: (input: CommandInput): Promise<CommandResult> => {
+      const { command, bugId } = input;
       const id = encodeURIComponent(bugId || '');
       if (command === 'sync') return apiRequest<Bootstrap>('/api/sync', { method: 'POST' });
       if (command === 'apply-all') return apiRequest<Bootstrap>('/api/assignments/apply-all', { method: 'POST', body: '{}' });
       if (command === 'recommend') return apiRequest<{ bug: Bug }>(`/api/bugs/${id}/assignment/recommend`, { method: 'POST', body: '{}' });
-      if (command === 'apply') return apiRequest<{ bug: Bug }>(`/api/bugs/${id}/assignment/apply`, { method: 'POST', body: '{}' });
+      if (command === 'apply') return apiRequest<{ bug: Bug }>(`/api/bugs/${id}/assignment/apply`, {
+        method: 'POST', body: JSON.stringify({ assigneeId: input.assigneeId, recommendationId: input.recommendationId })
+      });
       if (command === 'attachments') return apiRequest<{ attachments: Attachment[] }>(`/api/bugs/${id}/attachments`);
       return apiRequest<{ taskId: string; existing?: boolean }>(`/api/bugs/${id}/task`, { method: 'POST', body: '{}' });
     },
@@ -108,7 +112,10 @@ export function WorkbenchPage() {
         setMessage(input.command === 'apply' ? '分配完成' : '');
       }
     },
-    onError: error => setMessage(errorMessage(error))
+    onError: error => {
+      setMessage(errorMessage(error));
+      if (error instanceof ApiError && error.status === 409) void client.invalidateQueries({ queryKey: bootstrapKey });
+    }
   });
   const run = (input: CommandInput) => { if (command.isPending) return; setMessage(''); command.mutate(input); };
   const busy = command.isPending;
@@ -161,7 +168,8 @@ export function WorkbenchPage() {
             <h3>分配建议</h3><p>{selected.assignmentRecommendation?.reason || selected.assignmentRecommendation?.error || '尚未生成'}</p>
             {canExecute && <div className="form-actions">
               <button className="button secondary" type="button" disabled={busy} onClick={() => run({ command: 'recommend', bugId: selected.id })}>刷新建议</button>
-              {selected.assignmentRecommendation?.assigneeId && <button className="button secondary" type="button" disabled={busy} onClick={() => run({ command: 'apply', bugId: selected.id })}>分配给 {selected.assignmentRecommendation.assigneeName || selected.assignmentRecommendation.assigneeId}</button>}
+              {assigneeId && recommendationId && (status === 'ready' || status === 'assign-failed') &&
+                <button className="button secondary" type="button" disabled={busy} onClick={() => run({ command: 'apply', bugId: selected.id, assigneeId, recommendationId })}>分配给 {assigneeName || assigneeId}</button>}
             </div>}
           </> : <div className="empty">从左侧选择一个缺陷。</div>}</article>
         </div>

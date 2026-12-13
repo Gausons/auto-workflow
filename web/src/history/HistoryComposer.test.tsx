@@ -151,6 +151,36 @@ describe('HistoryComposer', () => {
     expect(writes).toHaveLength(0);
   });
 
+  it.each(['latest', 'earlier'])('blocks another send and opens the task when the %s execution failed to release', async position => {
+    const failed = { id: 'release-job', taskId: 'task-2', status: 'completed', releaseStatus: 'failed', prompt: '完成本轮' };
+    const executions = position === 'latest' ? [failed] : [failed, { ...failed, id: 'other-job', taskId: 'task-3', releaseStatus: 'released' }];
+    const writes = setup({ execution: executions.at(-1), executions });
+    const user = userEvent.setup();
+    expect(await screen.findByText(/连接释放失败.*管理员核对/)).toBeTruthy();
+    const input = screen.getByRole('textbox', { name: '发送消息' });
+    await user.type(input, '下一条消息');
+    expect(screen.getByRole('button', { name: '发送消息' })).toHaveProperty('disabled', true);
+    expect(screen.getByRole('button', { name: /带上下文新开会话/ })).toHaveProperty('disabled', true);
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+    const opened = vi.fn();
+    window.addEventListener('bugflow:open-task', opened, { once: true });
+    await user.click(screen.getByRole('button', { name: '到任务中心人工核对' }));
+    expect(opened.mock.calls[0][0].detail.taskId).toBe('task-2');
+    expect(writes).toHaveLength(0);
+  });
+
+  it('allows an explicit continuation when the connection has been released', async () => {
+    const writes = setup({ execution: { id: 'release-job', status: 'completed', releaseStatus: 'released', prompt: '完成本轮' } });
+    const user = userEvent.setup();
+    await screen.findByText(/网页连接已释放/);
+    await user.type(screen.getByRole('textbox', { name: '发送消息' }), '下一条消息');
+    expect(screen.queryByRole('button', { name: '到任务中心人工核对' })).toBeNull();
+    expect(writes).toHaveLength(0);
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.body.message).toBe('下一条消息');
+  });
+
   it('does not offer another send while an unknown execution awaits reconciliation', async () => {
     const writes = setup({ execution: { id: 'job-unknown', status: 'unknown', prompt: '之前的消息', message: '结果不确定' }, executions: [{ id: 'job-unknown', status: 'unknown', prompt: '之前的消息', message: '结果不确定' }] });
     const user = userEvent.setup();

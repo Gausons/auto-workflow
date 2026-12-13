@@ -48,10 +48,7 @@ export interface CollaborationRun extends Omit<CollaborationRunRecord, 'requestI
   releaseStatus?: Execution['releaseStatus'];
 }
 
-export function isCollaborationRunUnresolved(run: Pick<Execution, 'status' | 'releaseStatus'>) {
-  return ['queued', 'launching', 'running', 'waiting', 'unknown'].includes(run.status)
-    || run.releaseStatus === 'releasing' || run.releaseStatus === 'failed';
-}
+export { isExecutionUnresolved as isCollaborationRunUnresolved } from './executionState.js';
 
 export interface CollaborationSummary {
   id: string;

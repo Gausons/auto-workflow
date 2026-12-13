@@ -3,13 +3,14 @@ import { bugSearchDocuments, taskSearchDocuments } from './searchDocuments.js';
 import { readJson, readBytes } from './http/body.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createTaskCenterStream, taskCenterSince } from './taskCenterStream.js';
+import { scheduleTaskCenterCheck } from './taskCenterMaintenance.js';
 import { sharedWorkRoute, type DeviceWorkKind } from './sharedDeviceWork.js';
 import { createDeviceControl } from './deviceControl.js';
 import path from 'node:path';
 import { taskContent } from '../shared/taskContent.js';
 import { assignmentModelError, assignmentResponseText, requestAssignmentModel } from './assignmentModelConnection.js';
 import { assignmentConnectionFor, assignmentConnectionKey, assignmentModelDeployment, assignmentModelProbe, loadAssignmentModelSettings, publicAssignmentModelSettings, storedAssignmentModelSettings, updateAssignmentModelSettings } from './assignmentModelSettings.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { collaborationRoute, connectorActionAllowed, httpError, permissionsFor, publicIdentity } from './rbac.js';
 import type { ExecutionFeedback, RealtimeEvent, RealtimeSubscription } from '../shared/realtime.js';
 import { createSessionDelivery } from './sessionDelivery/index.ts';
@@ -20,11 +21,12 @@ import { resolveUnknownExecution } from './executionResolution.js';
 import { createRemoteGit } from './remoteGit.js';
 import { selectedRemoteDirectory } from './remoteDirectory.js';
 import { createHistoryImages } from './historyImages.js';
+import { postgresSchemaVersion } from './storage/postgres.js';
 import { createGroupChats } from './groupChats.js';
 import { createCollaborations } from './collaborations.js';
 import { createConversations } from './conversations.js';
 import { createContextModelSummarizer } from './contextModelSummary.js';
-import { applyAssignmentBusinessRules, buildAssignmentJsonSchema, buildAssignmentSystemPrompt, buildAssignmentUserPayload, isAssignmentCandidate, normalizeAssignmentPeople, normalizeAssignmentRecommendation } from './assignmentEngine.js';
+import { applyAssignmentBusinessRules, buildAssignmentJsonSchema, buildAssignmentSystemPrompt, buildAssignmentUserPayload, isAssignmentCandidate, mergeAssignmentUpdates, normalizeAssignmentPeople, normalizeAssignmentRecommendation } from './assignmentEngine.js';
 import { createIssueSource, issueSourceConfig, issueSourceId, sourceStorageKey, syncCheckpoint } from './issueSources/index.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Tenant } from './database.js';
@@ -41,6 +43,7 @@ interface DeviceServices {
 }
 interface AssignmentPerson { name: string; employeeId: string; responsibility: string }
 interface AssignmentRecommendation {
+  recommendationId?: string; peopleDigest?: string;
   status: string; source?: string; reason?: string; error?: string; model?: string; assigneeId?: string;
   assigneeName?: string; confidence?: string; matchedResponsibility?: string; assigned?: boolean;
   assignedAt?: string | null; failedAt?: string; createdAt?: string; assignmentOperation?: unknown; assignmentResult?: unknown;
@@ -67,6 +70,7 @@ interface Metrics { total: number; pending: number; processing: number; resolved
 interface BatchResultItem { bugId: string; bugCode: string; ok: boolean; assigneeId?: string; assigneeName?: string; error?: string }
 interface BatchSummary { ok: boolean; source: string; total: number; success: number; failed: number; results: BatchResultItem[] }
 const asError = (error: unknown) => error instanceof Error ? error : new Error(String(error));
+const isConflict = (error: unknown) => error instanceof Error && 'statusCode' in error && error.statusCode === 409;
 const modelConnectionPath = '/api/config/model-connection';
 const newConversationPath = /^\/api\/sessions\/([a-f0-9]{64})\/continue-as-new$/;
 const continuationPath = /^\/api\/agent-sessions\/([a-f0-9]{64})\/continue$/;
@@ -117,29 +121,46 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
   let schedulerTimer: ReturnType<typeof setInterval> | null = null, assignmentJobSeq = 0, assignmentBatchPromise: Promise<BatchSummary> | null = null, assignmentJobsPending = 0, mutationPending = false, closing = false;
   const activeAssignmentBugIds = new Set<string>();
 
-  function loadIssueState(userKey: string) {
-    const stored = issueStore.readUserState(userKey);
+  let issueRevision = 0;
+  function loadIssueState(stored: ReturnType<typeof issueStore.readUserState>) {
+    issueRevision = stored.revision;
     state.storageUserKey = stored.userKey;
     state.bugs = stored.bugs as RuntimeIssue[];
+    discardStaleRecommendations();
+    state.scheduler.lastSyncTime = null;
   }
-  loadIssueState(sourceStorageKey(issueSource(), resolveUserStorageKey(state.config)));
+  loadIssueState(issueStore.readUserState(sourceStorageKey(issueSource(), resolveUserStorageKey(state.config))));
 
-  async function persistIssueState(_options: { immediate?: boolean } = {}) {
-    if (closing) return;
-    await issueStore.writeUserState(state.storageUserKey, { bugs: state.bugs, updatedAt: new Date().toISOString() });
+  function reloadIssueState() {
+    assignmentJobSeq++;
+    issueRevision = -1;
+    loadIssueState(issueStore.readUserState(state.storageUserKey));
   }
-  async function saveConfig(config: RuntimeConfig, models: ModelSettings) {
+  function assertIssueStateCurrent() {
+    if (closing) throw httpError(503, '服务正在关闭');
+    if (issueStore.readRevision(state.storageUserKey) === issueRevision) return;
+    reloadIssueState();
+    throw httpError(409, '缺陷数据已在其他位置更新，请刷新后核对');
+  }
+
+  function persistIssueState() {
+    if (closing) return;
+    try {
+      issueRevision = issueStore.scheduleSave(state.storageUserKey, { bugs: state.bugs }, issueRevision);
+    } catch (error) {
+      try { reloadIssueState(); } catch { /* Preserve the original write error. The next operation must reload. */ }
+      throw error;
+    }
+  }
+  function saveConfig(config: RuntimeConfig, models: ModelSettings) {
     const nextKey = sourceStorageKey(issueSource(config), resolveUserStorageKey(config));
     const switching = nextKey !== state.storageUserKey;
-    if (switching) await persistIssueState();
     const stored = switching ? issueStore.readUserState(nextKey) : undefined;
     persistConfig(config, models);
     state.config = config;
     modelSettings = models;
     if (!stored) return;
-    state.storageUserKey = stored.userKey;
-    state.bugs = stored.bugs as RuntimeIssue[];
-    state.scheduler.lastSyncTime = null;
+    loadIssueState(stored);
     state.scheduler.lastRunStatus = 'idle';
     state.scheduler.lastRunMessage = '已切换经办人，等待同步';
   }
@@ -152,8 +173,28 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
       ...storedAssignmentModelSettings(models)
     }});
   }
-  async function persistAssignmentPeople() {
-    database.writeSettings(tenant.id, { assignmentPeople: normalizeAssignmentPeople(state.assignmentPeople, { fallback: [] }) });
+  function peopleDigest(people = state.assignmentPeople) {
+    return createHash('sha256').update(JSON.stringify(people)).digest('hex');
+  }
+  function discardStaleRecommendations() {
+    const digest = peopleDigest();
+    for (const bug of state.bugs) {
+      const recommendation = bug.assignmentRecommendation;
+      if (!recommendation || recommendation.assigned) continue;
+      if (recommendation.status === 'pending' || recommendation.status === 'assigning' ||
+          (recommendation.assigneeId && (!recommendation.recommendationId || recommendation.peopleDigest !== digest))) {
+        bug.assignmentRecommendation = { status: 'skipped', reason: '分配建议已失效，请核对经办人后刷新建议。' };
+      }
+    }
+  }
+  function assertAssignmentCurrent() {
+    assertIssueStateCurrent();
+    const people = normalizeAssignmentPeople(database.readSettings(tenant.id).assignmentPeople);
+    if (peopleDigest(people) !== peopleDigest()) {
+      state.assignmentPeople = people;
+      discardStaleRecommendations();
+      throw httpError(409, '分配人员已更新，请刷新建议后重试');
+    }
   }
 
   function workFor(kind: DeviceWorkKind, id: unknown, actor: { id: string }, deviceId?: string, bound = requestIdentity.getStore()?.connectorDeviceId) {
@@ -164,6 +205,11 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
     return { services: deviceServicesFor(route.tenantId), actor: { id: route.memberId, sharedDeviceId: route.deviceId }, tenantId: route.tenantId };
   }
   async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL) {
+    if (req.method === 'POST' && (url.pathname === '/api/sync' || url.pathname === '/api/assignments/apply-all' || url.pathname.startsWith('/api/bugs/'))) {
+      assertIssueStateCurrent();
+    }
+    if (req.method === 'GET' && url.pathname === '/api/bootstrap' && !mutationPending && !hasBackgroundWork() &&
+        issueStore.readRevision(state.storageUserKey) !== issueRevision) reloadIssueState();
     const readDeviceCommand = async (limit?: number) => {
       const body = await readJson(req, limit);
       if (requestIdentity.getStore()?.scope === 'connector' && !connectorActionAllowed(url.pathname, body.action)) throw httpError(403, '设备会话只能同步设备状态或领取、回报执行');
@@ -360,7 +406,12 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
     if (req.method === 'GET' && url.pathname === '/api/bootstrap') { sendJson(res, 200, getBootstrap()); return; }
     if (req.method === 'GET' && url.pathname === '/api/assignment/people') { sendJson(res, 200, { people: state.assignmentPeople }); return; }
     if (req.method === 'PUT' && url.pathname === '/api/assignment/people') {
-      state.assignmentPeople = normalizeAssignmentPeople(await readJson(req), { fallback: [] }); await persistAssignmentPeople(); sendJson(res, 200, getBootstrap()); return;
+      if (hasBackgroundWork()) throw httpError(409, 'AI 分配任务执行中，请稍后修改分配人员');
+      const assignmentPeople = normalizeAssignmentPeople(await readJson(req));
+      database.writeSettings(tenant.id, { assignmentPeople });
+      state.assignmentPeople = assignmentPeople;
+      discardStaleRecommendations();
+      sendJson(res, 200, getBootstrap()); return;
     }
     if (req.method === 'PUT' && url.pathname === '/api/config') {
       if (hasBackgroundWork()) { sendJson(res, 409, { error: 'tenant_busy', message: '当前账号有后台任务执行中，请稍后修改配置' }); return; }
@@ -368,7 +419,7 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
       validateWorkspace(body.codexWorkspaceDir ?? state.config.codexWorkspaceDir);
       const models = updateAssignmentModelSettings(modelSettings, body);
       const { openaiApiKey: _key, openaiModelConnections: _connections, ...settings } = body;
-      await saveConfig(nextConfig(settings), models);
+      saveConfig(nextConfig(settings), models);
       configureScheduler(state.scheduler.enabled);
       sendJson(res, 200, getBootstrap()); return;
     }
@@ -416,8 +467,13 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
     }
     const recommend = url.pathname.match(/^\/api\/bugs\/([^/]+)\/assignment\/recommend$/);
     if (req.method === 'POST' && recommend) {
+      if (hasBackgroundWork()) throw httpError(409, 'AI 分配任务执行中，请稍后刷新建议');
       const bug = findBug(decodeURIComponent(recommend[1])); if (!bug) return sendJson(res, 404, { error: 'bug_not_found', message: '缺陷不存在' });
-      await ensureBugAttachmentsLoaded(bug); bug.assignmentRecommendation = await recommendBugAssignee(bug); await persistIssueState();
+      await ensureBugAttachmentsLoaded(bug);
+      const recommendation = await recommendBugAssignee(bug);
+      assertAssignmentCurrent();
+      bug.assignmentRecommendation = recommendation;
+      persistIssueState();
       sendJson(res, 200, { bug, recommendation: bug.assignmentRecommendation }); return;
     }
     const taskRoute = url.pathname.match(/^\/api\/bugs\/([^/]+)\/task$/);
@@ -430,14 +486,31 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
       sendJson(res, 201, { ...result, existing: false }); return;
     }
     if (req.method === 'POST' && url.pathname === '/api/assignments/apply-all') {
-      const result = await applyReadyAssignments({ source: 'manual-batch' }); sendJson(res, 200, { result, ...getBootstrap() }); return;
+      if (hasBackgroundWork()) throw httpError(409, 'AI 分配任务执行中，请稍后分配');
+      const result = await applyReadyAssignments('manual-batch', state.bugs); sendJson(res, 200, { result, ...getBootstrap() }); return;
     }
     const apply = url.pathname.match(/^\/api\/bugs\/([^/]+)\/assignment\/apply$/);
     if (req.method === 'POST' && apply) {
+      if (hasBackgroundWork()) throw httpError(409, 'AI 分配任务执行中，请稍后分配');
       const bug = findBug(decodeURIComponent(apply[1])); if (!bug) return sendJson(res, 404, { error: 'bug_not_found', message: '缺陷不存在' });
-      try { const result = await applyBugAssignment(bug, await readJson(req)); await persistIssueState(); sendJson(res, 200, { bug, result }); }
-      catch (error: unknown) { bug.assignmentRecommendation = { ...(bug.assignmentRecommendation || {}), status: 'assign-failed', assigned: false, error: sanitizeError(error), failedAt: new Date().toISOString() }; await persistIssueState(); sendJson(res, 400, { error: 'assignment_failed', message: sanitizeError(error), bug }); }
-      return;
+      const { assigneeId, recommendationId } = await readJson(req);
+      if (typeof assigneeId !== 'string' || !assigneeId.trim()) throw httpError(400, '请指定目标经办人 ID');
+      const recommendation = bug.assignmentRecommendation;
+      if (recommendationId !== undefined && (typeof recommendationId !== 'string' || !recommendationId ||
+          recommendationId !== recommendation?.recommendationId || assigneeId !== recommendation.assigneeId ||
+          !isAssignmentCandidate(bug, isAssignableBugStatus))) throw httpError(409, '分配建议已更新，请重新确认');
+      let result;
+      try { result = await applyBugAssignment(bug, assigneeId.trim()); }
+      catch (error: unknown) {
+        if (isConflict(error)) throw error;
+        if (recommendation?.assigneeId === assigneeId && !recommendation.assigned) {
+          bug.assignmentRecommendation = { ...recommendation, status: 'assign-failed', error: sanitizeError(error), failedAt: new Date().toISOString() };
+          persistIssueState();
+        }
+        return sendJson(res, 400, { error: 'assignment_failed', message: sanitizeError(error), bug });
+      }
+      persistAssignmentResult();
+      return sendJson(res, 200, { bug, result });
     }
     if (req.method === 'POST' && url.pathname === '/api/scheduler') {
       state.scheduler.enabled = Boolean((await readJson(req)).enabled); configureScheduler(state.scheduler.enabled); sendJson(res, 200, getBootstrap()); return;
@@ -451,7 +524,7 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
     const source = issueSource();
     return {
       ...(principal ? publicIdentity(principal) : {}),
-      tenant: { id: tenant.id, name: tenant.name }, storage: { driver: 'postgres', schemaVersion: 3 },
+      tenant: { id: tenant.id, name: tenant.name }, storage: { driver: 'postgres', schemaVersion: postgresSchemaVersion },
       search: { vectorEnabled: vectorSearchEnabled(environment) },
       config: {
         ...state.config,
@@ -481,8 +554,7 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
     const facts = [`缺陷编码：${bug.code || bug.id}`, `标题：${bug.title || '未填写'}`, `状态：${bug.status || '未知'}`, `优先级：${bug.priority || bug.severity || '未填写'}`, bug.description ? `描述：${bug.description}` : '', steps.length ? `复现步骤：\n${steps.map((step, index) => `${index + 1}. ${typeof step === 'string' ? step : JSON.stringify(step)}`).join('\n')}` : '', bug.expected ? `预期结果：${bug.expected}` : '', bug.actual ? `实际结果：${bug.actual}` : ''].filter(Boolean);
     return { goal: `修复缺陷 ${bug.code || bug.id}：${bug.title || ''}`, constraints: facts.join('\n\n'), decisions: '此任务直接来源于缺陷工作台，缺陷原始信息作为任务上下文。', next: '分析并复现缺陷，完成修复与必要测试，汇报验证结果。', files: (bug.attachments || []).map((item) => `- ${item.name || '附件'}：${item.url || '无链接'}`).join('\n') };
   }
-function startAssignmentRecommendationsForBugs(bugs: RuntimeIssue[]) {
-  const jobId = ++assignmentJobSeq;
+function prepareRecommendations(bugs: RuntimeIssue[]): RuntimeIssue[] {
   if (!state.config.enableAIAssignment) {
     for (const bug of bugs) {
       bug.assignmentRecommendation = {
@@ -492,12 +564,13 @@ function startAssignmentRecommendationsForBugs(bugs: RuntimeIssue[]) {
         createdAt: new Date().toISOString()
       };
     }
-    state.scheduler.lastRunMessage = `${state.scheduler.lastRunMessage}；AI 分配建议已关闭`;
-    return jobId;
+    return [];
   }
 
   for (const bug of bugs) {
-    if (isAssignableBugStatus(bug.status)) {
+    if (bug.source === 'jira' && (bug.assigneeId || bug.assignee)) {
+      bug.assignmentRecommendation = { status: 'skipped', reason: 'Jira 已有经办人，跳过自动分配。如需改派请刷新建议。' };
+    } else if (isAssignableBugStatus(bug.status)) {
       bug.assignmentRecommendation = {
         status: "pending",
         source: "model",
@@ -514,34 +587,40 @@ function startAssignmentRecommendationsForBugs(bugs: RuntimeIssue[]) {
     }
   }
 
-  assignmentJobsPending += 1;
-  runAssignmentRecommendationJob(jobId).catch((error) => {
-    console.warn(`[ai-assignment] background job failed: ${sanitizeError(error)}`);
-  }).finally(() => { assignmentJobsPending -= 1; });
-  return jobId;
+  return bugs.filter(bug => bug.assignmentRecommendation?.status === 'pending');
 }
 
-async function runAssignmentRecommendationJob(jobId: number) {
-  for (const bug of state.bugs) {
-    if (jobId !== assignmentJobSeq) return;
-    if (bug.assignmentRecommendation?.status !== "pending") continue;
-    bug.assignmentRecommendation = await recommendBugAssignee(bug);
+function startAssignmentRecommendationsForBugs(bugs: RuntimeIssue[]) {
+  assignmentJobsPending++;
+  runAssignmentRecommendationJob(++assignmentJobSeq, bugs).catch((error) => {
+    state.scheduler.lastRunStatus = 'error';
+    state.scheduler.lastRunMessage = sanitizeError(error);
+    console.warn(`[ai-assignment] background job failed: ${sanitizeError(error)}`);
+  }).finally(() => { assignmentJobsPending -= 1; });
+}
+
+async function runAssignmentRecommendationJob(jobId: number, bugs: RuntimeIssue[]) {
+  for (const bug of bugs) {
+    const recommendation = await recommendBugAssignee(bug);
+    if (closing || jobId !== assignmentJobSeq) return;
+    if (recommendation.status === 'ready') assertAssignmentCurrent();
+    bug.assignmentRecommendation = recommendation;
   }
 
-  if (jobId !== assignmentJobSeq) return;
-  const assignmentReady = state.bugs.filter((bug) => bug.assignmentRecommendation?.status === "ready").length;
-  const assignmentFailed = state.bugs.filter((bug) => bug.assignmentRecommendation?.status === "error").length;
+  const assignmentReady = bugs.filter((bug) => bug.assignmentRecommendation?.status === "ready").length;
+  const assignmentFailed = bugs.filter((bug) => bug.assignmentRecommendation?.status === "error").length;
   if (state.config.enableAutoAssignment && assignmentReady > 0) {
-    const batch = await applyReadyAssignments({ source: "auto" });
+    const batch = await applyReadyAssignments('auto', bugs);
     state.scheduler.lastRunMessage = `AI 分配建议已完成；自动分配成功 ${batch.success} 条${batch.failed ? `，失败 ${batch.failed} 条` : ""}`;
   } else {
     state.scheduler.lastRunMessage = `AI 分配建议已完成：成功 ${assignmentReady} 条${assignmentFailed ? `，失败 ${assignmentFailed} 条` : ""}`;
+    persistIssueState();
   }
-  await persistIssueState({ immediate: true });
 }
 
 async function recommendBugAssignee(bug: RuntimeIssue): Promise<AssignmentRecommendation> {
-  if (!state.assignmentPeople.length) {
+  const people = state.assignmentPeople;
+  if (!people.length) {
     return { status: "skipped", source: "unconfigured", reason: "请先为当前团队配置分配人员。", createdAt: new Date().toISOString() };
   }
   if (!isAssignableBugStatus(bug.status)) {
@@ -569,17 +648,17 @@ async function recommendBugAssignee(bug: RuntimeIssue): Promise<AssignmentRecomm
   console.info(`[ai-assignment] request ${JSON.stringify({
     bugCode: bug.code || bug.id || "unknown",
     model,
-    peopleCount: state.assignmentPeople.length
+    peopleCount: people.length
   })}`);
 
   try {
     const payload = await requestAssignmentModel(connection.baseUrl, apiKey, {
       model,
       input: [
-        { role: "system", content: buildAssignmentSystemPrompt(state.assignmentPeople) },
-        { role: "user", content: JSON.stringify(buildAssignmentUserPayload(bug, state.assignmentPeople)) }
+        { role: "system", content: buildAssignmentSystemPrompt(people) },
+        { role: "user", content: JSON.stringify(buildAssignmentUserPayload(bug, people)) }
       ],
-      text: { format: { type: "json_schema", name: "bug_assignment", strict: true, schema: buildAssignmentJsonSchema(state.assignmentPeople) } }
+      text: { format: { type: "json_schema", name: "bug_assignment", strict: true, schema: buildAssignmentJsonSchema(people) } }
     }, signal);
     const text = assignmentResponseText(payload);
     let output: unknown;
@@ -588,8 +667,8 @@ async function recommendBugAssignee(bug: RuntimeIssue): Promise<AssignmentRecomm
 
     const recommendation = applyAssignmentBusinessRules(
       bug,
-      normalizeAssignmentRecommendation(output, { model, people: state.assignmentPeople }),
-      state.assignmentPeople
+      normalizeAssignmentRecommendation(output, { model, people }),
+      people
     );
     recommendation.reason = recommendation.reason.replaceAll(apiKey, '[redacted]');
     recommendation.matchedResponsibility = recommendation.matchedResponsibility.replaceAll(apiKey, '[redacted]');
@@ -599,7 +678,7 @@ async function recommendBugAssignee(bug: RuntimeIssue): Promise<AssignmentRecomm
       confidence: recommendation.confidence,
       reason: recommendation.reason
     })}`);
-    return recommendation;
+    return { ...recommendation, recommendationId: randomUUID(), peopleDigest: peopleDigest(people) };
   } catch (error: unknown) {
     const message = assignmentModelError(error, signal).message;
     console.warn(`[ai-assignment] error bug=${bug.code || bug.id || "unknown"} ${message}`);
@@ -613,7 +692,14 @@ async function recommendBugAssignee(bug: RuntimeIssue): Promise<AssignmentRecomm
   }
 }
 
-async function applyBugAssignment(bug: RuntimeIssue, body: { assigneeId?: unknown } = {}) {
+function persistAssignmentResult() {
+  try { persistIssueState(); }
+  catch (error) {
+    throw httpError(isConflict(error) ? 409 : 500, '分配已提交，但本地结果未能保存，请先核对数据源中的经办人');
+  }
+}
+
+async function applyBugAssignment(bug: RuntimeIssue, targetAssignee: string) {
   const assignmentKey = String(bug.id || bug.aid || bug.code || "");
   if (activeAssignmentBugIds.has(assignmentKey)) {
     throw new Error("当前缺陷正在分配，请稍后刷新查看结果。");
@@ -621,35 +707,31 @@ async function applyBugAssignment(bug: RuntimeIssue, body: { assigneeId?: unknow
 
   activeAssignmentBugIds.add(assignmentKey);
   try {
-    return await applyBugAssignmentUnlocked(bug, body);
+    assertAssignmentCurrent();
+    return await applyBugAssignmentUnlocked(bug, targetAssignee);
   } finally {
     activeAssignmentBugIds.delete(assignmentKey);
   }
 }
 
-async function applyBugAssignmentUnlocked(bug: RuntimeIssue, body: { assigneeId?: unknown } = {}) {
-  issueSource().validate();
+async function applyBugAssignmentUnlocked(bug: RuntimeIssue, targetAssignee: string) {
+  const provider = issueSource();
+  provider.validate();
   if (!isAssignableBugStatus(bug.status)) {
     throw new Error(`仅待处理和处理中的缺陷允许分配，当前状态为：${bug.status || "未知"}。`);
   }
 
-  const recommendation = bug.assignmentRecommendation;
-  const targetAssignee = String(body.assigneeId || recommendation?.assigneeId || "").trim();
-  if (!targetAssignee) {
-    throw new Error("缺少目标经办人 ID，请先生成分配建议。");
-  }
-
-  const result = await issueSource().assign(bug, targetAssignee);
-
-  bug.assignee = recommendation?.assigneeName || targetAssignee;
+  const recommendation = bug.assignmentRecommendation?.assigneeId === targetAssignee ? bug.assignmentRecommendation : undefined;
+  const result = await provider.assign(bug, targetAssignee);
+  bug.assignee = recommendation?.assigneeName || state.assignmentPeople.find(person => person.employeeId === targetAssignee)?.name || targetAssignee;
   bug.assigneeId = targetAssignee;
   bug.assignmentRecommendation = {
-    ...(recommendation || {}),
+    ...recommendation, assigneeId: targetAssignee, assigneeName: bug.assignee,
     status: "assigned",
     assigned: true,
     assignedAt: new Date().toISOString(),
     assignmentOperation: {
-      operationCode: issueSource().assignmentOperationCode,
+      operationCode: provider.assignmentOperationCode,
       operationName: "更新问题经办人"
     },
     assignmentResult: result
@@ -658,16 +740,16 @@ async function applyBugAssignmentUnlocked(bug: RuntimeIssue, body: { assigneeId?
   return {
     ok: true,
     assigneeId: targetAssignee,
-    operationCode: issueSource().assignmentOperationCode,
+    operationCode: provider.assignmentOperationCode,
     operationName: "更新问题经办人",
     providerResult: result
   };
 }
 
-async function applyReadyAssignments({ source = "manual-batch" }: { source?: string } = {}): Promise<BatchSummary> {
+async function applyReadyAssignments(source: 'manual-batch' | 'auto', bugs: RuntimeIssue[]): Promise<BatchSummary> {
   if (assignmentBatchPromise) return assignmentBatchPromise;
 
-  assignmentBatchPromise = runReadyAssignmentBatch({ source });
+  assignmentBatchPromise = runReadyAssignmentBatch(source, bugs);
   try {
     return await assignmentBatchPromise;
   } finally {
@@ -675,11 +757,13 @@ async function applyReadyAssignments({ source = "manual-batch" }: { source?: str
   }
 }
 
-async function runReadyAssignmentBatch({ source }: { source: string }): Promise<BatchSummary> {
-  const candidates = state.bugs.filter((bug) => isAssignmentCandidate(bug, isAssignableBugStatus));
+async function runReadyAssignmentBatch(source: 'manual-batch' | 'auto', bugs: RuntimeIssue[]): Promise<BatchSummary> {
+  const candidates = bugs.filter((bug) => isAssignmentCandidate(bug, isAssignableBugStatus));
   const results: BatchResultItem[] = [];
+  const provider = issueSource();
 
   for (const [index, bug] of candidates.entries()) {
+    if (closing) throw httpError(503, '服务正在关闭');
     const recommendation = bug.assignmentRecommendation!;
     bug.assignmentRecommendation = {
       ...recommendation,
@@ -688,7 +772,13 @@ async function runReadyAssignmentBatch({ source }: { source: string }): Promise<
     };
 
     try {
-      const result = await applyBugAssignment(bug, { assigneeId: recommendation.assigneeId });
+      if (source === 'auto' && provider.canAutoAssign && !await provider.canAutoAssign(bug)) {
+        const reason = '无法确认 Jira 缺陷仍为同一版本且未分配，已跳过自动写回，请重新同步。';
+        bug.assignmentRecommendation = { status: 'skipped', reason };
+        results.push({ bugId: bug.id, bugCode: bug.code, ok: false, error: reason });
+        continue;
+      }
+      const result = await applyBugAssignment(bug, recommendation.assigneeId!);
       results.push({
         bugId: bug.id,
         bugCode: bug.code,
@@ -697,6 +787,10 @@ async function runReadyAssignmentBatch({ source }: { source: string }): Promise<
         assigneeName: bug.assignee
       });
     } catch (error: unknown) {
+      if (isConflict(error) && results.some(result => result.ok)) {
+        throw httpError(409, '分配期间数据已更新，部分缺陷已提交，请先核对数据源中的经办人');
+      }
+      if (isConflict(error) || closing) throw error;
       const message = sanitizeError(error);
       bug.assignmentRecommendation = {
         ...(bug.assignmentRecommendation || recommendation),
@@ -731,7 +825,8 @@ async function runReadyAssignmentBatch({ source }: { source: string }): Promise<
     results
   };
 
-  await persistIssueState({ immediate: true });
+  if (success) persistAssignmentResult();
+  else if (failed) persistIssueState();
   return summary;
 }
 
@@ -774,13 +869,20 @@ async function ensureBugAttachmentsLoaded(bug: RuntimeIssue) {
     state.scheduler.lastRunStatus = 'running'; state.scheduler.lastRunMessage = '正在同步缺陷';
     try {
       const source = issueSource(), startedAt = new Date(), bugs = await source.sync({ lastSyncTime: incremental ? state.scheduler.lastSyncTime : null });
-      state.bugs = incremental ? mergeBugs(state.bugs, bugs) : bugs;
-      startAssignmentRecommendationsForBugs(state.bugs);
-      state.scheduler.lastRunMessage = `${source.label} 同步完成，获取 ${bugs.length} 条缺陷；AI 分配建议后台生成中`;
+      assertAssignmentCurrent();
+      const merged = mergeAssignmentUpdates<RuntimeIssue>(state.bugs, bugs, incremental);
+      const pending = prepareRecommendations(merged.changed);
+      if (state.bugs !== merged.bugs) {
+        state.bugs = merged.bugs;
+        persistIssueState();
+      }
+      state.scheduler.lastRunMessage = `${source.label} 同步完成，获取 ${bugs.length} 条缺陷${pending.length ? '；AI 分配建议后台生成中' : ''}`;
       state.scheduler.lastRunStatus = 'success'; state.scheduler.lastSyncTime = syncCheckpoint(source, startedAt); state.scheduler.nextRunAt = nextRunIso();
-      await persistIssueState(); return { ok: true, ...getBootstrap() };
+      if (pending.length && !closing) startAssignmentRecommendationsForBugs(pending);
+      return { ok: true, ...getBootstrap() };
     } catch (error: unknown) {
       state.scheduler.lastRunStatus = 'error'; state.scheduler.lastRunMessage = sanitizeError(error); state.scheduler.nextRunAt = nextRunIso();
+      if (isConflict(error)) throw error;
       return { ok: false, message: state.scheduler.lastRunMessage, ...getBootstrap() };
     }
   }
@@ -793,11 +895,6 @@ async function ensureBugAttachmentsLoaded(bug: RuntimeIssue) {
       if (mutationPending || hasBackgroundWork()) return;
       mutationPending = true; syncBugs({ incremental: true }).catch((error) => { state.scheduler.lastRunStatus = 'error'; state.scheduler.lastRunMessage = sanitizeError(error); }).finally(() => { mutationPending = false; });
     }, state.config.intervalMinutes * 60 * 1000);
-  }
-  function mergeBugs(current: RuntimeIssue[], updates: WorkIssue[]): RuntimeIssue[] {
-    const byId = new Map<string, RuntimeIssue>(current.map((bug) => [bug.id, bug]));
-    for (const bug of updates) byId.set(bug.id, { ...byId.get(bug.id), ...bug } as RuntimeIssue);
-    return [...byId.values()].sort((a, b) => Date.parse(b.updatedAt || '0') - Date.parse(a.updatedAt || '0'));
   }
   function sendJson(res: ServerResponse, status: number, data: unknown) { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(data)); }
   function clampNumber(value: unknown, min: number, max: number, fallback: number) { const number = Number(value); return Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : fallback; }
@@ -825,8 +922,9 @@ async function ensureBugAttachmentsLoaded(bug: RuntimeIssue) {
   const historyImages = createHistoryImages(database, tenant.id);
   const summaryConnection = modelSettings.connections.find(connection => connection.baseUrl === modelDeployment.baseUrl);
   const summaryModel = environment.CONTEXT_SUMMARY_MODEL || (summaryConnection?.models.includes(modelSettings.model) ? modelSettings.model : modelDeployment.model);
+  const summaryShutdown = new AbortController();
   const summarize = parseBooleanConfig(undefined, environment.ENABLE_CONTEXT_SUMMARY, Boolean(modelDeployment.apiKey))
-    ? createContextModelSummarizer({ apiKey: modelDeployment.apiKey, baseUrl: modelDeployment.baseUrl, model: summaryModel, timeoutMs: summaryConnection?.timeoutMs ?? modelDeployment.timeoutMs })
+    ? createContextModelSummarizer({ apiKey: modelDeployment.apiKey, baseUrl: modelDeployment.baseUrl, model: summaryModel, timeoutMs: summaryConnection?.timeoutMs ?? modelDeployment.timeoutMs, signal: summaryShutdown.signal })
     : undefined;
   const conversations = createConversations({ database, tenantId: tenant.id, history: agentHistory, delivery: sessionDelivery, execution: codexExecution, environment,
     summarize, vectorSearch,
@@ -834,15 +932,18 @@ async function ensureBugAttachmentsLoaded(bug: RuntimeIssue) {
   const deviceServices: DeviceServices = { execution: codexExecution, git: remoteGit, conversations, taskCenter };
   const groupChats = createGroupChats({ database, tenantId: tenant.id, execution: codexExecution, attachmentRoot });
   const collaborations = createCollaborations({ database, tenantId: tenant.id, execution: codexExecution });
-  let groupChatPending: Promise<void> | undefined;
-  const groupChatTimer = setInterval(() => {
-    if (mutationPending) return;
+  const chatCheck = scheduleTaskCenterCheck(async () => {
+    if (mutationPending) return 'busy';
     mutationPending = true;
-    groupChatPending = groupChats.progress().catch(error => console.error('群聊推进失败', sanitizeError(error))).finally(() => { mutationPending = false; });
-  }, 1500);
-  groupChatTimer.unref();
-  const conversationTimer = setInterval(() => { void conversations.preparePending().catch(() => {}); }, 1500);
-  conversationTimer.unref();
+    try { await groupChats.progress(); }
+    finally { mutationPending = false; }
+  }, error => console.error('群聊推进失败', sanitizeError(error)));
+  const conversationCheck = scheduleTaskCenterCheck(() => conversations.preparePending(),
+    error => console.error('待接续会话检查失败', sanitizeError(error)));
+  const unsubscribeMaintenance = database.subscribeTaskCenter(tenant.id, (_version, changes) => {
+    if (changes.executions || changes.groupChatRooms) chatCheck.wake();
+    if (changes.executions || changes.sessions || changes.handoffs || changes.tasks) conversationCheck.wake();
+  });
   return {
     deviceServices,
     workspace: () => state.config.codexWorkspaceDir,
@@ -878,13 +979,19 @@ async function ensureBugAttachmentsLoaded(bug: RuntimeIssue) {
       finally { if (mutation) mutationPending = false; }
     },
     async close() {
-      clearInterval(groupChatTimer); groupChats.close();
-      await groupChatPending;
+      closing = true;
+      configureScheduler(false);
+      assignmentJobSeq++;
+      unsubscribeMaintenance();
+      groupChats.close();
+      conversations.close();
+      summaryShutdown.abort();
+      await Promise.all([chatCheck.close(), conversationCheck.close()]);
       taskCenterStream.close();
       deviceControl.close();
       for (const done of gitWaits) done();
       await vectorSearch.close();
-      clearInterval(conversationTimer); conversations.close(); await codexExecution.close(); configureScheduler(false); assignmentJobSeq++; await persistIssueState(); closing = true;
+      await codexExecution.close();
     }
   };
 }

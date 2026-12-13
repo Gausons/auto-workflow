@@ -30,6 +30,36 @@ function fixture(t: TestContext, filename: string | undefined = undefined) {
 const handoff = (task: Task, overrides: Record<string, unknown> = {}) => ({ action: 'handoff', taskId: task.id, revision: task.revision, mode: 'continue', deviceId: 'remote', agent: 'claude', instruction: '补充回归测试', includeFiles: true, includeSources: true, ...overrides });
 const heartbeat = (sessions: unknown[] = []) => ({ action: 'heartbeat', deviceId: 'remote', name: 'Linux', agents: ['claude'], sessions });
 
+test('task snapshots match execution status by device and session, preserving aliases and private receipts', async t => {
+  const { database, center, cmd } = fixture(t);
+  const { taskId } = await cmd({ action: 'create', title: '任务', sessionId: source.id });
+  const earlier = '2026-01-01T00:00:00Z', later = '2026-01-02T00:00:00Z';
+  database.mutateTaskCenter('default', data => {
+    const local = { id: 'local-execution', nativeId: source.sessionId, source: 'agentExecution', agent: 'codex',
+      deviceId: 'local', title: '本地会话', cwd: '/repo', updatedAt: earlier };
+    data.sessions.push(local, { ...local, id: 'remote-execution', deviceId: 'remote' },
+      { ...local, source: 'conversation', id: 'managed', nativeId: null });
+    const run = { taskId: data.tasks[0].id, deviceId: 'local', contextVersion: 1, title: '执行', cwd: '/repo', prompt: '检查',
+      threadId: source.sessionId, createdAt: earlier, updatedAt: later, deviceReportDigest: 'receipt' };
+    data.executions = [{ ...run, id: 'local', status: 'completed' },
+      { ...run, id: 'older', updatedAt: earlier, status: 'interrupted' },
+      { ...run, id: 'managed', conversationId: 'managed', status: 'waiting' },
+      { ...run, id: 'remote', agent: 'codex', protocol: 'acp', deviceId: 'remote', status: 'completed',
+        output: JSON.stringify({ type: 'error', status: 400, error: { type: 'invalid_request_error', message: '模型不可用' } }) }];
+    data.tasks[0].status = 'review';
+  });
+  const view = await center.snapshot();
+  const session = (id: string) => view.sessions.find(item => item.id === id);
+  assert.equal(session('local-execution')?.historyId, source.id);
+  assert.equal(session('local-execution')?.status, 'completed');
+  assert.equal(session('remote-execution')?.historyId, undefined);
+  assert.equal(session('remote-execution')?.executionError, '模型不可用');
+  assert.equal(session('managed')?.status, 'waiting');
+  assert.equal(view.tasks.find(task => task.id === taskId)?.status, 'error');
+  assert.equal(view.executions.some(job => 'deviceReportDigest' in job), false);
+  assert.equal(database.readTaskCenter('default').executions[0].deviceReportDigest, 'receipt');
+});
+
 test('local service presence does not claim that unconfigured history providers are installed Agents', async t => {
   const { database } = fixture(t);
   const root = await mkdtemp(path.join(os.tmpdir(), 'local-history-status-'));
@@ -168,6 +198,40 @@ test('offline queue, connector receipt, explicit started session and immutable p
   assert.deepEqual(snapshot.tasks[0].sessionIds, [source.id, remote.id]);
   await assert.rejects(cmd({ action: 'ack', handoffId, status: 'cancelled' }), { statusCode: 409 });
   assert.equal((await syncDeviceOnce({ request: (method, body) => method === 'GET' ? center.snapshot() : cmd(body), history: remoteHistory, deviceId: 'remote', name: 'Linux', outputDir: dir })).received, 0);
+});
+
+test('manual continuation checks pending executions both before transfer and before attaching a new session', async t => {
+  const { database, center, cmd } = fixture(t);
+  await cmd(heartbeat([{ nativeId: 'target', agent: 'claude', title: '接续会话' }]));
+  await cmd({ action: 'create', title: '待核对', sessionId: source.id });
+  const task = (await center.snapshot()).tasks[0]!;
+  const setExecution = (status: 'unknown' | 'waiting' | 'completed', releaseStatus?: 'releasing' | 'failed' | 'released') => {
+    database.mutateTaskCenter('default', data => {
+      data.tasks[0].status = status === 'unknown' ? 'error' : status === 'waiting' ? 'waiting' : 'review';
+      data.executions = [{ id: 'previous', taskId: task.id, title: task.title, contextVersion: 1, prompt: '检查',
+        createdAt: task.createdAt, updatedAt: task.updatedAt, cwd: '/repo', deviceId: 'local', status, releaseStatus }];
+    });
+  };
+  const unresolved = [['unknown'], ['waiting'], ['completed', 'releasing'], ['completed', 'failed']] as const;
+  for (const [status, release] of unresolved) {
+    setExecution(status, release);
+    await assert.rejects(cmd(handoff(task)), { statusCode: 409 });
+  }
+  setExecution('completed', 'released');
+  const { handoffId } = await cmd(handoff(task));
+  await cmd({ action: 'ack', handoffId, status: 'received' });
+  const sessionId = (await center.snapshot()).sessions.find(session => session.deviceId === 'remote')!.id;
+  const start = { action: 'ack', handoffId, status: 'started', sessionId };
+  for (const [status, release] of unresolved) {
+    setExecution(status, release);
+    await assert.rejects(cmd(start), { statusCode: 409 });
+    const saved = database.readTaskCenter('default');
+    assert.deepEqual(saved.tasks[0].sessionIds, [source.id]);
+    assert.equal(saved.handoffs[0].status, 'received');
+  }
+  setExecution('completed', 'released');
+  await cmd(start);
+  assert.equal((await center.snapshot()).handoffs[0].status, 'started');
 });
 
 test('branches, references, running source protection, and device identity', async t => {
