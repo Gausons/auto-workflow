@@ -613,6 +613,33 @@ for (const evidence of ['text', 'tool', 'permission', 'previous-output', 'plain-
   assert.equal(connection.closed, true); runner.close();
 });
 
+test('Codex discovery recovers after a transient failure while Claude stays available', async t => {
+  let now = Date.now(), probes = 0, closed = 0;
+  t.mock.method(Date, 'now', () => now);
+  const primary = new AcpTaskRunner({ agent: 'codex', environment: {}, connectionFactory: () => ({
+    async initialize() { if (++probes === 1) throw new Error('ACP initialize 响应超时'); },
+    async newSession() { return { sessionId: 'probe' }; },
+    async catalog() { return { models: [{ id: 'model', name: 'Model' }], defaultModel: 'model' }; },
+    async closeSession() {},
+    close() { closed++; }
+  }) });
+  const codex = new AcpPreferredRunner({ primary, fallback: { async projects() { throw new Error('offline'); }, close() {} } });
+  const claude = { async projects() { return [{ id: 'acp:claude', agent: 'claude' }]; }, close() {} };
+  const runners = new AgentRunnerSet([['codex', codex], ['claude', claude]]);
+  t.after(() => runners.close());
+  const discover = async () => (await runners.projects(process.cwd())).map(item => item.id);
+  assert.deepEqual(await discover(), ['acp:claude']);
+  assert.deepEqual(await discover(), ['acp:claude']);
+  assert.equal(probes, 1);
+  now += 30_000;
+  const both = ['acp:codex', 'acp:claude'];
+  assert.deepEqual(await Promise.all([discover(), discover()]), [both, both]);
+  now += 60_000;
+  assert.deepEqual(await discover(), both);
+  assert.equal(probes, 2);
+  assert.equal(closed, 2);
+});
+
 test('ACP discovery reports missing authentication and can recover after login without cached unavailability or fallback', async () => {
   let authenticated = false, fallbackProjects = 0, closed = 0;
   class DiscoveryConnection extends EventEmitter {

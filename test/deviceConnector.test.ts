@@ -9,6 +9,52 @@ import { deviceConnectorDefaults, deviceStateDirectory, resolveDeviceStateDirect
 import { runDeviceConnector, syncDeviceOnce } from '../src/deviceConnector.js';
 import { RemoteCodexWorker } from '../src/remoteCodexWorker.js';
 
+test('an existing device can publish recovered Codex targets while its history sync is still busy', { timeout: 5000 }, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'device-targets-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const stop = new AbortController();
+  const published: string[][] = [];
+  let signalStarted!: () => void, releaseHistory!: () => void;
+  const historyStarted = new Promise<void>(resolve => { signalStarted = resolve; });
+  const historyBlocked = new Promise<void>(resolve => { releaseHistory = resolve; });
+  let discoveries = 0;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(console, 'log', () => {});
+  t.mock.method(globalThis, 'WebSocket', function () {
+    const socket = Object.assign(new EventTarget(), { close() {} });
+    queueMicrotask(() => socket.dispatchEvent(new MessageEvent('message', { data: '{"type":"ready","channel":"device-control"}' })));
+    return socket;
+  });
+  t.mock.method(RemoteCodexWorker.prototype, 'projects', async () => {
+    const agents = ++discoveries === 1 ? ['claude'] : ['claude', 'codex'];
+    return agents.map(agent => ({ agent, id: 'acp:' + agent, name: agent, cwd: root }));
+  });
+  t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
+    if (url.pathname === '/api/auth/session') return Response.json({ tenant: { id: 'team' }, user: { id: 'owner' }, permissions: ['work.execute'] });
+    if (url.pathname === '/api/task-center' && init.method === 'GET') {
+      signalStarted();
+      await historyBlocked;
+    }
+    if (init.body) {
+      const body = JSON.parse(String(init.body)) as { codexProjects?: { agent: string }[] };
+      if (body.codexProjects) published.push(body.codexProjects.map(project => project.agent));
+    }
+    return Response.json({ executions: [], sessions: [], handoffs: [], gitRequests: [] });
+  });
+  const running = runDeviceConnector({ signal: stop.signal, environment: {
+    WORKBENCH_URL: 'http://fixture.invalid', WORKBENCH_TOKEN: 'test-token', WORKBENCH_DEVICE_DIR: root,
+    ACP_ENABLED: 'false', CODEX_EXECUTABLE: path.join(root, 'missing-codex'),
+    IDE_HISTORY_CODEX_DIR: root, IDE_HISTORY_CLAUDE_DIR: root
+  } });
+  try {
+    await historyStarted;
+    assert.deepEqual(published, [['claude']]);
+    t.mock.timers.tick(30_000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(published, [['claude'], ['claude', 'codex']]);
+  } finally { stop.abort(); releaseHistory(); await running; }
+});
+
 test('large chat deliveries use authenticated HTTP without waiting for a WebSocket connection', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'device-chat-transport-'));
   t.after(() => rm(root, { force: true, recursive: true }));

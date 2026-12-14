@@ -147,6 +147,32 @@ it('heartbeats leave unrelated history details fresh while a changed session inv
   expect(client.getQueryState(['history', 'detail', 'other'])?.isInvalidated).toBe(false);
 });
 
+it.each([
+  { before: ['claude'], after: ['claude'], refresh: false },
+  { before: ['claude'], after: ['claude', 'codex'], refresh: true },
+  { before: ['claude', 'codex'], after: ['claude'], refresh: true }
+])('checks execution targets when a device heartbeat goes from $before to $after', async ({ before, after, refresh }) => {
+  function snapshot(version: number, agents: string[]): TaskCenterData {
+    const lastSeen = new Date(Date.now() - (1 - version) * 1000).toISOString();
+    return { ...data(version), devices: [
+      { id: 'local', name: '本机', transport: 'manual', agents: [], lastSeen },
+      { id: 'remote', name: '开发机', transport: 'connector', agents: ['claude', 'codex'], lastSeen,
+        codexProjects: agents.map(agent => ({ id: 'acp:' + agent, agent, cwd: '/repo' })) }
+    ] };
+  }
+  const base = snapshot(0, before);
+  const { client, notify } = setup(async since => response(taskCenterDelta(snapshot(1, after), since, { devices: ['remote'] }, false)), base);
+  const targets = ['task-center', 'targets'], groupTargets = ['group-chat-targets', 'team'], history = ['history', 'list'];
+  client.setQueryData(targets, { projects: base.devices[1].codexProjects });
+  client.setQueryData(groupTargets, { projects: base.devices[1].codexProjects });
+  client.setQueryData(history, []);
+  await notify(1);
+  await waitFor(() => expect(client.getQueryData<TaskCenterData>(key)?.syncVersion).toBe(1));
+  expect(client.getQueryState(targets)?.isInvalidated).toBe(refresh);
+  expect(client.getQueryState(groupTargets)?.isInvalidated).toBe(refresh);
+  expect(client.getQueryState(history)?.isInvalidated).toBe(false);
+});
+
 it('shares one subscription between global and page consumers and only closes after the last consumer leaves', async () => {
   const read = vi.fn().mockResolvedValue(response(taskCenterDelta(data(1, [task('done', '后台完成')]), 0, { tasks: ['done'] }, false)));
   const { setConsumers, sockets, notify } = setup(read);

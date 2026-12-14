@@ -1365,3 +1365,30 @@ test('completion notifications stay live on other pages, link to the result and 
   await expect(notices.getByText('会话本轮已完成')).toBeVisible();
   await expect(notices.getByText('后台会话完成回归')).toBeVisible();
 });
+
+test('the open new-task picker offers Codex as soon as the same device reports it', async ({ page, request }) => {
+  const { token } = await (await request.post('/api/auth/login', { data: { username: 'owner', password } })).json() as { token: string };
+  const headers = { Authorization: `Bearer ${token}` };
+  async function heartbeat(available: string[]) {
+    const codexProjects = available.map(agent => ({ id: 'acp:' + agent, agent, name: agent, protocol: 'acp', cwd: '/fixture/repo' }));
+    expect((await request.post('/api/task-center', { headers, data: {
+      action: 'heartbeat', deviceId: 'target-device', name: '测试开发机', agents: ['claude', 'codex'], codexProjects, sessions: []
+    } })).ok()).toBeTruthy();
+  }
+  await heartbeat(['claude']);
+  await page.addInitScript(value => sessionStorage.setItem('bugflow.sessionToken', value), token);
+  const snapshot = page.waitForResponse('**/api/task-center');
+  await page.goto('/tasks/new?deviceId=target-device');
+  await snapshot;
+  const target = page.getByRole('button', { name: '执行位置', exact: true });
+  await target.click();
+  const picker = page.getByRole('group', { name: '选择执行位置' });
+  await picker.getByRole('button', { name: '测试开发机', exact: true }).hover();
+  await expect(picker.getByRole('button', { name: 'Claude Code', exact: true })).toBeVisible();
+  const codex = picker.getByRole('button', { name: 'Codex', exact: true });
+  await expect(codex).toHaveCount(0);
+  await heartbeat(['claude', 'codex']);
+  await codex.hover();
+  await picker.getByRole('button', { name: 'repo', exact: true }).click();
+  await expect(target).toContainText('测试开发机 · Codex · repo');
+});

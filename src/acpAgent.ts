@@ -304,6 +304,7 @@ const activeStatuses = new Set(['launching', 'running', 'waiting']);
 const now = () => new Date().toISOString();
 const maxIdleReloadable = 8;
 const idleReloadableMs = 15 * 60_000;
+const discoveryRetryMs = 30_000;
 interface LiveSession {
   connection: ConnectionLike;
   configOptions?: acp.SessionConfigOption[];
@@ -315,6 +316,8 @@ interface LiveSession {
 export class AcpTaskRunner {
   retained = new Map<string, LiveSession>();
   private preparing = new Map<string, () => void>();
+  private discovery?: Promise<void>;
+  private retryDiscoveryAt = 0;
   agent: string; environment: Environment; onUpdate: (job: Execution) => void;
   connectionFactory?: (options: { agent: string; launch: Launch; environment: Environment }) => unknown;
   desktopOpener: (sessionId: string) => Promise<unknown>; threadNamer: (sessionId: string, name: string) => Promise<unknown>;
@@ -365,25 +368,29 @@ export class AcpTaskRunner {
     const idle = [...this.retained].filter(([, item]) => canRestore(item.connection.capabilities));
     if (idle.length > maxIdleReloadable) this.takeSession(idle[0][0])?.connection.close();
   }
+  private markUnavailable() {
+    this.available = false;
+    this.retryDiscoveryAt = Date.now() + discoveryRetryMs;
+  }
+  private async discover(cwd: string, launch: Launch) {
+    const connection = (this.connectionFactory ? this.connectionFactory({ agent: this.agent, launch, environment: this.environment }) : new AcpAgentConnection({ agent: this.agent, launch, cwd, environment: this.environment })) as ConnectionLike;
+    try {
+      await connection.initialize(5000);
+      const session = await connection.newSession(cwd);
+      this.configuration = await connection.catalog(session);
+      try { await connection.closeSession(); } catch { /* Empty discovery sessions may not have a persisted transcript. */ }
+      this.available = true;
+    } catch (error) {
+      if (authenticationRequired(error)) throw Object.assign(new Error(agentAuthenticationMessage('Authentication required', this.agent)), { code: 'AGENT_AUTH_REQUIRED' });
+      this.markUnavailable();
+    } finally { connection.close(); }
+  }
   async projects(root: string) {
     const cwd = await realpath(root);
-    if (this.available === undefined) {
+    if (!this.available && Date.now() >= this.retryDiscoveryAt) {
       const launch = resolveAcpLaunch(this.agent, this.environment);
-      if (!launch) this.available = false;
-      else {
-        const connection = (this.connectionFactory ? this.connectionFactory({ agent: this.agent, launch, environment: this.environment }) : new AcpAgentConnection({ agent: this.agent, launch, cwd, environment: this.environment })) as ConnectionLike;
-        try {
-          await connection.initialize(5000);
-          const session = await connection.newSession(cwd);
-          this.configuration = await connection.catalog(session);
-          try { await connection.closeSession(); } catch { /* Empty discovery sessions may not have a persisted transcript. */ }
-          this.available = true;
-        } catch (error) {
-          if (authenticationRequired(error)) throw Object.assign(new Error(agentAuthenticationMessage('Authentication required', this.agent)), { code: 'AGENT_AUTH_REQUIRED' });
-          this.available = false;
-        }
-        finally { connection.close(); }
-      }
+      // Only share the discovery handshake. Never retry an execution or a session restore.
+      if (launch) await (this.discovery ??= this.discover(cwd, launch).finally(() => { this.discovery = undefined; }));
     }
     if (!this.available) throw Object.assign(new Error(`${agentDisplayName(this.agent)} 未提供可用的 ACP 服务`), { code: 'ACP_UNAVAILABLE' });
     return [acpProject(cwd, this.agent, this.configuration)];
@@ -525,7 +532,7 @@ export class AcpTaskRunner {
         this.publish(job, { status: 'failed', request: null, message: error.message });
         return job;
       }
-      this.available = false;
+      this.markUnavailable();
       if (!connection.promptStarted) {
         this.jobs.delete(job.id);
         throw Object.assign(error, { code: 'ACP_UNAVAILABLE' });

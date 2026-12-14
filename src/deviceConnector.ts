@@ -2,8 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { homedir, hostname } from 'node:os';
 import { mkdir, readFile, writeFile, rename, realpath } from 'node:fs/promises';
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import timers from 'node:timers/promises';
 import { createAgentHistory } from './agentHistory/index.js';
+import { defaultHistoryAdapters } from './agentHistory/adapters.js';
 import { createSessionDelivery } from './sessionDelivery/index.js';
 import { RemoteCodexWorker } from './remoteCodexWorker.js';
 import { runDeviceControl, watchDeviceUpdates } from './deviceControlClient.js';
@@ -28,6 +29,7 @@ type Request = (method: string, body?: unknown, endpoint?: string) => Promise<un
 interface SyncOptions {
   request: Request; history: History; deviceId: string; name: string; outputDir: string;
   includeExcerpts?: boolean; codexProjects?: AgentProject[]; resumeCodex?: boolean; sessionIndex?: Record<string, string>;
+  currentAgents?: () => string[];
 }
 interface DeviceSession { nativeId: string; agent: string; agentLabel: string; title: string; cwd: string; status: string; createdAt: string; updatedAt: string; excerpt: string; archived: boolean; model: string; branch: string; remoteHistory?: RemoteHistory; historyUpload?: { digest: string; offset: number; size: number; chunk: string } }
 type ErrorLike = Error & { code?: string; status?: number };
@@ -122,9 +124,13 @@ function heartbeatProject(project: AgentProject): AgentProject {
   };
 }
 
-export async function syncDeviceOnce({ request, history, deviceId, name, outputDir, includeExcerpts = false, codexProjects, resumeCodex = false, sessionIndex }: SyncOptions) {
+function deviceAgents(providers: Array<{ id: string }>, projects: AgentProject[] = []) {
+  return [...new Set([...providers.map(provider => provider.id), ...projects.map(project => project.agent || 'codex')])];
+}
+
+export async function syncDeviceOnce({ request, history, deviceId, name, outputDir, includeExcerpts = false, codexProjects, resumeCodex = false, sessionIndex, currentAgents }: SyncOptions) {
   const catalog = await history.catalog();
-  const agents = [...new Set([...catalog.providers.map(provider => provider.id), ...(codexProjects || []).map(project => project.agent || 'codex')])];
+  const getAgents = currentAgents || (() => deviceAgents(catalog.providers, codexProjects));
   const sessions: Array<{ value: DeviceSession; key: string; fingerprint: string; historyId: string; upload?: string; historyTotal?: number; source: HistorySession; prepared?: boolean }> = [];
   const currentKeys = new Set<string>();
   // A native session can have multiple rollout files. Use the newest source
@@ -172,7 +178,7 @@ export async function syncDeviceOnce({ request, history, deviceId, name, outputD
   let firstHeartbeat = true;
   for (let i = 0; i < sessions.length || firstHeartbeat;) {
     const batch: typeof sessions = [];
-    const body = { action: 'heartbeat', deviceId, name, agents, capabilities: executionCapabilities(resumeCodex), sessions: [] as DeviceSession[], ...(firstHeartbeat && codexProjects !== undefined ? { codexProjects: codexProjects.map(heartbeatProject) } : {}) };
+    const body = { action: 'heartbeat', deviceId, name, agents: getAgents(), capabilities: executionCapabilities(resumeCodex), sessions: [] as DeviceSession[], ...(firstHeartbeat && codexProjects !== undefined ? { codexProjects: codexProjects.map(heartbeatProject) } : {}) };
     if (Buffer.byteLength(JSON.stringify(body)) > 900000) throw new Error('设备项目配置超过同步请求上限');
     do {
       const item = sessions[i + batch.length];
@@ -188,13 +194,15 @@ export async function syncDeviceOnce({ request, history, deviceId, name, outputD
       batch.push(item);
       if (item.upload) break;
     } while (batch.length < 20);
+    // Discovery may have published a new Agent while this history batch was prepared.
+    if (currentAgents) body.agents = currentAgents();
     await request('POST', body);
     for (const item of batch) {
       if (item.upload) {
         let offset = item.value.historyUpload!.chunk.length;
         while (offset < item.upload.length) {
           const historyUpload = historyChunk(item.upload, offset, item.value.historyUpload!.digest);
-          await request('POST', { action: 'heartbeat', deviceId, name, agents, capabilities: executionCapabilities(resumeCodex), sessions: [{ ...item.value, historyUpload }] });
+          await request('POST', { action: 'heartbeat', deviceId, name, agents: getAgents(), capabilities: executionCapabilities(resumeCodex), sessions: [{ ...item.value, historyUpload }] });
           offset += historyUpload.chunk.length;
         }
       }
@@ -317,7 +325,7 @@ async function runAuthenticatedConnector({ environment, once, renewable, signal,
   const delivery = createSessionDelivery({ history, environment });
   const stopping = new AbortController();
   const abort = () => stopping.abort();
-  let shuttingDown = false, heartbeatAgents = ['codex'];
+  let shuttingDown = false, heartbeatAgents = deviceAgents(defaultHistoryAdapters);
   const request: Request = async (method, body, endpoint = '/api/task-center') => {
     const binary = body instanceof Uint8Array;
     const controller = new AbortController(), abort = () => controller.abort();
@@ -333,9 +341,7 @@ async function runAuthenticatedConnector({ environment, once, renewable, signal,
         signal: controller.signal });
       if (!response.ok) throw await responseError(response, '请求失败');
       if (method === 'GET' && endpoint.includes('/transfer/objects/')) return new Uint8Array(await response.arrayBuffer());
-      const result = record(await response.json());
-      if (method === 'POST' && record(body).action === 'heartbeat') heartbeatAgents = record(body).agents as string[];
-      return result;
+      return record(await response.json());
     } finally { clearTimeout(timer); stopping.signal.removeEventListener('abort', abort); }
   };
   const outputDir = path.join(stateDir, 'inbox');
@@ -373,24 +379,30 @@ async function runAuthenticatedConnector({ environment, once, renewable, signal,
     for (const secret of [token, environment.WORKBENCH_PASSWORD]) if (secret) message = message.replaceAll(secret, '[已隐藏]');
     console.error(`同步未完成：${message}；稍后重试`);
   };
-  const heartbeat = async () => {
-    await request('POST', { action: 'heartbeat', deviceId, name: environment.WORKBENCH_DEVICE_NAME || hostname(), agents: heartbeatAgents,
-      sessions: [], capabilities: executionCapabilities(Boolean(worker)) });
+  const heartbeat = async (projects?: AgentProject[]) => {
+    const body = { action: 'heartbeat', deviceId, name: environment.WORKBENCH_DEVICE_NAME || hostname(),
+      agents: projects ? deviceAgents(defaultHistoryAdapters, projects) : heartbeatAgents,
+      sessions: [], capabilities: executionCapabilities(Boolean(worker)),
+      ...(projects && { codexProjects: projects.map(heartbeatProject) }) };
+    if (Buffer.byteLength(JSON.stringify(body)) > 900000) throw new Error('设备项目配置超过同步请求上限');
+    await request('POST', body);
+    if (projects) heartbeatAgents = body.agents;
   };
   const syncHistory = async () => {
     const result = await syncDeviceOnce({ request, history, deviceId, name: environment.WORKBENCH_DEVICE_NAME || hostname(), outputDir,
-      includeExcerpts: defaults.includeExcerpts, codexProjects: worker ? await worker.projects() : [], resumeCodex: Boolean(worker), sessionIndex });
+      includeExcerpts: defaults.includeExcerpts, codexProjects: worker ? undefined : [], resumeCodex: Boolean(worker), sessionIndex,
+      currentAgents: () => heartbeatAgents });
     const stagingIndex = sessionIndexFile + '.pending';
     await writeFile(stagingIndex, JSON.stringify(sessionIndex), { mode: 0o600 });
     await rename(stagingIndex, sessionIndexFile);
     console.log(`同步 ${result.sessions} 个会话，接收 ${result.received} 个交接包`);
   };
-  const historyLoop = async () => {
+  const syncLoop = async (sync: () => Promise<void>) => {
     do {
       if (stopping.signal.aborted) return;
-      try { await syncHistory(); } catch (error) { if (!stopping.signal.aborted) reportError(error); }
+      try { await sync(); } catch (error) { if (!stopping.signal.aborted) reportError(error); }
       if (once || stopping.signal.aborted) return;
-      await delay(30_000, undefined, { signal: stopping.signal }).catch(error => { if (!stopping.signal.aborted) throw error; });
+      await timers.setTimeout(30_000, undefined, { signal: stopping.signal }).catch(error => { if (!stopping.signal.aborted) throw error; });
     } while (!stopping.signal.aborted);
   };
   const loops: Promise<void>[] = [];
@@ -403,7 +415,7 @@ async function runAuthenticatedConnector({ environment, once, renewable, signal,
   }, retryOptions);
   const renewLoop = async () => {
     while (!stopping.signal.aborted) {
-      try { await delay(12 * 60 * 60 * 1000, undefined, { signal: stopping.signal }); }
+      try { await timers.setTimeout(12 * 60 * 60 * 1000, undefined, { signal: stopping.signal }); }
       catch (error) { if (stopping.signal.aborted) return; throw error; }
       try { await renewSession(); }
       catch (error) { if (!stopping.signal.aborted) throw error; }
@@ -419,6 +431,9 @@ async function runAuthenticatedConnector({ environment, once, renewable, signal,
     }
     if (renewable) loops.push(renewLoop());
     if (worker) {
+      // History backfills can take minutes. Publish executable targets independently
+      // and keep the lightweight presence heartbeat free of slow Agent probes.
+      loops.push(syncLoop(async () => heartbeat(await worker.projects())));
       loops.push(runDeviceControl({ signal: stopping.signal, work: () => worker.sync(false), git: readId => worker.syncGit(readId), controls: () => worker.syncControls(), heartbeat,
         onControlsWake: wake => { wakeControls = wake; },
         onError: reportError,
@@ -427,7 +442,7 @@ async function runAuthenticatedConnector({ environment, once, renewable, signal,
           onReady: () => console.log('设备 WebSocket 已连接，正在核对控制状态并补报心跳'),
           onError: () => console.warn('设备 WebSocket 暂不可用，继续每 3 秒补查控制请求，执行回报保留待重连') }) }));
     }
-    loops.push(historyLoop());
+    loops.push(syncLoop(syncHistory));
     await Promise.all(loops);
   } finally {
     stopping.abort();

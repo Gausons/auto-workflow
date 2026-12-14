@@ -38,13 +38,21 @@ function refreshDetails(client: QueryClient, delta: TaskCenterDelta, previous: T
   }
   if (delta.changedIds.devices?.length) void client.invalidateQueries({ queryKey: ['history', 'targets'] });
   const devicePatch = delta.changes.devices;
-  if (devicePatch && (devicePatch.removed.length || devicePatch.upsert.some(device => {
+  let visibilityChanged = Boolean(devicePatch?.removed.length);
+  let projectsChanged = false;
+  for (const device of devicePatch?.upsert || []) {
     const old = previous.devices.find(item => item.id === device.id);
-    return !old || Boolean(device.cardHidden) !== Boolean(old.cardHidden);
-  }))) {
+    if (!old || Boolean(device.cardHidden) !== Boolean(old.cardHidden)) {
+      visibilityChanged = true;
+      break;
+    }
+    // History providers can stay the same while a connector rediscovers an executable Agent.
+    if (!device.cardHidden && JSON.stringify(device.codexProjects || []) !== JSON.stringify(old.codexProjects || [])) projectsChanged = true;
+  }
+  if (visibilityChanged || projectsChanged) {
     void client.invalidateQueries({ queryKey: ['group-chat-targets'] });
     void client.invalidateQueries({ queryKey: ['task-center', 'targets'] });
-    if (!changedSessions.size) void client.invalidateQueries({ queryKey: ['history', 'list'] });
+    if (visibilityChanged && !changedSessions.size) void client.invalidateQueries({ queryKey: ['history', 'list'] });
   }
   if (delta.changes.executions) for (const execution of delta.changes.executions.upsert) {
     const id = execution.conversationId || execution.historySessionId;
