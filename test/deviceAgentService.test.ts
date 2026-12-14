@@ -30,24 +30,32 @@ async function fixture(t: TestContext, logoutStatus = 200) {
   const stateDir = path.join(root, 'state');
   const profile = serviceProfilePath(root, connectorId(stateDir));
   let plistFile: string;
+  let loaded = false;
   const configuration = async () => ({ plist: await readFile(plistFile, 'utf8'), profile: await readFile(profile, 'utf8') });
-  const install = (token: string, { changes, environment, failOnce, onBootout }: {
+  const install = (token: string, { changes, environment, failOnce, onBootout, stillUnloading, bootstrapError }: {
     changes?: Partial<typeof identity>; environment?: NodeJS.ProcessEnv; failOnce?: 'print' | 'bootout' | 'bootstrap'; onBootout?: () => Promise<void>;
+    stillUnloading?: () => Promise<boolean>; bootstrapError?: Error;
   } = {}) =>
     installDeviceService({
       root, entry: path.join(root, token === oldToken ? 'old.mjs' : 'new.mjs'),
       authorization: { ...identity, ...changes, token }, environment: { WORKBENCH_DEVICE_DIR: stateDir, ...environment },
       async control([action, , plist]) {
         calls.push(action);
+        if (action === 'print' && !loaded && !await stillUnloading?.()) {
+          throw Object.assign(new Error('not loaded'), { code: 113 });
+        }
         if (action === 'bootout') await onBootout?.();
         if (action === 'bootstrap') {
           plistFile = plist;
           registrations.push(await configuration());
+          if (bootstrapError) throw bootstrapError;
         }
         if (action === failOnce) {
           failOnce = undefined;
           throw new Error('fixture launchctl error');
         }
+        if (action === 'bootout') loaded = false;
+        if (action === 'bootstrap') loaded = true;
       }
     });
   return { root, stateDir, identity, install, calls, registrations, logouts, configuration };
@@ -134,9 +142,62 @@ test('a second deployment cannot interrupt a replacement while the old worker is
     await assert.rejects(install(concurrent), /常驻配置正在修改/);
     assert.equal(JSON.parse((await configuration()).profile).token, oldToken);
   } });
-  assert.deepEqual(calls, ['bootstrap', 'print', 'bootout', 'bootstrap']);
+  assert.deepEqual(calls, ['bootstrap', 'print', 'bootout', 'print', 'bootstrap']);
   assert.deepEqual(logouts, [concurrent, oldToken]);
   assert.equal(JSON.parse((await configuration()).profile).token, newToken);
+});
+
+test('service replacement waits for launchd to remove the old job even when the control port is free', async t => {
+  const { install, calls, registrations, logouts, configuration } = await fixture(t);
+  await install(oldToken);
+  let checks = 0;
+  await install(newToken, { async stillUnloading() {
+    assert.deepEqual(await configuration(), registrations[0]);
+    assert.deepEqual(logouts, []);
+    return ++checks < 3;
+  } });
+  assert.deepEqual(calls, ['bootstrap', 'print', 'bootout', 'print', 'print', 'print', 'bootstrap']);
+  assert.equal(registrations.length, 2);
+  assert.equal(JSON.parse((await configuration()).profile).token, newToken);
+  assert.deepEqual(logouts, [oldToken]);
+});
+
+test('an unknown launchd status after bootout leaves the original files in place and does not start a worker', async t => {
+  const { install, calls, registrations, logouts, configuration } = await fixture(t);
+  await install(oldToken);
+  await assert.rejects(install(newToken, { async stillUnloading() {
+    throw Object.assign(new Error('access denied'), { code: 1 });
+  } }), /无法检查/);
+  assert.deepEqual(calls, ['bootstrap', 'print', 'bootout', 'print']);
+  assert.deepEqual(await configuration(), registrations[0]);
+  assert.deepEqual(logouts, [newToken]);
+});
+
+test('a stuck launchd job times out without overwriting the profile or bootstrapping another job', async t => {
+  const { install, calls, registrations, logouts, configuration } = await fixture(t);
+  await install(oldToken);
+  await assert.rejects(install(newToken, { async stillUnloading() {
+    const now = Date.now();
+    t.mock.method(Date, 'now', () => now + 91_000);
+    return true;
+  } }), /卸载超时/);
+  assert.deepEqual(calls, ['bootstrap', 'print', 'bootout', 'print']);
+  assert.deepEqual(await configuration(), registrations[0]);
+  assert.deepEqual(logouts, [newToken]);
+});
+
+test('failure to restart the restored service reports the launchctl code without exposing credentials', async t => {
+  const { install, calls, registrations, logouts, configuration } = await fixture(t);
+  await install(oldToken);
+  const bootstrapError = Object.assign(new Error(newToken), { code: 5 });
+  await assert.rejects(install(newToken, { bootstrapError }), (error: Error) => {
+    assert.match(error.message, /已恢复原配置文件.*重新加载.*bootstrap.*5.*--status/);
+    assert.ok(!error.message.includes(newToken));
+    return true;
+  });
+  assert.deepEqual(calls, ['bootstrap', 'print', 'bootout', 'print', 'bootstrap', 'bootstrap']);
+  assert.deepEqual(await configuration(), registrations[0]);
+  assert.deepEqual(logouts, [newToken]);
 });
 
 for (const failure of ['print', 'bootout', 'bootstrap'] as const) {
@@ -147,7 +208,7 @@ for (const failure of ['print', 'bootout', 'bootstrap'] as const) {
     assert.deepEqual(calls, {
       print: ['bootstrap', 'print'],
       bootout: ['bootstrap', 'print', 'bootout'],
-      bootstrap: ['bootstrap', 'print', 'bootout', 'bootstrap', 'bootstrap']
+      bootstrap: ['bootstrap', 'print', 'bootout', 'print', 'bootstrap', 'bootstrap']
     }[failure]);
     if (failure === 'bootstrap') assert.match(registrations[1].plist, /new\.mjs/);
     assert.deepEqual(registrations.at(-1), registrations[0]);

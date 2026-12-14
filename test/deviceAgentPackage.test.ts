@@ -318,13 +318,21 @@ test('packed device agent installs and runs outside the repository without TypeS
     const entry = path.join(install, 'node_modules/agent-workbench-connector/dist/agent.mjs');
     const id = connectorId(await realpath(stateDir));
     const calls: string[][] = [];
+    let serviceLoaded = false;
     let onBootout: (() => void) | undefined;
     const control = async (args: string[]) => {
       calls.push(args);
-      if (args[0] === 'bootout') onBootout?.();
+      if (args[0] === 'print' && !serviceLoaded) throw Object.assign(new Error('not loaded'), { code: 113 });
+      if (args[0] === 'bootout') {
+        assert.equal(serviceLoaded, true);
+        serviceLoaded = false;
+        onBootout?.();
+      }
       if (args[0] === 'bootstrap') {
+        assert.equal(serviceLoaded, false);
         await assert.rejects(stopDeviceService(directory, id, control), /常驻配置正在修改/);
         assert.ok(!(await listConnectors(directory)).some(item => item.id === id && item.status !== 'stopped'));
+        serviceLoaded = true;
       }
     };
     const authorization = await renewableDeployment(deployment());
@@ -393,18 +401,18 @@ test('packed device agent installs and runs outside the repository without TypeS
     assert.match(revoked.stderr, /重新生成.*常驻/);
     assert.doesNotMatch(revoked.stderr, /请先运行/);
     assert.equal(exchanges, before + 3, 'restarting the service does not exchange a new deployment token');
+    serviceLoaded = false;
     const offline = await installDeviceService({
-      root: directory, entry, authorization: await renewableDeployment(deployment()), environment: backgroundEnv,
-      async control(args) {
-        await control(args);
-        if (args[0] === 'print') throw Object.assign(new Error('not loaded'), { code: 113 });
-      }
+      root: directory, entry, authorization: await renewableDeployment(deployment()), environment: backgroundEnv, control
     });
     assert.equal(offline.id, id);
     assert.deepEqual(revokedTokens, serviceTokens.slice(0, 2));
     const stopped = await stopDeviceService(directory, service.id, control);
     assert.deepEqual(stopped, { revoked: true });
-    assert.deepEqual(calls.map(args => args[0]), ['bootstrap', 'print', 'bootout', 'bootstrap', 'print', 'bootstrap', 'print', 'bootout']);
+    assert.deepEqual(calls.map(args => args[0]), [
+      'bootstrap', 'print', 'bootout', 'print', 'bootstrap',
+      'print', 'bootstrap', 'print', 'bootout', 'print'
+    ]);
     await assert.rejects(stat(profile), { code: 'ENOENT' });
     await assert.rejects(stat(plistFile), { code: 'ENOENT' });
     assert.deepEqual(revokedTokens, serviceTokens);

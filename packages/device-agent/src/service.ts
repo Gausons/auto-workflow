@@ -16,7 +16,7 @@ import { bindDeviceConnection, verifyDeviceConnection } from '../../../src/devic
 import { runManagedConnector } from './background.js';
 import { connectorDirectory, connectorId, connectorPort, listConnectors, serviceProfilePath, stopConnectorInstructions } from './control.js';
 
-type Launchctl = (args: string[]) => Promise<void>;
+type Launchctl = (args: string[], timeout?: number) => Promise<void>;
 type Authorization = { origin: string; token: string; tenantId: string; userId: string };
 interface ServiceProfile {
   origin: string;
@@ -25,8 +25,8 @@ interface ServiceProfile {
   environment: NodeJS.ProcessEnv;
 }
 
-const launchctl: Launchctl = async args => {
-  await promisify(execFile)('/bin/launchctl', args, { timeout: 120_000 });
+const launchctl: Launchctl = async (args, timeout = 120_000) => {
+  await promisify(execFile)('/bin/launchctl', args, { timeout });
 };
 const label = (id: string) => `top.autoworkflow.connector.${id}`;
 const domain = () => `gui/${process.getuid?.()}`;
@@ -57,8 +57,7 @@ async function withServiceMutation<T>(id: string, action: () => Promise<T>) {
 
 // bootout can return before the worker finishes writing its execution journal.
 // An unresponsive control socket alone is not proof that the worker has exited.
-async function waitForWorkerExit(id: string) {
-  const deadline = Date.now() + 90_000;
+async function waitForWorkerExit(id: string, deadline: number) {
   for (;;) {
     try {
       const release = await acquireLease(connectorPort(id));
@@ -179,16 +178,39 @@ async function writeServiceFile(filename: string, contents: string, replace: boo
   }
 }
 
-async function unloadService(id: string, control: Launchctl) {
-  const target = `${domain()}/${label(id)}`;
-  try { await control(['print', target]); }
+async function serviceLoaded(target: string, control: Launchctl, timeout?: number) {
+  try { await control(['print', target], timeout); return true; }
   catch (error) {
     if (errorCode(error) === 113) return false;
-    throw new Error('无法检查 macOS 常驻连接器状态，请登录桌面后重试');
+    throw new Error('无法检查 macOS 常驻连接器状态，请登录桌面后用 --status 核对状态', { cause: error });
   }
-  try { await control(['bootout', target]); }
-  catch { throw new Error('macOS 无法停止常驻连接器，请稍后重试'); }
-  return true;
+}
+
+async function unloadService(id: string, control: Launchctl, operation: 'replace' | 'remove') {
+  const target = `${domain()}/${label(id)}`;
+  const loaded = await serviceLoaded(target, control);
+  if (loaded) {
+    try { await control(['bootout', target]); }
+    catch { throw new Error('macOS 无法停止常驻连接器，请稍后重试'); }
+  }
+  // launchd can keep a SIGTERMed job registered after its control port closes.
+  // Bootstrapping the same label then fails for both the replacement and rollback.
+  const deadline = Date.now() + 90_000;
+  if (loaded) {
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('macOS 常驻连接器卸载超时，已保留原配置文件，请用 --status 核对状态后重试');
+      if (!await serviceLoaded(target, control, remaining)) break;
+      await delay(100);
+    }
+  }
+  if (operation === 'replace') await waitForWorkerExit(id, deadline);
+  return loaded;
+}
+
+function bootstrapFailure(error: unknown) {
+  const code = errorCode(error);
+  return typeof code === 'number' ? `（launchctl bootstrap 退出码 ${code}）` : '';
 }
 
 async function registerService(root: string, id: string, entry: string, profile: ServiceProfile, previous: ServiceProfile | undefined, control: Launchctl) {
@@ -200,8 +222,7 @@ async function registerService(root: string, id: string, entry: string, profile:
   if (files.some(file => Buffer.byteLength(file.contents) > maxServiceFileBytes)) {
     throw new Error('常驻配置过大，请检查 PATH 和设备环境变量后重新接入');
   }
-  const wasLoaded = previous && await unloadService(id, control);
-  if (previous) await waitForWorkerExit(id);
+  const wasLoaded = previous && await unloadService(id, control, 'replace');
   const written: typeof files = [];
   try {
     for (const file of files) {
@@ -209,19 +230,22 @@ async function registerService(root: string, id: string, entry: string, profile:
       written.push(file);
     }
     try { await control(['bootstrap', domain(), plist]); }
-    catch { throw new Error('macOS 无法加载常驻连接器，请检查登录会话和系统登录项设置'); }
+    catch (error) { throw new Error(`macOS 无法加载常驻连接器${bootstrapFailure(error)}，请检查登录会话和系统登录项设置`, { cause: error }); }
   } catch (error) {
     try {
       for (const { filename, original } of written) {
         if (original === undefined) await rm(filename, { force: true });
         else await writeServiceFile(filename, original, true);
       }
-      if (wasLoaded) await control(['bootstrap', domain(), plist]);
     } catch (recoveryError) {
-      throw new Error('常驻接入失败，未能恢复原配置，请用 --status 核对状态后重新接入', { cause: recoveryError });
+      throw new Error('常驻接入失败，未能恢复原配置文件，请用 --status 核对状态后重新接入', { cause: recoveryError });
     }
-    if (wasLoaded) throw new Error('macOS 无法加载新的常驻连接器，已重新加载原配置，请用 --status 核对状态', { cause: error });
-    throw error;
+    if (!wasLoaded) throw error;
+    try { await control(['bootstrap', domain(), plist]); }
+    catch (recoveryError) {
+      throw new Error(`常驻接入失败，已恢复原配置文件，但无法重新加载原服务${bootstrapFailure(recoveryError)}，请用 --status 核对状态后重新接入`, { cause: recoveryError });
+    }
+    throw new Error('macOS 无法加载新的常驻连接器，已重新加载原配置，请用 --status 核对状态', { cause: error });
   }
 }
 
@@ -297,7 +321,7 @@ export async function stopDeviceService(root: string, id: string, control: Launc
     if (!(await exists())) return;
     // A damaged local credential still needs to be removable.
     const profile = await readProfile(root, id).catch(() => undefined);
-    await unloadService(id, control);
+    await unloadService(id, control, 'remove');
     await rm(plistPath(root, id), { force: true });
     await rm(filename, { force: true });
     return { revoked: profile ? await revokeAuthorization(profile) : false };
