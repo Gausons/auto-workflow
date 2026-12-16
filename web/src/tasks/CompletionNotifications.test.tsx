@@ -54,14 +54,24 @@ it('reports managed and original-session turns once, including a later turn in t
   }
 });
 
-it('does not double notify generated task sessions, but reports external session transitions', () => {
+it('does not double notify generated task sessions', () => {
   const observe = createCompletionTracker();
   observe(data({ tasks: [task()], sessions: [session('running', { source: 'agentExecution' })], executions: [job()] }));
   expect(observe(data({ tasks: [task('review')], sessions: [session('completed', { source: 'agentExecution' })], executions: [job('completed')] }))).toHaveLength(1);
-  const external = createCompletionTracker();
-  external(data({ sessions: [session()] }));
-  expect(external(data({ sessions: [session('completed')] }))[0]?.sessionId).toBe('session');
-  expect(external(data({ sessions: [session('completed')] }))).toEqual([]);
+});
+
+it.each(['local', 'remote'])('ignores %s history updates without a workbench execution for this turn', deviceId => {
+  const observe = createCompletionTracker();
+  const snapshot = (status: string) => data({
+    tasks: [task('review')],
+    executions: [job('completed', { deviceId, historySessionId: 'session' })],
+    sessions: [
+      session(status, { deviceId, id: 'unlinked' }),
+      session(status, { deviceId, updatedAt: '2020-01-01T11:00:00Z' })
+    ]
+  });
+  observe(snapshot('running'));
+  expect(observe(snapshot('completed'))).toEqual([]);
 });
 
 it('ignores newly imported historical completions and catches a fast execution between updates', () => {
@@ -103,11 +113,11 @@ it('does not miss transitions batched into one React render and does not redispl
   expect(screen.queryByRole('status')).toBeNull();
 });
 
-it.each(['conversationId', 'historySessionId', 'external'] as const)('skips the viewed session completion (%s), does not replay it on leaving, and reports the next turn elsewhere', async source => {
+it.each(['conversationId', 'historySessionId'] as const)('skips the viewed session completion (%s), does not replay it on leaving, and reports the next turn elsewhere', async source => {
   const client = new QueryClient();
   const snapshot = (status: 'running' | 'completed', id = 'job') => data({
     sessions: [session(status, { updatedAt: id === 'job' ? time : '2020-01-01T11:00:00Z' })],
-    executions: source === 'external' ? [] : [job(status, { id, [source]: 'session' })]
+    executions: [job(status, { id, [source]: 'session' })]
   });
   client.setQueryData(key, snapshot('running'));
   const view = (activeSessionId?: string) => <QueryClientProvider client={client}><CompletionNotifications activeSessionId={activeSessionId} onOpen={() => {}} /></QueryClientProvider>;
@@ -124,13 +134,16 @@ it.each(['conversationId', 'historySessionId', 'external'] as const)('skips the 
 
 it('keeps observing when switching sessions and still reports completions of other sessions and tasks', async () => {
   const client = new QueryClient();
-  client.setQueryData(key, data({ tasks: [task()], sessions: [session()] }));
+  const snapshot = (status: 'running' | 'completed', currentTask: Task) => data({
+    tasks: [currentTask], sessions: [session(status)], executions: [job(status, { historySessionId: 'session' })]
+  });
+  client.setQueryData(key, snapshot('running', task()));
   const view = (activeSessionId: string) => <QueryClientProvider client={client}><CompletionNotifications activeSessionId={activeSessionId} onOpen={() => {}} /></QueryClientProvider>;
   const mounted = render(view('session'));
   mounted.rerender(view('other-session'));
-  await act(async () => client.setQueryData(key, data({ tasks: [task()], sessions: [session('completed')] })));
+  await act(async () => client.setQueryData(key, snapshot('completed', task('review'))));
   expect(await screen.findByText('会话本轮已完成')).toBeTruthy();
-  await act(async () => client.setQueryData(key, data({ tasks: [task('completed')], sessions: [session('completed')] })));
+  await act(async () => client.setQueryData(key, snapshot('completed', task('completed'))));
   expect(await screen.findByText('任务已完成')).toBeTruthy();
 });
 
@@ -167,8 +180,11 @@ it('retains notices through a transient refresh failure, recovers updates, and h
   expect(await screen.findByText('任务已完成')).toBeTruthy();
   await act(async () => { await client.refetchQueries({ queryKey: key }); });
   expect(screen.getByText('任务已完成')).toBeTruthy();
-  await act(async () => client.setQueryData(key, data({ tasks: [task('completed')], sessions: [session()] })));
-  await act(async () => client.setQueryData(key, data({ tasks: [task('completed')], sessions: [session('completed')] })));
+  const snapshot = (status: 'running' | 'completed') => data({
+    tasks: [task('completed')], sessions: [session(status)], executions: [job(status, { taskId: 'other', conversationId: 'session' })]
+  });
+  await act(async () => client.setQueryData(key, snapshot('running')));
+  await act(async () => client.setQueryData(key, snapshot('completed')));
   expect(await screen.findByText('会话本轮已完成')).toBeTruthy();
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({ message: 'denied' }, { status: 403 })));
   await act(async () => { await client.refetchQueries({ queryKey: key }); });

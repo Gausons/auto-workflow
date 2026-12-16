@@ -1329,13 +1329,42 @@ test('completion notifications stay live on other pages, link to the result and 
   await expect(page.getByRole('heading', { name: '任务中心', exact: true })).toBeVisible();
   await expect(notices.getByRole('status')).toHaveCount(0);
 
-  const deviceId = 'completion-notice-device';
-  const heartbeat = (status: string) => ({ action: 'heartbeat', deviceId, name: '通知设备', agents: ['codex'], sessions: [{ nativeId: 'completion-notice-session', agent: 'codex', title: '后台会话完成回归', status, updatedAt: new Date().toISOString() }] });
-  const changed = page.waitForResponse(response => new URL(response.url()).pathname === '/api/task-center/changes');
-  expect((await request.post('/api/task-center', { headers, data: heartbeat('running') })).ok()).toBeTruthy();
-  await changed;
+  // Device-only turns update the list without raising a notice, even outside the session.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.getByRole('link', { name: 'Agent 历史会话' }).click();
+  const nativeId = crypto.randomUUID();
+  const card = page.locator('.history-card').filter({ hasText: '后台会话完成回归' });
+  const updateSession = async (status: 'running' | 'completed') => {
+    await expect(await request.post('/api/task-center', { headers, data: {
+      action: 'heartbeat', deviceId: 'completion-notice-device', name: '通知设备', agents: ['codex'], capabilities: { resumeCodex: true },
+      codexProjects: [{ id: 'project', name: 'Codex', agent: 'codex', cwd: '/fixture/repo' }],
+      sessions: [{ nativeId, agent: 'codex', cwd: '/fixture/repo', title: '后台会话完成回归', status, updatedAt: new Date().toISOString() }]
+    } })).toBeOK();
+    await expect(card).toContainText(status === 'running' ? '正在回复' : '本轮结束');
+  };
+  await updateSession('running');
+  await updateSession('completed');
+  await expect(notices.getByRole('status')).toHaveCount(0);
+
+  // Send in the browser and simulate the remote connector completing the same session.
+  await card.click();
+  const sendTurn = async (message: string) => {
+    await page.getByRole('textbox', { name: '发送消息' }).fill(message);
+    const sent = page.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith('/continue'));
+    await page.getByRole('button', { name: '发送消息', exact: true }).click();
+    const response = await sent;
+    expect(response.status()).toBe(202);
+    const { executionId } = await response.json() as { executionId: string };
+    const action = '/api/task-center/execution-action';
+    await expect(await request.post(action, { headers, data: { action: 'claim', executionId } })).toBeOK();
+    return async () => {
+      const report = { status: 'completed', threadId: nativeId, output: message + '已完成' };
+      await expect(await request.post(action, { headers, data: { action: 'report', executionId, report } })).toBeOK();
+    };
+  };
+  const finishBackground = await sendTurn('后台续聊');
   await page.getByRole('link', { name: '设置', exact: true }).click();
-  expect((await request.post('/api/task-center', { headers, data: heartbeat('completed') })).ok()).toBeTruthy();
+  await finishBackground();
   await expect(notices.getByText('会话本轮已完成')).toBeVisible();
   await expect(notices.getByText('后台会话完成回归')).toBeVisible();
   await notices.getByRole('button', { name: '查看会话' }).click();
@@ -1343,25 +1372,18 @@ test('completion notifications stay live on other pages, link to the result and 
   await expect(page.getByRole('heading', { name: '后台会话完成回归', exact: true })).toBeVisible();
   await expect(notices.getByRole('status')).toHaveCount(0);
 
-  const updateSession = async (status: string) => {
-    const changed = page.waitForResponse(response => new URL(response.url()).pathname === '/api/task-center/changes');
-    expect((await request.post('/api/task-center', { headers, data: heartbeat(status) })).ok()).toBeTruthy();
-    await changed;
-    await expect(page.locator('.history-card').filter({ hasText: '后台会话完成回归' })).toContainText(status === 'running' ? '正在回复' : '本轮结束');
-  };
   // Finishing in the open session is already visible, and must not replay on navigation.
-  await updateSession('running');
-  await updateSession('completed');
+  const finishViewed = await sendTurn('当前页续聊');
+  await finishViewed();
+  await expect(page.getByText('当前页续聊已完成', { exact: true })).toBeVisible();
   await expect(notices.getByRole('status')).toHaveCount(0);
+  const finishLater = await sendTurn('再次后台续聊');
   await page.getByRole('link', { name: '设置', exact: true }).click();
   await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeVisible();
   await expect(notices.getByRole('status')).toHaveCount(0);
 
   // A later completion after leaving the session still notifies normally.
-  const running = page.waitForResponse(response => new URL(response.url()).pathname === '/api/task-center/changes');
-  expect((await request.post('/api/task-center', { headers, data: heartbeat('running') })).ok()).toBeTruthy();
-  await running;
-  expect((await request.post('/api/task-center', { headers, data: heartbeat('completed') })).ok()).toBeTruthy();
+  await finishLater();
   await expect(notices.getByText('会话本轮已完成')).toBeVisible();
   await expect(notices.getByText('后台会话完成回归')).toBeVisible();
 });
