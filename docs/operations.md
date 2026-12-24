@@ -256,6 +256,31 @@ du -sh /opt/auto-workflow/backups
 
 已有部署需要[更新服务器上的发布脚本](#配置-github-与受限-ssh)才能启用容量检查。估算使用压缩前的磁盘占用，实际转储大小和备份期间其他进程的写入量可能不同。脚本不会自动清理历史备份。
 
+### 定时清理发布备份与回滚容器
+
+[清理脚本](../scripts/deploy/retention.py)由独立的 systemd 定时器每 15 分钟运行一次。按发布目录名中的 UTC 时间保留最近 5 份完整发布备份和最近 3 个已停止的回滚容器。回滚容器对应的备份也受保护，因此特殊情况下会多留几份。仅清理被移除容器对应、无其他容器引用且只有原发布镜像引用的镜像。不会清理运行中的容器、卷、数据库、WAL、专项迁移备份和含额外文件的目录。
+
+有待清理项时，脚本检查线上镜像、数据库容器及本机 `/api/health`，用 `tar -tzf` 和 `pg_restore -f /dev/null` 读取保留的 5 份归档。该检查不执行恢复 SQL。检查结果按文件元数据缓存在 `/opt/auto-workflow/.retention-verified.json`，首次校验可能需要几分钟。校验期间释放发布锁，删除前重新加锁并核对清单。发布占锁或清单变化时跳过本轮，校验失败时停止并记录错误。备份与生产库共用磁盘时，仍需监控磁盘增长、保留异地备份并定期演练恢复。
+
+在部署主机上以 root 从仓库根目录执行。需要 Python 3.6+、Docker、curl、tar 和 systemd，发布脚本应使用相同的 `/run/lock/auto-workflow-deploy.lock`。先预演并核对清单。
+
+```bash
+install -m 0700 scripts/deploy/retention.py /usr/local/sbin/auto-workflow-retention.py
+/usr/bin/python3 -I /usr/local/sbin/auto-workflow-retention.py
+```
+
+确认保留策略后安装并启用，服务文件中的 `--apply` 会执行真实删除。
+
+```bash
+install -m 0644 scripts/deploy/auto-workflow-retention.{service,timer} /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now auto-workflow-retention.timer
+systemctl list-timers --all auto-workflow-retention.timer
+journalctl -u auto-workflow-retention.service -n 30
+```
+
+暂停后续调度用 `systemctl disable --now auto-workflow-retention.timer`。已经开始的清理会继续执行。任务仅轮换已有备份，不创建新备份。空间不足时仍会按发布脚本的容量检查阻止发布，不会突破保留数量。
+
 ## 连接器 npm 发布
 
 [连接器](../packages/device-agent/README.md)通过独立的 `publish_agent` 任务发布到 npm 的 `latest`。所用标签必须为 `agent-vX.Y.Z`，对应提交已合入 `main`，且标签、[包清单](../packages/device-agent/package.json)和打包产物中的版本一致。普通 `main` 提交不会发布连接器，连接器标签不会部署网站。
