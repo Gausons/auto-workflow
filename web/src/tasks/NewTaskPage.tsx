@@ -7,7 +7,7 @@ import { SpeechInput } from '../components/SpeechInput.js';
 import { attachmentError, encodeFile } from '../components/fileAttachments.js';
 import { PageHeading } from '../components/PageHeading.js';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type ClipboardEvent, type FormEvent } from 'react';
 import { ApiError, apiRequest, hasSessionToken } from '../api/client.js';
 import { useBrowserPreference } from '../api/browserPreference.js';
 import { defaultNewTaskPreference, parseNewTaskPreference } from './newTaskPreference.js';
@@ -24,6 +24,21 @@ const errorMessage = (error: unknown) => error instanceof Error ? error.message 
 const route = () => location.pathname === '/tasks/new' || location.hash === '#new-task';
 let requestedSourceId: string | null = null;
 export function rememberSourceSession(id: string) { requestedSourceId = id; }
+
+function isImage(file: File) {
+  return file.type.startsWith('image/') || (!file.type && /\.(png|jpe?g|gif|webp|avif|bmp|heic|tiff?)$/i.test(file.name));
+}
+
+function AttachmentPreview({ file }: { file: File }) {
+  const [url, setUrl] = useState('');
+  useEffect(() => {
+    if (!URL.createObjectURL) return;
+    const preview = URL.createObjectURL(file);
+    setUrl(preview);
+    return () => URL.revokeObjectURL(preview);
+  }, [file]);
+  return url ? <img className={addStyles.thumbnail} src={url} alt={`预览 ${file.name}`} onError={() => setUrl('')} /> : null;
+}
 
 export function NewTaskPage() {
   const [active, setActive] = useState(route);
@@ -141,6 +156,22 @@ export function NewTaskPage() {
   if (!active) return null;
   const blocked = create.isPending || busy;
   const attachmentHint = !project ? '请先选择执行位置' : project.deviceId !== 'local' && !project.taskAttachments ? '请升级并重启该设备连接器以支持附件' : '';
+  function appendFiles(incoming: File[]) {
+    if (blocked || !canEdit || !incoming.length) return;
+    const next = [...files, ...incoming];
+    const problem = attachmentHint || attachmentError(next);
+    setError(problem);
+    if (!problem) setFiles(next);
+  }
+  function pasteImages(event: ClipboardEvent<HTMLTextAreaElement>) {
+    const { files, items } = event.clipboardData;
+    const pasted = files?.length ? Array.from(files) : Array.from(items || [])
+      .filter(item => item.kind === 'file').map(item => item.getAsFile()).filter(file => file !== null);
+    const images = pasted.filter(isImage);
+    if (!images.length) return;
+    event.preventDefault();
+    appendFiles(images);
+  }
   return <>
     <PageHeading title="新建任务"><a className="button secondary" href="#tasks">返回任务中心</a></PageHeading>
     {!canEdit && !identity.isPending ? <p role="alert">当前账号没有创建任务权限。</p> : null}
@@ -157,18 +188,19 @@ export function NewTaskPage() {
       {project?.online === false && <p className="tc-create-hint" role="status">所选设备离线，任务提交后将等待连接器上线。<a href="/devices">查看设备</a></p>}
       <div className="tc-composer conversation-composer">
         {sourceSessionId && <p className="tc-meta">将关联会话：{snapshot.data?.sessions.find(item => item.id === sourceSessionId)?.title || sourceSessionId}</p>}
-        <textarea ref={messageInput} aria-label="任务描述" value={content} onChange={event => setContent(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} placeholder="描述任务、期望结果，或需要解决的问题…" rows={4} maxLength={64000} required disabled={blocked || !canEdit} />
+        <textarea ref={messageInput} aria-label="任务描述" value={content} onPaste={pasteImages} onChange={event => setContent(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} placeholder={attachmentHint ? "描述任务、期望结果，或需要解决的问题…" : "描述任务、期望结果，也可以直接粘贴图片…"} rows={4} maxLength={64000} required disabled={blocked || !canEdit} />
         <div className={addStyles.modes}>
           {goalEnabled && <span className={addStyles.chip}>◎ 目标<button type="button" aria-label="关闭目标" disabled={blocked || !canEdit} onClick={() => setGoalEnabled(false)}>×</button></span>}
           {planMode && <span className={addStyles.chip}>☷ 计划模式<button type="button" aria-label="关闭计划模式" disabled={blocked || !canEdit} onClick={() => setPlanMode(false)}>×</button></span>}
         </div>
         {goalEnabled && <label className={addStyles.goal}>目标<textarea ref={goalInput} aria-label="任务目标" placeholder="希望达成什么结果？可填写完成条件…" value={goal} onChange={event => setGoal(event.target.value)} maxLength={8000} rows={2} required disabled={blocked || !canEdit} /></label>}
-        <div className="tc-attachment-list">{files.map((file, index) => <span className="tc-attachment" key={`${file.name}:${index}`} title={file.name}><span>{file.name}</span><small>{Math.max(1, Math.round(file.size / 1024))} KB</small><button type="button" aria-label={`移除 ${file.name}`} disabled={blocked || !canEdit} onClick={() => setFiles(current => current.filter((_, at) => at !== index))}>×</button></span>)}</div>
+        <div className={`tc-attachment-list ${addStyles.attachments}`}>{files.map((file, index) => <span className="tc-attachment" key={`${file.name}:${index}`} title={file.name}>
+          {isImage(file) && <AttachmentPreview file={file} />}
+          <span>{file.name}</span><small>{Math.max(1, Math.round(file.size / 1024))} KB</small>
+          <button type="button" aria-label={`移除 ${file.name}`} disabled={blocked || !canEdit} onClick={() => setFiles(current => current.filter((_, at) => at !== index))}>×</button>
+        </span>)}</div>
         <input ref={fileInput} type="file" aria-label="任务附件" multiple hidden disabled={blocked || !canEdit || Boolean(attachmentHint)} onChange={event => {
-          const next = [...files, ...Array.from(event.target.files || [])];
-          const error = attachmentError(next);
-          setError(error);
-          if (!error) setFiles(next);
+          appendFiles(Array.from(event.target.files || []));
           event.target.value = '';
         }} />
         <footer><div className="tc-create-tools"><ComposerAddMenu disabled={blocked || !canEdit} attachmentHint={attachmentHint} goalEnabled={goalEnabled} planMode={planMode} onAttach={() => fileInput.current?.click()} onGoal={() => { setGoalEnabled(value => !value); if (!goalEnabled) setTimeout(() => goalInput.current?.focus(), 0); }} onPlan={() => setPlanMode(value => !value)} /><span className="tc-create-shortcut">⌘ / Ctrl + Enter 发送</span></div><div className={`tc-create-send ${speechStyles.toolbar}`}>

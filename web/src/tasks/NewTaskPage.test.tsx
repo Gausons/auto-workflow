@@ -36,7 +36,55 @@ function setup(permissions = ['work.execute'], failExecute = false, remote = fal
   return Object.assign(fetchMock, { completeGit });
 }
 
+function mockPreviewUrls() {
+  const revokeObjectURL = vi.fn();
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL(file: File) { return 'blob:' + file.name; }
+    static revokeObjectURL = revokeObjectURL;
+  });
+  return revokeObjectURL;
+}
+
 describe('NewTaskPage', () => {
+
+  it('appends pasted images, keeps text paste native and only sends remaining attachments on submit', async () => {
+    const revoke = mockPreviewUrls();
+    const fetchMock = setup();
+    await screen.findByText('main');
+    const user = userEvent.setup();
+    const input = screen.getByLabelText('任务描述');
+    await user.upload(screen.getByLabelText('任务附件'), new File(['notes'], 'notes.txt'));
+    await user.click(input);
+    await user.paste('参考截图');
+    const image = new File(['one'], '截图.png', { type: 'image/png' });
+    const second = new File(['two'], '第二张.png', { type: 'image/png' });
+    expect(fireEvent.paste(input, { clipboardData: { files: [image, new File(['private'], 'other.txt')] } })).toBe(false);
+    fireEvent.paste(input, { clipboardData: { files: [], items: [{ kind: 'file', type: second.type, getAsFile: () => second }] } });
+    expect(input).toHaveProperty('value', '参考截图');
+    expect(fetchMock.mock.calls.some(([path, init]) => path === '/api/task-center' && init?.method === 'POST')).toBe(false);
+    await user.click(screen.getByRole('button', { name: '移除 截图.png' }));
+    expect(revoke).toHaveBeenCalledWith('blob:截图.png');
+    await user.click(screen.getByRole('button', { name: '创建并发送任务' }));
+    await screen.findByText('任务已创建并提交 Agent。');
+    const execution = fetchMock.mock.calls.find(([path]) => path === '/api/task-center/execute');
+    expect(JSON.parse(String(execution?.[1]?.body)).attachments).toEqual([
+      { name: 'notes.txt', data: btoa('notes') }, { name: '第二张.png', data: btoa('two') }
+    ]);
+    expect(screen.queryByText('第二张.png')).toBeNull();
+    expect(revoke).toHaveBeenCalledWith('blob:第二张.png');
+  });
+
+  it('checks pasted images against the existing attachment limits without losing the draft', async () => {
+    mockPreviewUrls();
+    setup();
+    await screen.findByText('main');
+    const input = screen.getByLabelText('任务描述');
+    const file = new File(['one'], '截图.png', { type: 'image/png' });
+    fireEvent.paste(input, { clipboardData: { files: [file] } });
+    fireEvent.paste(input, { clipboardData: { files: Array(10).fill(file) } });
+    expect(screen.getByRole('alert').textContent).toContain('最多 10 个附件');
+    expect(screen.getAllByText('截图.png')).toHaveLength(1);
+  });
 
   it('opens the add menu and uploads removable files with the task', async () => {
     const fetchMock = setup();
@@ -109,9 +157,12 @@ describe('NewTaskPage', () => {
   it('keeps modes available on old remote connectors and explains why attachments need an upgrade', async () => {
     setup(['work.execute'], false, true);
     await screen.findByLabelText('执行位置');
+    fireEvent.paste(screen.getByLabelText('任务描述'), { clipboardData: { files: [new File(['one'], '截图.png', { type: 'image/png' })] } });
+    expect(screen.getByRole('alert').textContent).toContain('请升级并重启该设备连接器以支持附件');
+    expect(screen.queryByText('截图.png')).toBeNull();
     await userEvent.setup().click(screen.getByRole('button', { name: '添加文件或模式' }));
     expect(screen.getByRole('button', { name: '添加文件' })).toHaveProperty('disabled', true);
-    expect(screen.getByText('请升级并重启该设备连接器以支持附件')).toBeTruthy();
+    expect(screen.getByRole('group', { name: '添加文件或模式' }).textContent).toContain('请升级并重启该设备连接器以支持附件');
     expect(screen.getByRole('button', { name: /计划模式/ })).toHaveProperty('disabled', false);
   });
 

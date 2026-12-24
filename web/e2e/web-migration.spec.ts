@@ -603,7 +603,20 @@ test('new task add menu supports files, goals and planning at desktop and mobile
   await page.getByRole('textbox', { name: '任务目标', exact: true }).fill('登录流程验证通过');
   await trigger.click();
   await page.getByRole('button', { name: /计划模式 先/ }).click();
-  await page.getByRole('textbox', { name: '任务描述', exact: true }).fill('添加菜单浏览器回归');
+  const description = page.getByRole('textbox', { name: '任务描述', exact: true });
+  await description.fill('添加菜单浏览器回归');
+  const screenshot = await description.evaluate(async input => {
+    const canvas = document.createElement('canvas');
+    canvas.getContext('2d')!.fillRect(0, 0, 80, 60);
+    const blob = await new Promise<Blob>(resolve => canvas.toBlob(value => resolve(value!)));
+    const clipboardData = new DataTransfer();
+    clipboardData.items.add(new File([blob], '截图.png', { type: 'image/png' }));
+    input.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+    return canvas.toDataURL().split(',')[1];
+  });
+  await expect(page.getByRole('img', { name: '预览 截图.png' })).toHaveJSProperty('naturalWidth', 300);
+  await expect(description).toHaveValue('添加菜单浏览器回归');
+  expect(executions).toHaveLength(0);
   await page.screenshot({ path: testInfo.outputPath('composer-modes-390.png'), fullPage: true });
   await page.getByRole('button', { name: '创建并发送任务' }).click();
   await expect(page).toHaveURL(/\/tasks$/);
@@ -611,7 +624,9 @@ test('new task add menu supports files, goals and planning at desktop and mobile
   await expect(page.getByText('登录流程验证通过', { exact: true })).toBeVisible();
   await expect(page.getByText(/等待用户确认计划后再执行/)).toBeVisible();
   expect(executions).toHaveLength(1);
-  expect(executions[0]).toMatchObject({ deviceId: 'remote', attachments: [{ name: '参考.txt', data: Buffer.from('参考资料').toString('base64') }] });
+  expect(executions[0]).toMatchObject({ deviceId: 'remote', attachments: [
+    { name: '参考.txt', data: Buffer.from('参考资料').toString('base64') }, { name: '截图.png', data: screenshot }
+  ] });
 });
 
 test('creates one task without silently starting an unavailable Agent', async ({ page }) => {

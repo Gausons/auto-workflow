@@ -11,3 +11,5 @@
 .chip button { border: 0; background: transparent; color: inherit; cursor: pointer; }
 .goal { display: grid; gap: 6px; margin: 10px 0; color: var(--muted); font-size: 13px; }
 .goal textarea { min-height: 70px; font-size: 14px; }
+.attachments { max-height: 24dvh; overflow-y: auto; }
+.thumbnail { width: 44px; height: 44px; flex: none; object-fit: contain; border-radius: 6px; background: var(--surface); }
