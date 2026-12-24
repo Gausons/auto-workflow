@@ -18,6 +18,15 @@ async function login(page: import('@playwright/test').Page) {
   await expect(page.getByRole('heading', { name: '任务中心', exact: true })).toBeVisible();
 }
 
+// Read once before intercepting. Navigation can cancel route.fetch() before route.fulfill().
+async function readBootstrap(page: import('@playwright/test').Page) {
+  return page.evaluate(async () => {
+    const response = await fetch('/api/bootstrap', { headers: { Authorization: `Bearer ${sessionStorage.getItem('bugflow.sessionToken')}` } });
+    if (!response.ok) throw new Error('读取工作台配置失败');
+    return response.json();
+  });
+}
+
 test('integration settings group fields and save the assignee select at desktop and mobile widths', async ({ page }, testInfo) => {
   await login(page);
   let assignee = '001';
@@ -172,6 +181,63 @@ test('page configuration survives navigation and reload without changing Git bra
   expect(gitActions.every(action => action === 'list')).toBe(true);
 });
 
+test('workspace background follows the account and workspace and survives reloads', async ({ page }, testInfo) => {
+  await login(page);
+  await page.locator('.settings-link').click();
+  await page.getByRole('link', { name: /外观/ }).click();
+  const panel = page.getByRole('region', { name: '工作台背景' });
+  const selected = (name: string) => expect(panel.getByRole('button', { name })).toHaveAttribute('aria-pressed', 'true');
+  await selected('蓝紫流光');
+  await panel.getByRole('button', { name: '薄荷海岸' }).click();
+  await selected('薄荷海岸');
+  await page.reload();
+  await selected('薄荷海岸');
+  const file = panel.getByLabel('选择背景图片');
+  await file.setInputFiles({ name: 'bad.png', mimeType: 'image/png', buffer: Buffer.from('broken') });
+  await expect(panel.getByRole('alert')).toContainText('无法读取');
+  await selected('薄荷海岸');
+  const image = await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.getContext('2d')!.fillRect(0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL().split(',')[1]!;
+  });
+  await file.setInputFiles({ name: 'dark.png', mimeType: 'image/png', buffer: Buffer.from(image, 'base64') });
+  await selected('自定义图片');
+  await expect(panel.getByRole('alert')).toHaveCount(0);
+  await page.reload();
+  await expect(page.locator('[data-background="custom"]')).toHaveCSS('background-image', /blob:/);
+  await panel.getByRole('button', { name: '素白' }).click();
+  await selected('素白');
+  await panel.getByRole('button', { name: '自定义图片' }).click();
+  await selected('自定义图片');
+  const identity = await readBootstrap(page);
+  let bootstrap = identity;
+  await page.route('**/api/bootstrap', route => route.fulfill({ json: bootstrap }));
+  for (const field of ['tenant', 'user'] as const) {
+    bootstrap = { ...identity, [field]: { ...identity[field], id: 'different' } };
+    await page.reload();
+    await expect(panel.getByRole('status')).toContainText('蓝紫流光');
+    await expect(panel.getByRole('button', { name: '自定义图片' })).toHaveCount(0);
+  }
+  bootstrap = identity;
+  await page.reload();
+  await selected('自定义图片');
+  await page.getByRole('link', { name: '新建任务' }).click();
+  await expect(page.locator('[data-background="custom"]')).toHaveCSS('background-image', /blob:/);
+  await page.screenshot({ path: testInfo.outputPath('dark-photo.png') });
+  await page.goto('/settings/appearance');
+  await selected('自定义图片');
+  await panel.getByRole('button', { name: '恢复默认' }).click();
+  await expect(panel.getByRole('button', { name: '自定义图片' })).toHaveCount(0);
+  await page.reload();
+  await expect(panel.getByRole('status')).toContainText('蓝紫流光');
+  await expect(panel.getByRole('button', { name: '自定义图片' })).toHaveCount(0);
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 820 });
+    await page.screenshot({ path: testInfo.outputPath(`appearance-${width}.png`) });
+  }
+});
+
 test('all tabs share sidebar geometry, typography and page headings at every breakpoint', async ({ page }, testInfo) => {
   await login(page);
   for (const width of [1440, 1000, 800, 390]) {
@@ -214,7 +280,8 @@ test('all tabs share sidebar geometry, typography and page headings at every bre
       ['/inbox', '未归属会话', '.main a[href="#inbox"]'], ['/devices', '设备与 Agent', '.nav-list a[href="/devices"]'],
       ['/workbench', '缺陷工作台', '.nav-list a[href="/workbench"]'], ['/history', '会话', '.nav-list a[href="/history"]'],
       ['/settings/assignment', '设置', '.settings-link'], ['/settings/config', '设置', '.settings-nav a[href="/settings/config"]'],
-      ['/settings/account', '设置', '.settings-nav a[href="/settings/account"]']
+      ['/settings/account', '设置', '.settings-nav a[href="/settings/account"]'],
+      ['/settings/appearance', '设置', '.settings-nav a[href="/settings/appearance"]']
     ];
     for (const [path, title, selector] of destinations) {
       await page.locator(selector!).click();
@@ -226,8 +293,8 @@ test('all tabs share sidebar geometry, typography and page headings at every bre
       expect(await page.evaluate(() => document.documentElement.scrollWidth), `${path} overflow at ${width}px`).toBe(width);
       await expect(page.locator('.sidebar a[aria-current="page"]')).toHaveCount(1);
       if (path === '/workbench') await expect(page.getByRole('button', { name: '立即拉取' })).toBeVisible();
-      if ((width === 1440 || width === 390) && (path === '/history' || path === '/devices')) {
-        await page.screenshot({ path: testInfo.outputPath(`shared-ui-${path.slice(1)}-${width}.png`) });
+      if ((width === 1440 || width === 390) && (path === '/history' || path === '/devices' || path === '/tasks/new')) {
+        await page.screenshot({ path: testInfo.outputPath(`shared-ui-${path.slice(1).replace('/', '-')}-${width}.png`) });
       }
     }
   }
@@ -1188,11 +1255,9 @@ test('semantic results work through task, defect and history search controls', a
   await login(page);
   const timestamp = '2026-10-01T00:00:00Z';
   const task = { id: 'semantic-task', title: '修复登录流程', content: '修复登录失败', status: 'ready', revision: 1, contextVersion: 1, sessionIds: [], events: [], createdAt: timestamp, updatedAt: timestamp };
-  await page.route('**/api/bootstrap', async route => {
-    const response = await route.fetch();
-    await route.fulfill({ json: { ...await response.json(), search: { vectorEnabled: true },
-      bugs: [{ id: 'semantic-bug', code: 'BUG-SEMANTIC', title: '登录异常', description: '无法进入系统' }] } });
-  });
+  const bootstrap = await readBootstrap(page);
+  await page.route('**/api/bootstrap', route => route.fulfill({ json: { ...bootstrap, search: { vectorEnabled: true },
+    bugs: [{ id: 'semantic-bug', code: 'BUG-SEMANTIC', title: '登录异常', description: '无法进入系统' }] } }));
   await page.route('**/api/task-center', route => route.fulfill({ json: { tasks: [task], sessions: [], devices: [], executions: [], handoffs: [] } }));
   await page.route('**/api/search?*', route => {
     const scope = new URL(route.request().url()).searchParams.get('scope');
@@ -1247,6 +1312,10 @@ test('speech input matches the compact toolbar, fills on stop without sending, a
   await login(page);
   await page.getByRole('navigation', { name: '主导航' }).getByRole('link', { name: '新建任务' }).click();
   const input = page.getByRole('textbox', { name: '任务描述' });
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.getByLabel('模型与思考强度').click();
+  await expect(page.locator('.tc-model-panel')).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press('Escape');
   await input.fill('已有任务描述');
   let submits = 0;
   page.on('request', request => {

@@ -1,0 +1,26 @@
+.wallpaper { position: fixed; inset: 0; z-index: -1; pointer-events: none; background: #f4f7ff center / cover no-repeat; }
+.wallpaper[data-background="custom"]::after { content: ''; position: absolute; inset: 0; background: radial-gradient(ellipse at 58% 35%, #ffffffd9, #f3f6ff66 75%); }
+.sample { display: block; width: 100%; aspect-ratio: 1.65; margin-bottom: 8px; border-radius: 12px; background: center / cover no-repeat; box-shadow: inset 0 0 0 1px #1d2b5114; }
+:is(.wallpaper, .sample)[data-background="silk"] {
+  background: linear-gradient(#fff3,#fff3), url('../styles/silk.svg?inline') center / 100% 100% no-repeat,
+    radial-gradient(ellipse at 62% 35%, #fff, transparent 70%), linear-gradient(115deg, #b2dcff, #d9e5ff 48%, #e4d9ff);
+}
+:is(.wallpaper, .sample)[data-background="lagoon"] {
+  background: radial-gradient(ellipse at 60% 30%, #f4fffc 10%, transparent 62%),
+    radial-gradient(ellipse at 15% 95%, #76ceca 0%, transparent 54%), linear-gradient(145deg, #93deed, #d2ffe9 55%, #89beed);
+}
+:is(.wallpaper, .sample)[data-background="dawn"] {
+  background: radial-gradient(ellipse at 55% 35%, #fff7ee 10%, transparent 62%),
+    radial-gradient(ellipse at 8% 74%, #f6bace, transparent 60%), linear-gradient(155deg, #ffddaa, #ffe4d6 53%, #bea9ef);
+}
+:is(.wallpaper, .sample)[data-background="plain"] { background: #f6f8fc; }
+.options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(122px,100%),1fr)); gap: 12px; margin: 20px 0 24px; }
+.options button { max-width: 200px; padding: 6px 6px 8px; background: #ffffffb3; color: var(--text); font-size: 13px; border: 1px solid var(--line); border-radius: 18px; cursor: pointer; position: relative; }
+.options button:hover { border-color: var(--accent); }
+.options button[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--accent); color: var(--accent-strong); font-weight: 600; }
+.options button[aria-pressed="true"]::after { content: '✓'; position: absolute; top: 12px; right: 12px; border-radius: 50%; width: 22px; line-height: 22px; color: #fff; background: var(--accent); }
+.options button:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+.actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.hint { margin: 12px 0 6px; }
+.status, .error { font-size: 13px; }
+.error { color: var(--red); }

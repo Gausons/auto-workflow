@@ -11,7 +11,7 @@
 .navigation a[aria-current] span { background: var(--accent-soft); color: inherit; }
 
 .layout { flex: 1; min-height: 0; display: grid; grid-template-columns: 304px minmax(0, 1fr); }
-.list { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg); border-right: 1px solid var(--line); }
+.list { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--glass); border-right: var(--glass-edge); }
 .listTools { padding: 18px 14px 8px; }
 .search { display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 11px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); color: var(--muted); }
 .search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); color: var(--accent); }
@@ -41,7 +41,8 @@
 .task[aria-pressed="true"] .taskMeta { color: #546389; }
 .taskMeta time { white-space: nowrap; font-variant-numeric: tabular-nums; }
 
-.detail { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface); }
+.detail { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--glass-strong); }
+.detail:has(.empty) { background: transparent; }
 .detailHead { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 22px 32px; border-bottom: 1px solid var(--line); }
 .detailTitle { min-width: 0; }
 .status { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 6px; background: var(--bg); color: var(--text); font-size: 12px; font-weight: 500; }

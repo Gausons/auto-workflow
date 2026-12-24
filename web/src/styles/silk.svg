@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="silk" x2="1" y2=".74">
+      <stop stop-color="#76bbff"/><stop offset=".28" stop-color="#7997ff"/><stop offset=".59" stop-color="#f2ebff"/><stop offset=".78" stop-color="#ada1ff"/><stop offset="1" stop-color="#677df4"/>
+    </linearGradient>
+    <linearGradient id="ice" x2=".75" y2="1">
+      <stop stop-color="#e7fbff"/><stop offset=".4" stop-color="#98e4ff"/><stop offset=".65" stop-color="#76a5fc"/><stop offset="1" stop-color="#eceaff"/>
+    </linearGradient>
+    <linearGradient id="aura" x2=".6" y2="1">
+      <stop stop-color="#9979ff"/><stop offset=".56" stop-color="#c2aeff"/><stop offset="1" stop-color="#ffecfc"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#aura)" opacity=".54" d="M660 -20C851 19 820 187 1020 223V-20Z"/>
+  <path fill="url(#ice)" opacity=".6" d="M-10 40Q136 -16 345 -10C211 12 154 158 -10 252Z"/>
+  <path fill="url(#silk)" d="M-10 108C203 83 267 518 563 440S860 272 1010 190V570H-10Z"/>
+  <path fill="url(#ice)" opacity=".84" d="M-10 206C262 119 191 507 561 496S819 310 1020 264V580H-10Z"/>
+  <path fill="url(#silk)" opacity=".71" d="M-10 363C130 197 373 704 764 480Q900 397 1010 360V570H-10Z"/>
+</svg>

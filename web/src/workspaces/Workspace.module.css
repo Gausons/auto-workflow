@@ -1,4 +1,4 @@
-.page { color: var(--text); min-height: 100dvh; background: #fff; }
+.page { color: var(--text); min-height: 100dvh; }
 .page button, .switcher button { cursor: pointer; font: inherit; }
 .page button:disabled, .switcher button:disabled { cursor: default; opacity: .55; }
 .page :is(input, select, button, a):focus-visible, .switcher :is(summary, button, a):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
@@ -91,7 +91,7 @@
 .footer { border-top: 1px solid var(--line); padding-top: 22px; margin-top: 65px; display: flex; justify-content: space-between; gap: 16px; color: var(--muted); font-size: 10px; }
 .loading { padding: 50px; color: var(--muted); }
 .switcher { position: relative; margin: -6px 0; z-index: 10; }
-.switcher summary { display: flex; gap: 10px; padding: 10px 12px; align-items: center; cursor: pointer; border: 1px solid var(--line); border-radius: 9px; background: #fff; list-style: none; box-shadow: 0 2px 4px #243b7806; }
+.switcher summary { display: flex; gap: 10px; padding: 10px 12px; align-items: center; cursor: pointer; border: 1px solid var(--line); border-radius: 16px; background: var(--glass); list-style: none; box-shadow: 0 2px 4px #243b7806; }
 .switcher summary:hover, .switcher details[open] summary { border-color: #bdc9f4; }
 .switcher summary::-webkit-details-marker { display: none; }
 .switcher summary > span:nth-child(2) { min-width: 0; flex: 1; }

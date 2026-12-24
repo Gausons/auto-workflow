@@ -9,6 +9,7 @@ import { createBrowserRouter, Link, Navigate, Outlet, useLocation, useMatch, use
 import { RouterProvider } from 'react-router/dom';
 import { apiRequest, clearSessionToken, hasSessionToken } from '../api/client.js';
 import { AuthScreen } from '../auth/AuthScreen.js';
+import { AppearancePanel, AppearanceProvider, Wallpaper } from '../settings/Appearance.js';
 import { AccountPanel } from '../account/AccountPanel.js';
 import { WorkbenchPage } from '../workbench/WorkbenchPage.js';
 import { HistoryPage } from '../history/HistoryPage.js';
@@ -18,7 +19,7 @@ import { TaskAuxPage } from '../tasks/TaskAuxPage.js';
 import { TaskPage, rememberTask } from '../tasks/TaskPage.js';
 import { NewTaskPage, rememberSourceSession } from '../tasks/NewTaskPage.js';
 
-interface Identity { username: string; displayName: string; role: 'owner' | 'admin' | 'operator' | 'viewer'; hasPassword: number; hasGoogle: number }
+interface Identity { id?: string; username: string; displayName: string; role: 'owner' | 'admin' | 'operator' | 'viewer'; hasPassword: number; hasGoogle: number }
 interface Bootstrap { tenant?: { id: string; name: string }; user?: Identity; permissions?: string[]; config?: { issueSourceConfigured?: boolean; [key: string]: unknown } }
 const titles: Record<string, [string, string]> = {
   '/tasks': ['任务中心', '跨设备、跨 Agent 管理工作'], '/tasks/new': ['新建任务', '描述目标并选择 Agent'], '/inbox': ['未归属会话', '将历史会话关联到任务'], '/devices': ['设备与 Agent', '查看连接状态与可用执行目标'],
@@ -31,9 +32,9 @@ function pathForHash(hash: string) {
   if (['tasks', 'inbox', 'devices', 'workbench', 'history', 'space'].includes(value)) return `/${value}`;
   if (/^history\/[a-f0-9]{64}$/.test(value)) return `/${value}`;
   if (value === 'settings') return '/settings/assignment';
-  if (/^settings\/(assignment|config|account)$/.test(value)) return `/${value}`;
+  if (/^settings\/(assignment|config|account|appearance)$/.test(value)) return `/${value}`;
   if (value === 'settings/members' || value === 'members') return '/settings/account';
-  if (['assignment', 'config', 'account'].includes(value)) return `/settings/${value}`;
+  if (['assignment', 'config', 'account', 'appearance'].includes(value)) return `/settings/${value}`;
   return null;
 }
 
@@ -49,12 +50,13 @@ function HistoryRoute() {
 
 function SettingsPage() {
   const { section } = useParams();
-  const current = ['assignment', 'config', 'account'].includes(section || '') ? section : section === 'members' ? 'account' : 'assignment';
+  const current = ['assignment', 'config', 'account', 'appearance'].includes(section || '') ? section : section === 'members' ? 'account' : 'assignment';
   const items = [
     ['assignment', '⌁', '分配规则', '人员与职责'], ['config', '⇄', '对接配置', '数据源与执行'],
-    ['account', '○', '我的账号', '登录与安全']
+    ['account', '○', '我的账号', '登录与安全'],
+    ['appearance', '◐', '外观', '工作台背景']
   ];
-  return <section className="page settings-page"><PageHeading title="设置" description="管理分配策略、外部服务与个人账号" /><div className="settings-layout"><nav className="settings-nav" aria-label="设置导航">{items.map(([id, icon, title, subtitle]) => <Link key={id} to={`/settings/${id}`} className={current === id ? 'active' : ''} aria-current={current === id ? 'page' : undefined}><span aria-hidden="true">{icon}</span><span><strong>{title}</strong><small>{subtitle}</small></span></Link>)}</nav><div className="settings-content"><div className="settings-panel">{current === 'assignment' ? <AssignmentPanel /> : current === 'config' ? <ConfigPanel /> : <AccountPanel />}</div></div></div></section>;
+  return <section className="page settings-page"><PageHeading title="设置" description="管理分配策略、外部服务与个人账号" /><div className="settings-layout"><nav className="settings-nav" aria-label="设置导航">{items.map(([id, icon, title, subtitle]) => <Link key={id} to={`/settings/${id}`} className={current === id ? 'active' : ''} aria-current={current === id ? 'page' : undefined}><span aria-hidden="true">{icon}</span><span><strong>{title}</strong><small>{subtitle}</small></span></Link>)}</nav><div className="settings-content"><div className="settings-panel">{current === 'assignment' ? <AssignmentPanel /> : current === 'config' ? <ConfigPanel /> : current === 'appearance' ? <AppearancePanel /> : <AccountPanel />}</div></div></div></section>;
 }
 
 function NavIcon({ name }: { name: 'new' | 'tasks' | 'bugs' | 'history' | 'devices' | 'settings' | 'space' }) {
@@ -122,7 +124,7 @@ function Shell() {
     try { await apiRequest('/api/auth/logout', { method: 'POST' }); } catch { /* local logout still clears the session */ }
     clearSessionToken(); window.location.assign('/tasks');
   }
-  return <div className={`app-shell ${styles.shell}`} id="workspaceShell">{bootstrap.permissions?.includes('read') && <CompletionNotifications key={`${bootstrap.tenant?.id}:${bootstrap.user?.username}`} activeSessionId={activeSessionId} activeCollaborationId={activeCollaborationId} onOpen={notice => {
+  return <div className={`app-shell ${styles.shell}`} id="workspaceShell"><Wallpaper />{bootstrap.permissions?.includes('read') && <CompletionNotifications key={`${bootstrap.tenant?.id}:${bootstrap.user?.username}`} activeSessionId={activeSessionId} activeCollaborationId={activeCollaborationId} onOpen={notice => {
     if (notice.sessionId) navigate(`/history/${encodeURIComponent(notice.sessionId)}`);
     else if (notice.taskId) window.dispatchEvent(new CustomEvent('bugflow:open-task', { detail: { taskId: notice.taskId } }));
   }} />}<aside className={`sidebar ${styles.sidebar}`}><div className={`brand ${styles.brand}`}><i className={`brand-mark ${styles.brandMark}`} aria-hidden="true" /><div><strong>AgentFlow</strong><span>多设备 Agent 工作台</span></div></div>
@@ -142,7 +144,10 @@ function AppRoot() {
   const bootstrap = useQuery({ queryKey: ['app', 'bootstrap'], queryFn: ({ signal }) => apiRequest<Bootstrap>('/api/bootstrap', { signal }), enabled: hasSessionToken(), retry: false });
   if (!hasSessionToken() || bootstrap.isError) return <section className="login-screen" id="loginScreen"><AuthScreen hasSession={false} /></section>;
   if (bootstrap.isPending) return <section className="login-screen" id="loginScreen"><div className="login-card" role="status">正在加载工作台…</div></section>;
-  return <RouterProvider router={router} />;
+  const tenantId = bootstrap.data.tenant?.id;
+  const userId = bootstrap.data.user?.id || bootstrap.data.user?.username;
+  const storageKey = tenantId && userId ? JSON.stringify([tenantId, userId]) : null;
+  return <AppearanceProvider key={storageKey} storageKey={storageKey}><RouterProvider router={router} /></AppearanceProvider>;
 }
 
 function createRouter() {
