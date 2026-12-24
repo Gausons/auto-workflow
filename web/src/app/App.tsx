@@ -1,3 +1,4 @@
+import { WindowShareProvider } from '../windowShare/WindowShare.js';
 import { WorkspacePage } from '../workspaces/WorkspacePage.js';
 import { WorkspaceSwitcher } from '../workspaces/WorkspaceSwitcher.js';
 import { CompletionNotifications } from '../tasks/CompletionNotifications.js';
@@ -19,7 +20,7 @@ import { TaskAuxPage } from '../tasks/TaskAuxPage.js';
 import { TaskPage, rememberTask } from '../tasks/TaskPage.js';
 import { NewTaskPage, rememberSourceSession } from '../tasks/NewTaskPage.js';
 
-interface Identity { id?: string; username: string; displayName: string; role: 'owner' | 'admin' | 'operator' | 'viewer'; hasPassword: number; hasGoogle: number }
+interface Identity { id?: string; isWorkspaceMember?: boolean; username: string; displayName: string; role: 'owner' | 'admin' | 'operator' | 'viewer'; hasPassword: number; hasGoogle: number }
 interface Bootstrap { tenant?: { id: string; name: string }; user?: Identity; permissions?: string[]; config?: { issueSourceConfigured?: boolean; [key: string]: unknown } }
 const titles: Record<string, [string, string]> = {
   '/tasks': ['任务中心', '跨设备、跨 Agent 管理工作'], '/tasks/new': ['新建任务', '描述目标并选择 Agent'], '/inbox': ['未归属会话', '将历史会话关联到任务'], '/devices': ['设备与 Agent', '查看连接状态与可用执行目标'],
@@ -147,7 +148,12 @@ function AppRoot() {
   const tenantId = bootstrap.data.tenant?.id;
   const userId = bootstrap.data.user?.id || bootstrap.data.user?.username;
   const storageKey = tenantId && userId ? JSON.stringify([tenantId, userId]) : null;
-  return <AppearanceProvider key={storageKey} storageKey={storageKey}><RouterProvider router={router} /></AppearanceProvider>;
+  const user = bootstrap.data.user;
+  const sharingOwner = !user?.isWorkspaceMember && bootstrap.data.permissions?.includes('work.execute') ? user?.id : undefined;
+  const routes = <RouterProvider router={router} />;
+  return <AppearanceProvider key={storageKey} storageKey={storageKey}>
+    {sharingOwner ? <WindowShareProvider owner={sharingOwner}>{routes}</WindowShareProvider> : routes}
+  </AppearanceProvider>;
 }
 
 function createRouter() {

@@ -1,3 +1,4 @@
+import { DeviceWindows } from '../windowShare/WindowShare.js';
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { PageHeading } from '../components/PageHeading.js';
@@ -31,7 +32,7 @@ function useLocalTargets(enabled: boolean) {
 function DeviceAgents({ device, projects }: { device: Device; projects: AgentProject[] }) {
   const agents = new Set(device.agents);
   for (const project of projects) agents.add(project.agent || 'codex');
-  return <div className={styles.agents}>{agents.size ? [...agents].map(agent => <span key={agent}>{agentDisplayName(agent)}</span>) : <span>未发现 Agent</span>}</div>;
+  return <><div className={styles.agents}>{agents.size ? [...agents].map(agent => <span key={agent}>{agentDisplayName(agent)}</span>) : <span>未发现 Agent</span>}</div><DeviceWindows device={device} agents={[...agents]} /></>;
 }
 
 function LocalDeviceDetails({ device, sessionCount, canExecute, targets, projects }: { device: Device; sessionCount: number; canExecute: boolean } & ReturnType<typeof useLocalTargets>) {

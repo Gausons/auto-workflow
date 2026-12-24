@@ -1483,3 +1483,97 @@ test('the open new-task picker offers Codex as soon as the same device reports i
   await picker.getByRole('button', { name: 'repo', exact: true }).click();
   await expect(target).toContainText('测试开发机 · Codex · repo');
 });
+
+test('remote mode follows session windows and releases the previous video without recapturing', async ({ browser, page, request }, info) => {
+  const username = 'owner';
+  const account = await request.post('/api/auth/login', { data: { username, password } });
+  expect(account.ok()).toBeTruthy();
+  const { token } = await account.json();
+  const deviceId = 'display-mac';
+  const sessions = ['codex', 'claude', 'codex', 'pi'].map((agent, index) =>
+    ({ nativeId: 'demo-' + index, title: '投屏会话' + index, agent, cwd: '/demo', updatedAt: new Date().toISOString() }));
+  const response = await request.post('/api/task-center', { headers: { Authorization: 'Bearer ' + token },
+    data: { action: 'heartbeat', deviceId, name: '投屏开发机', agents: ['codex', 'claude', 'pi'], sessions } });
+  expect(response.ok(), await response.text()).toBeTruthy();
+  await page.addInitScript(value => {
+    sessionStorage.setItem('bugflow.sessionToken', value);
+    // Synthetic coloured windows exercise the real WebRTC stack without capturing the test machine.
+    let captures = 0;
+    Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { value: async () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 320; canvas.height = 180;
+      const context = canvas.getContext('2d')!;
+      const colour = ['red', 'blue', 'green'][captures++];
+      const draw = () => {
+        context.fillStyle = colour; context.fillRect(0, 0, 320, 180);
+        context.fillStyle = 'white'; context.fillText(String(Date.now()), 10, 20);
+      };
+      draw();
+      const stream = canvas.captureStream(10);
+      const track = stream.getVideoTracks()[0];
+      const interval = setInterval(() => track.readyState === 'live' ? draw() : clearInterval(interval), 100);
+      Object.defineProperty(track, 'getSettings', { value: () => ({ displaySurface: 'window' }) });
+      return stream;
+    } });
+  }, token);
+  await page.goto('/devices');
+  const card = page.getByRole('article', { name: '投屏开发机' });
+  await card.getByText('窗口投屏').click();
+  await card.getByRole('button', { name: 'Codex', exact: true }).click();
+  await card.getByRole('button', { name: /Claude/ }).click();
+  await expect(page.getByText('正在共享 2 个窗口')).toBeVisible();
+
+  const context = await browser.newContext();
+  try {
+    const viewer = await context.newPage();
+    const login = await request.post('/api/auth/login', { data: { username, password } });
+    await viewer.addInitScript(value => sessionStorage.setItem('bugflow.sessionToken', value), (await login.json()).token);
+    await viewer.goto('/history');
+    await viewer.getByRole('button', { name: '远程模式', exact: true }).click();
+    const pick = async (index: number) => viewer.getByRole('button', { name: new RegExp('投屏会话' + index) }).click();
+    const video = viewer.locator('video');
+    async function checkColour(channel: number) {
+      await expect(video).toBeVisible();
+      await expect.poll(() => video.evaluate((v: HTMLVideoElement) => {
+        if (!v.videoWidth) return -1;
+        const ctx = document.createElement('canvas').getContext('2d')!;
+        ctx.drawImage(v, 0, 0);
+        const rgb = Array.from(ctx.getImageData(88, 88, 1, 1).data).slice(0, 3);
+        return rgb.indexOf(Math.max(...rgb));
+      })).toBe(channel);
+    }
+    await pick(0);
+    await checkColour(0);
+    await pick(1);
+    await checkColour(2);
+    await viewer.getByRole('button', { name: '全屏', exact: true }).click();
+    expect((await video.boundingBox())?.width).toBe(viewer.viewportSize()?.width);
+    await viewer.keyboard.press('Escape');
+    await expect(viewer.getByRole('button', { name: '全屏', exact: true })).toBeVisible();
+    await pick(3);
+    await expect(viewer.getByText(/未匹配到共享窗口/)).toBeVisible();
+    await expect(video).toHaveCount(0);
+    await pick(2);
+    await checkColour(0);
+    await page.getByRole('link', { name: 'Agent 历史会话' }).click();
+    await page.getByRole('button', { name: /投屏会话2/ }).click();
+    await page.getByRole('button', { name: '远程模式', exact: true }).click();
+    await page.getByText('共享本机窗口', { exact: true }).click();
+    await page.getByRole('button', { name: '仅此会话', exact: true }).click();
+    await expect(viewer.getByText('会话专属窗口')).toBeVisible();
+    await checkColour(1);
+    await pick(0);
+    await checkColour(0);
+    await pick(2);
+    await checkColour(1);
+    await viewer.setViewportSize({ width: 390, height: 844 });
+    expect(await viewer.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+    expect((await viewer.locator('.history-chat-scroll').boundingBox())?.height).toBeGreaterThan(150);
+    expect((await video.boundingBox())?.height).toBeGreaterThan(180);
+    await viewer.screenshot({ path: info.outputPath('follow-window.png'), fullPage: true });
+    await page.getByText('正在共享 3 个窗口').click();
+    await page.getByRole('button', { name: '全部停止' }).click();
+    await expect(video).toHaveCount(0);
+    await expect(viewer.getByText(/未匹配到共享窗口/)).toBeVisible();
+  } finally { await context.close(); }
+});

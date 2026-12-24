@@ -18,7 +18,7 @@ export function permissionsFor(role: unknown): string[] {
 
 export function permissionForRealtimeChannel(channel: unknown): string | null {
   if (channel === 'task-center') return 'read';
-  if (channel === 'device-control') return 'work.execute';
+  if (channel === 'device-control' || channel === 'window-share') return 'work.execute';
   return null;
 }
 

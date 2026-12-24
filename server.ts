@@ -110,7 +110,7 @@ export function createApp({ rootDir = projectDir, environment = loadEnvironment(
     }
   });
 
-  const realtime = createRealtime(server, database, runtimeFor);
+  const realtime = createRealtime(server, database, runtimeFor, environment);
   return {
     server,
     async close() {

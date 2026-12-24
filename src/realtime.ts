@@ -1,3 +1,6 @@
+import { parseWindowTarget } from '../shared/windowShare.js';
+import { createWindowShares } from './windowShare.js';
+import type { Environment } from './issueSources/types.js';
 import type { Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -10,7 +13,8 @@ type Database = ReturnType<typeof openDatabase>;
 type Principal = NonNullable<ReturnType<Database['authenticateSession']>>;
 const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
-export function createRealtime(server: Server, database: Database, runtimeFor: (principal: Principal['tenant']) => ReturnType<typeof createTenantRuntime>) {
+export function createRealtime(server: Server, database: Database, runtimeFor: (principal: Principal['tenant']) => ReturnType<typeof createTenantRuntime>, environment: Environment = {}) {
+  const joinWindowShare = createWindowShares(environment);
   const sockets = new WebSocketServer({ noServer: true, maxPayload: realtimeMaxPayload, perMessageDeflate: false });
   let closing = false;
   const reject = (socket: Duplex, status: number) => {
@@ -25,7 +29,8 @@ export function createRealtime(server: Server, database: Database, runtimeFor: (
     if (url.pathname !== '/api/realtime') { reject(socket, 404); return; }
     if (url.search || req.headers['sec-websocket-protocol'] !== realtimeProtocol) { reject(socket, 400); return; }
     sockets.handleUpgrade(req, socket, head, ws => {
-      let token = '', principal: Principal | null = null, subscription: RealtimeSubscription | null = null;
+      let token = '', principal: Principal | null = null, subscription: RealtimeSubscription | { channel: 'window-share'; deviceId: string } | null = null;
+      let share: ReturnType<typeof joinWindowShare> | undefined;
       let listener: { check(): void; close(): void } | undefined, reporting = false, lastPong = Date.now();
       const send = (value: unknown) => {
         if (ws.readyState !== WebSocket.OPEN) return;
@@ -42,7 +47,11 @@ export function createRealtime(server: Server, database: Database, runtimeFor: (
         if (!current) throw httpError(401, '请重新登录个人账号');
         if (!principal || current.tenant.id !== principal.tenant.id || current.user.id !== principal.user.id ||
           !permissionsFor(current.user.role).includes(permissionForRealtimeChannel(subscription?.channel) || '')) throw httpError(403, '实时连接权限已失效');
-        const deviceId = subscription?.channel === 'device-control' ? subscription.deviceId : undefined;
+        if (subscription?.channel === 'window-share' && (current.scope !== 'browser' || current.user.isWorkspaceMember)) {
+          throw httpError(403, '仅允许在个人空间使用浏览器投屏');
+        }
+        const deviceId = subscription?.channel === 'device-control' || (subscription?.channel === 'window-share' && subscription.deviceId !== 'local')
+          ? subscription.deviceId : undefined;
         if (deviceId && database.readDeviceOwner(current.tenant.id, deviceId) !== current.user.id) throw httpError(403, '设备不属于此账号');
         return current;
       };
@@ -57,13 +66,20 @@ export function createRealtime(server: Server, database: Database, runtimeFor: (
         } catch (error) { fail(error); }
       }, 15_000);
       heartbeat.unref();
-      const cleanup = () => { clearTimeout(authTimeout); clearInterval(heartbeat); listener?.close(); };
+      const cleanup = () => {
+        clearTimeout(authTimeout);
+        clearInterval(heartbeat);
+        listener?.close();
+        try { share?.close(); }
+        catch { console.error('投屏连接关闭时未能写入结束审计记录'); }
+      };
       ws.on('close', cleanup); ws.on('error', () => { cleanup(); ws.terminate(); });
       ws.on('message', (raw, binary) => {
         if (ws.readyState !== WebSocket.OPEN) return;
         try {
           if (binary) throw httpError(400, '实时连接只接受 JSON 文本');
           const text = raw.toString();
+          if (share && Buffer.byteLength(text) > 65536) throw httpError(400, '投屏协商数据过长');
           if (!subscription && Buffer.byteLength(text) > 16_384) throw httpError(400, '实时认证消息过长');
           let parsed: unknown;
           try { parsed = JSON.parse(text); } catch { throw httpError(400, '实时消息 JSON 无效'); }
@@ -80,6 +96,22 @@ export function createRealtime(server: Server, database: Database, runtimeFor: (
               database.audit(principal.tenant.id, principal.user, 'access.denied', '/api/realtime', { channel: input.channel });
               throw httpError(403, '当前角色没有此操作权限');
             }
+            if (input.channel === 'window-share') {
+              const target = parseWindowTarget(input);
+              if (!target) throw httpError(400, '投屏目标无效');
+              subscription = { channel: 'window-share', deviceId: target.deviceId };
+              const actor = authorize();
+              share = joinWindowShare(JSON.stringify([actor.tenant.id, actor.user.id, target.deviceId, target.agent]), input.role, {
+                sessionId: target.sessionId,
+                authorize, send, end(message) {
+                  if (ws.readyState !== WebSocket.OPEN) return;
+                  send({ type: 'ended', message });
+                  ws.close(1000, 'window share ended');
+                }
+              }, (event, id) => database.audit(actor.tenant.id, actor.user, `window_share.${event}`, id, { deviceId: target.deviceId, agent: target.agent }));
+              clearTimeout(authTimeout);
+              return;
+            }
             if (input.channel === 'task-center') {
               if (!Number.isSafeInteger(input.since) || Number(input.since) < 0) throw httpError(400, '同步版本无效');
               subscription = { channel: 'task-center', since: Number(input.since) };
@@ -94,6 +126,7 @@ export function createRealtime(server: Server, database: Database, runtimeFor: (
           }
           const actor = authorize();
           if (input.type === 'pong') { lastPong = Date.now(); return; }
+          if (share) { share.receive(input); return; }
           if (input.type !== 'execution-report' || subscription.channel !== 'device-control') throw httpError(400, '实时消息类型无效');
           if (typeof input.id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(input.id)) throw httpError(400, '回报标识无效');
           const payload = record(input.input);

@@ -1,0 +1,33 @@
+:global(.history-detail):has(> .projection) { overflow-y: auto; }
+.projection { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 76px; overflow-y: auto; padding: 10px 24px; background: var(--glass-strong); border-bottom: 1px solid var(--line); font-size: 13px; }
+.projection:has(.stage) { min-height: 180px; }
+.projection + :global(.history-chat-scroll) { min-height: clamp(112px, 18dvh, 180px); }
+.bar, .status { flex: none; }
+.bar, .setup > div, .indicator div { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.bar, .indicator div { justify-content: space-between; }
+.setup { min-width: 0; font-size: 13px; }
+.deviceSetup { margin: -4px 0 12px; }
+.setup[open] { flex-basis: 100%; }
+.setup summary { color: var(--accent-strong); cursor: pointer; width: fit-content; }
+.setup p, .status { margin: 6px 0; color: var(--muted); font-size: 12px; }
+.setup button, .status button, .indicator button, .stage button { border: 1px solid var(--line); background: white; color: var(--accent-strong); font-size: 12px; padding: 6px 12px; cursor: pointer; border-radius: 20px; }
+.stage { position: relative; height: min(35dvh, 440px); min-height: 100px; background: #101623; margin-top: 8px; border-radius: 13px; overflow: hidden; }
+.stage video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.stage button { position: absolute; right: 12px; top: 12px; background: #131d32db; color: white; border-color: #ffffff50; }
+.stage[data-expanded="true"] { position: fixed; inset: 0; height: auto; margin: 0; border-radius: 0; z-index: 1100; }
+.indicator { position: fixed; z-index: 1150; bottom: 12px; left: 12px; max-width: min(calc(100% - 24px), 340px); border-radius: 18px; padding: 10px 14px; background: #172339; color: white; font-size: 13px; box-shadow: 0 6px 22px #1a284931; overflow-wrap: anywhere; max-height: 45dvh; overflow-y: auto; }
+.indicator summary { cursor: pointer; }
+.indicator summary::marker { color: #ff917c; }
+.indicator details > div { margin: 10px 0; }
+.indicator span { flex: 1; }
+.indicator button { color: #992a20; }
+@media (min-width: 861px) {
+  .indicator { bottom: auto; top: 14px; left: calc(50% + 116px); transform: translateX(-50%); }
+}
+@media (max-width: 760px) {
+  :global(.history-detail):has(> .projection) { height: auto; min-height: 85dvh; }
+  .projection { padding: 8px 12px; flex: none; }
+  .projection + :global(.history-chat-scroll) { flex: 1 0 32dvh; }
+  .stage { height: 24dvh; }
+  .indicator { bottom: 8px; left: 8px; max-width: calc(100% - 16px); }
+}

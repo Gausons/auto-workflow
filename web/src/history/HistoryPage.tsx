@@ -1,3 +1,4 @@
+import { FollowToggle, SessionWindow } from '../windowShare/WindowShare.js';
 import { PageHeading } from '../components/PageHeading.js';
 import { SafeMarkdown } from '../components/SafeMarkdown.js';
 import { CascadeMenu, type CascadeOption } from '../components/CascadeMenu.js';
@@ -150,6 +151,7 @@ function HistoryDetail({ id, canExecute, fromTask, executionExcerpt }: { id: str
 
   return <div className="history-detail" aria-live="polite">
     <header className="history-chat-header"><div><h2>{session.title}</h2><span>{agentDisplayName(session.agent, session.agentLabel)} · {directoryName(session.cwd)}</span></div><span className="history-readonly">{canContinue ? '可续聊' : '只读'}</span></header>
+    <SessionWindow session={session} id={id} />
     <div className={`history-chat-scroll ${styles.scroll}`} ref={scrollRef} onScroll={event => { if (event.currentTarget.scrollTop <= 80) void loadOlder(); }} onWheel={event => { if (event.deltaY < 0 && event.currentTarget.scrollTop <= 80) void loadOlder(); }}><div className="history-chat-content">
       <details className="history-session-info"><summary>会话信息<span>›</span></summary><dl className="history-info">
         <dt>会话 ID</dt><dd>{session.sessionId || session.id}</dd><dt>工作目录</dt><dd>{session.workspaces?.join('、') || session.cwd || '未知'}</dd>
@@ -238,6 +240,7 @@ export function HistoryPage({ taskId, fromTask = false }: { taskId?: string | nu
       if (execution?.deviceId === 'local' && !execution.historyId && !isWorkbenchExecutionHistory(execution)) {
         return <div className="history-detail">
           <header className="history-chat-header"><h2>{execution.title}</h2><span className="history-readonly">只读</span></header>
+          <SessionWindow session={execution} id={route.id} />
           <div className="history-chat-scroll"><div className="history-chat-content">
             <p className="history-warning">本机原始会话暂不可用。 <button type="button" className="button secondary" disabled={snapshot.isFetching} onClick={() => void snapshot.refetch()}>重新读取</button></p>
             {execution.executionError && <p role="alert">本轮执行失败：{execution.executionError}</p>}
@@ -256,7 +259,7 @@ export function HistoryPage({ taskId, fromTask = false }: { taskId?: string | nu
     return null;
   }
   return <>
-    <PageHeading title="会话" description="Agent 历史记录" />
+    <PageHeading title="会话" description="Agent 历史记录"><FollowToggle /></PageHeading>
     <div className="history-layout" data-from-task={fromTask}>
       <aside className="history-browser" aria-label="历史会话列表">
         <form className="history-filters" onSubmit={event => {

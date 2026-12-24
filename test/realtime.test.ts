@@ -248,3 +248,71 @@ test('WebSocket upgrade rejects unknown routes, token query strings and wrong pr
     assert.equal(response, status);
   }
 });
+
+test('window projection isolates personal browser sessions, accounts and device owners', { timeout: 20_000 }, async t => {
+  const { connect, tokens, db, owner, connector } = await fixture(t);
+  const share = { type: 'subscribe', channel: 'window-share', deviceId: 'remote', agent: 'codex', role: 'host', token: tokens.connector };
+  const deviceToken = db.exchangeDeviceDeployment(db.issueDeviceDeployment(tokens.connector).deploymentToken).token;
+  const principal = db.authenticateSession(tokens.owner)!;
+  const team = db.createWorkspace(principal, { name: '团队', requestId: randomUUID() });
+  const member = db.switchWorkspace(principal, { tenantId: team.id });
+  for (const [input, status] of [
+    [{ deviceId: 'local', token: member.token }, 403],
+    [{ token: '' }, 401], [{ token: tokens.viewer }, 403], [{ token: deviceToken }, 403],
+    [{ token: tokens.owner }, 403], [{ token: tokens.other }, 403],
+    [{ role: 'viewer' }, 400], [{ agent: 'bad/id' }, 400], [{ sessionId: 'x' }, 400]
+  ] as const) assert.equal((await (await connect({ ...share, ...input })).next('error')).status, status);
+
+  const host = await connect({ ...share, deviceId: 'local' });
+  await host.next('waiting');
+  for (const token of [tokens.owner, tokens.other]) {
+    const other = await connect({ ...share, role: 'viewer', token, deviceId: 'local', sessionId: 'a'.repeat(64) });
+    await other.next('waiting');
+    assert.equal(host.queue.length, 0);
+  }
+  db.updateUser('default', connector.id, { enabled: false }, owner);
+  host.socket.send(JSON.stringify({ type: 'pong' }));
+  assert.equal((await host.next('error')).status, 401);
+});
+
+test('window projection follows the device, Agent and session, discards stale answers and releases slots', { timeout: 20_000 }, async t => {
+  const { connect, tokens } = await fixture(t);
+  const share = { type: 'subscribe', channel: 'window-share', deviceId: 'remote', agent: 'codex', role: 'host', token: tokens.connector };
+  const sessionId = 'e'.repeat(64);
+  const view = { ...share, role: 'viewer', sessionId };
+  const viewer = await connect(view);
+  await viewer.next('waiting');
+  for (const override of [{ deviceId: 'another-device' }, { agent: 'claude' }, { sessionId: 'f'.repeat(64) }]) {
+    const other = await connect({ ...share, ...override });
+    await other.next('waiting');
+    assert.equal(viewer.queue.length, 0);
+  }
+  const host = await connect(share);
+  const first = await viewer.next('paired');
+  assert.equal(first.specific, false);
+  assert.equal((await host.next('paired')).connection, first.connection);
+  for (const input of [share, view]) assert.equal((await (await connect(input)).next('error')).status, 409);
+  const dedicated = await connect({ ...share, sessionId });
+  await host.next('waiting');
+  const next = await viewer.next('paired');
+  assert.equal(next.specific, true);
+  assert.notEqual(next.connection, first.connection);
+  await dedicated.next('paired');
+  const offer = { type: 'offer', sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendonly\r\n' };
+  host.socket.send(JSON.stringify({ ...offer, connection: first.connection }));
+  dedicated.socket.send(JSON.stringify({ ...offer, connection: next.connection }));
+  assert.equal((await viewer.next('offer')).connection, next.connection);
+  const answer = { type: 'answer', sdp: offer.sdp.replace('sendonly', 'recvonly'), connection: next.connection };
+  viewer.socket.send(JSON.stringify(answer));
+  assert.deepEqual(await dedicated.next('answer'), answer);
+  viewer.socket.send(JSON.stringify(answer));
+  assert.equal((await viewer.next('error')).status, 409);
+  await dedicated.next('waiting');
+  const replacement = await connect(view);
+  const pair = await replacement.next('paired');
+  dedicated.socket.send(JSON.stringify({ ...offer, connection: pair.connection, sdp: offer.sdp + 'm=audio 9 RTP/AVP 0\r\n' }));
+  assert.equal((await dedicated.next('error')).status, 400);
+  assert.equal((await replacement.next('paired')).specific, false);
+  host.socket.close();
+  await replacement.next('waiting');
+});

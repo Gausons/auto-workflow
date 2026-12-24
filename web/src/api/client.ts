@@ -1,5 +1,6 @@
 import { realtimeEvent, realtimeProtocol, realtimeUrl } from '../../../shared/realtime.js';
 import type { TaskCenterUpdate } from '../../../shared/taskCenterSync.js';
+import type { WindowTarget } from '../../../shared/windowShare.js';
 
 const SESSION_TOKEN_KEY = 'bugflow.sessionToken';
 
@@ -85,4 +86,12 @@ export function clearSessionToken() {
 
 export function hasSessionToken() {
   return Boolean(sessionStorage.getItem(SESSION_TOKEN_KEY));
+}
+
+export function openWindowShare(target: WindowTarget, role: 'host' | 'viewer') {
+  const token = sessionStorage.getItem(SESSION_TOKEN_KEY);
+  if (!token) throw new ApiError('请登录个人账号', 401);
+  const socket = new WebSocket(realtimeUrl(new URL('/api/realtime', location.href)), realtimeProtocol);
+  socket.onopen = () => socket.send(JSON.stringify({ ...target, type: 'subscribe', channel: 'window-share', token, role }));
+  return socket;
 }
