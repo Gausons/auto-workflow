@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { ApiError, subscribeTaskCenterUpdates } from './client.js';
+import { apiRequest, ApiError, subscribeTaskCenterUpdates } from './client.js';
 
 class Socket extends EventTarget {
   static OPEN = 1;
@@ -57,4 +57,15 @@ it('recognizes authorization close codes even if the error frame was lost', asyn
   const running = subscribeTaskCenterUpdates(0, vi.fn(), new AbortController().signal);
   Socket.instances[0].dispatchEvent(new CloseEvent('close', { code: 4403 }));
   await expect(running).rejects.toMatchObject({ status: 403 });
+});
+
+it('requests compact history only for snapshot, delta and session reads', async () => {
+  const fetchMock = vi.fn(async (_path: string, _init: RequestInit) => Response.json({}));
+  vi.stubGlobal('fetch', fetchMock);
+  for (const path of ['/api/task-center', '/api/task-center/changes?since=1', '/api/agent-sessions?limit=10', '/api/agent-sessions/' + 'a'.repeat(64)]) {
+    await apiRequest(path);
+    expect(fetchMock.mock.calls.at(-1)?.[1].headers).toMatchObject({ 'X-Task-Center-View': 'compact' });
+  }
+  await apiRequest('/api/task-center', { method: 'POST' });
+  expect(fetchMock.mock.calls.at(-1)?.[1].headers).not.toHaveProperty('X-Task-Center-View');
 });

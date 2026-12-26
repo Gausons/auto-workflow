@@ -1,10 +1,10 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { agentDisplayName } from '../shared/agentLabels.js';
 import { taskContent, taskTitle } from '../shared/taskContent.js';
 import { isExecutionUnresolved } from '../shared/executionState.js';
 import { hostname } from 'node:os';
 import { localExecutionEnabled } from './localExecution.js';
-import { executionSession, nativeSessionKey, indexSessionResults, publicExecution, executionResult } from './sessionIdentity.js';
+import { syncedSessionId, executionSession, nativeSessionKey, indexSessionResults, publicExecution, executionResult } from './sessionIdentity.js';
 import { findCollaboration, requireFinishedCollaborationRuns } from './collaborationValidation.js';
 import { httpError } from './rbac.js';
 import { validateRemoteHistory, remoteHistorySummary } from './remoteHistory.js';
@@ -16,9 +16,9 @@ const contextKeys: Array<keyof TaskContext> = ['goal', 'constraints', 'decisions
 type InputRecord = Record<string, unknown>;
 interface TaskCenterDatabase {
   workspaceDevices?: { reserved(team: string, deviceId: string): boolean };
-  readTaskCenter(tenantId: string): TaskCenterData;
-  readTaskCenterChanges?(tenantId: string, since: number): { data: TaskCenterData; reset: boolean; changes: TaskCenterChangeIds };
-  mutateTaskCenter<T>(tenantId: string, update: (data: TaskCenterData) => T): T;
+  readTaskCenter(tenantId: string, options?: { compact: boolean }): TaskCenterData;
+  readTaskCenterChanges?(tenantId: string, since: number, compact?: boolean): { data: TaskCenterData; reset: boolean; changes: TaskCenterChangeIds };
+  mutateTaskCenter<T>(tenantId: string, update: (data: TaskCenterData) => T, historySelection?: string[]): T;
   stageRemoteSessionHistory(tenantId: string, sessionId: string, value: unknown): RemoteHistory | null;
   setRemoteSessionHistory(tenantId: string, sessionId: string, history: RemoteHistory | null): void;
 }
@@ -64,7 +64,6 @@ const text = (value: unknown, max = 12000) => {
 const required = (value: unknown, max = 12000) => { const s = text(value, max); if (!s) throw httpError(400, '请填写必填内容'); return s; };
 const find = <T extends { id: string }>(items: T[], id: unknown): T => { const item = items.find(v => v.id === id); if (!item) throw httpError(404, '记录不存在'); return item; };
 const now = () => new Date().toISOString();
-const sessionKey = (device: string, id: string) => createHash('sha256').update(`${device}\0${id}`).digest('hex');
 const online = (device: Device) => device.id === 'local' || Date.now() - Date.parse(device.lastSeen) < 90000;
 const event = (task: Task, message: string) => { task.events.unshift({ id: randomUUID(), at: now(), message }); task.updatedAt = now(); task.events = task.events.slice(0, 200); };
 const taskContext = (value: InputRecord | Partial<TaskContext> = {}, title = ''): TaskContext => {
@@ -72,6 +71,22 @@ const taskContext = (value: InputRecord | Partial<TaskContext> = {}, title = '')
   return Object.fromEntries(contextKeys.map(key => [key, text(record[key] ?? (key === 'goal' ? title : ''))])) as unknown as TaskContext;
 };
 const inputRecord = (value: unknown): InputRecord => isRecord(value) ? value : {};
+
+// Handoffs can reference multiple linked sources. Other task commands use at most
+// one existing history. Keep heartbeat input and ownership checks in the transaction.
+function commandHistoryIds(input: TaskCommand): string[] | undefined {
+  if (input.action === 'handoff') return undefined;
+  if (input.action !== 'heartbeat') return typeof input.sessionId === 'string' ? [input.sessionId.trim()] : [];
+  if (typeof input.deviceId !== 'string' || input.deviceId.length > 80 ||
+      !Array.isArray(input.sessions) || input.sessions.length > 100) return [];
+  const ids: string[] = [];
+  for (const s of input.sessions) {
+    if (isRecord(s) && typeof s.agent === 'string' && s.agent.length <= 80 && typeof s.nativeId === 'string' && s.nativeId.length <= 250) {
+      ids.push(syncedSessionId(input.deviceId.trim(), s.agent.trim(), s.nativeId.trim()));
+    }
+  }
+  return ids;
+}
 
 export function createTaskCenter({ database, tenantId, history, environment = {}, localHandoffAgents }: {
   database: TaskCenterDatabase; tenantId: string; history: TaskCenterHistory; environment?: Record<string, string | undefined>;
@@ -123,16 +138,18 @@ export function createTaskCenter({ database, tenantId, history, environment = {}
     if (!isRecord(rawInput)) throw httpError(400, '请求必须是对象');
     const input = rawInput as TaskCommand;
     if (input.context !== undefined && (!input.context || typeof input.context !== 'object' || Array.isArray(input.context))) throw httpError(400, '上下文格式无效');
-    const local = await catalog();
+    const heartbeat = input.action === 'heartbeat';
+    const historySelection = commandHistoryIds(input);
+    const local = heartbeat ? undefined : await catalog();
     // Only an explicit local handoff can require discovery. Read-only snapshots
     // and connector heartbeats must not start adapters on the server.
-    if (canExecuteLocally && localHandoffAgents && input.action === 'handoff' && input.deviceId === 'local' &&
+    if (local && canExecuteLocally && localHandoffAgents && input.action === 'handoff' && input.deviceId === 'local' &&
         typeof input.agent === 'string' && !local.device.agents.includes(input.agent)) {
       local.device.agents.push(...await localHandoffAgents());
     }
     return database.mutateTaskCenter(tenantId, data => {
-      const allSessions = [...local.sessions, ...data.sessions];
-      const allDevices = [local.device, ...data.devices];
+      const allSessions = local ? [...local.sessions, ...data.sessions] : data.sessions;
+      const allDevices = local ? [local.device, ...data.devices] : data.devices;
       const taskFor = () => find(data.tasks, input.taskId);
       const editable = (task: Task) => { if (input.revision !== task.revision) throw httpError(409, '任务已在其他位置更新，请刷新后重试'); };
       const requireIdleSource = (task: Task) => {
@@ -266,7 +283,7 @@ export function createTaskCenter({ database, tenantId, history, environment = {}
             const s = value;
             const nativeId = required(s.nativeId, 250), agent = required(s.agent, 80);
             if (!device.agents.includes(agent)) throw httpError(400, '会话 Agent 不属于设备');
-            const id = sessionKey(device.id, `${agent}:${nativeId}`);
+            const id = syncedSessionId(device.id, agent, nativeId);
             const createdAt = typeof s.createdAt === 'string' && Number.isFinite(Date.parse(s.createdAt)) ? new Date(s.createdAt).toISOString() : undefined;
             const updatedAt = typeof s.updatedAt === 'string' && Number.isFinite(Date.parse(s.updatedAt)) ? new Date(s.updatedAt).toISOString() : now();
             if (s.historyUpload !== undefined && s.remoteHistory !== undefined) throw httpError(400, '历史上传格式冲突');
@@ -337,16 +354,16 @@ export function createTaskCenter({ database, tenantId, history, environment = {}
         }
         default: throw httpError(400, '不支持的操作');
       }
-    });
+    }, historySelection);
   }
-  return { snapshot: async () => snapshot(await catalog()), command,
-    changes: async (since: number) => {
+  return { snapshot: async (compact = false) => snapshot(await catalog(), database.readTaskCenter(tenantId, { compact })), command,
+    changes: async (since: number, compact = false) => {
       const local = await catalog();
-      const change = database.readTaskCenterChanges?.(tenantId, since);
+      const change = database.readTaskCenterChanges?.(tenantId, since, compact);
       const view = snapshot(local, change?.data), changed = { ...change?.changes };
       // Alias metadata and execution status depend on other rows. Keep deltas
       // consistent with a fresh snapshot when those dependencies change.
-      if (changed.sessions?.length || changed.executions?.length) changed.sessions = [...new Set([...(changed.sessions || []), ...view.sessions.map(s => s.id)])];
+      if (changed.executions?.length) changed.sessions = [...new Set([...(changed.sessions || []), ...view.sessions.map(s => s.id)])];
       if (changed.executions?.length) changed.tasks = [...new Set([...(changed.tasks || []), ...view.tasks.map(task => task.id)])];
       return taskCenterDelta(view, since, changed, change?.reset ?? true);
     }

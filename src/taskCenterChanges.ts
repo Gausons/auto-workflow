@@ -1,3 +1,4 @@
+import { nativeSessionKey } from './sessionIdentity.js';
 import { taskCenterCollections, type TaskCenterChangeIds } from '../shared/taskCenterSync.js';
 import type { TaskCenterData } from '../shared/taskTypes.js';
 
@@ -24,11 +25,11 @@ export function changedTaskCenterIds(before: ReturnType<typeof taskCenterState>,
       const changed = new Set(ids), identities = new Set<string>();
       for (const [id, value] of [...previous, ...current]) if (changed.has(id)) {
         const session = JSON.parse(value) as TaskCenterData['sessions'][number];
-        identities.add(`${session.deviceId}:${session.nativeId}`);
+        identities.add(nativeSessionKey(session));
       }
       for (const [id, value] of [...previous, ...current]) {
         const session = JSON.parse(value) as TaskCenterData['sessions'][number];
-        if (identities.has(`${session.deviceId}:${session.nativeId}`)) ids.push(id);
+        if (identities.has(nativeSessionKey(session))) ids.push(id);
       }
     }
     if (ids.length) changes[key] = [...new Set(ids)];

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { historyTurnPage } from '../../../shared/historyTurns.js';
@@ -121,7 +121,8 @@ describe('HistoryPage', () => {
   });
 
   it('restores device, agent and project after remounting without persisting search or pagination', async () => {
-    const fetchMock = vi.fn().mockImplementation((path: string) => Promise.resolve(new Response(JSON.stringify(path.startsWith('/api/agent-sessions?') ? list : { permissions: ['read'] }))));
+    const identity = { tenant: { id: 'tenant-1' }, user: { id: 'user-1', username: 'owner' }, permissions: ['read'] };
+    const fetchMock = vi.fn(async (path: string) => Response.json(path.startsWith('/api/agent-sessions?') ? list : identity));
     vi.stubGlobal('fetch', fetchMock);
     renderHistory();
     const user = userEvent.setup();
@@ -323,6 +324,47 @@ describe('HistoryPage', () => {
     expect(document.querySelector('script')).toBeNull();
     expect(screen.queryByText(/部分记录损坏/)).toBeNull();
     if (deviceId === 'remote') expect(screen.getByText(/已同步第 11–14 条，共 14 条记录/)).toBeTruthy();
+  });
+
+  it('reuses the shell identity, recent snapshot and list when opening a conversation', async () => {
+    location.hash = '#history';
+    sessionStorage.setItem('bugflow.sessionToken', 'test-token');
+    const client = new QueryClient();
+    client.setQueryData(['app', 'bootstrap'], { permissions: ['read'] });
+    client.setQueryData(['task-center', 'snapshot'], { devices: [], sessions: [] });
+    const fetchMock = vi.fn(async (path: string) => Response.json(path.startsWith('/api/agent-sessions?') ? list
+      : { session, messages: [], total: 0, permissions: ['read'] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const page = (key: string) => <QueryClientProvider client={client}><HistoryPage key={key} /></QueryClientProvider>;
+    const view = render(page('list'));
+    await screen.findByRole('button', { name: /不可信标题/ });
+    location.hash = '#history/' + id;
+    view.rerender(page(id));
+    await screen.findByText('此会话暂无可显示的对话。');
+    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([
+      expect.stringMatching(/^\/api\/agent-sessions\?/), expect.stringContaining('/api/agent-sessions/' + id)
+    ]);
+  });
+
+  it('stops waiting on a stalled response and lets the user retry', async () => {
+    let attempts = 0;
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      if (!path.startsWith('/api/agent-sessions?')) return Response.json({ permissions: ['read'] });
+      if (++attempts > 1) return Response.json(list);
+      return new Promise<Response>((_, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal?.reason)));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.useFakeTimers();
+    try {
+      renderHistory();
+      expect(screen.getByText('正在读取历史会话…')).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_010); });
+    } finally { vi.useRealTimers(); }
+    expect((await screen.findByRole('alert')).textContent).toContain('读取历史会话超时');
+    expect(attempts).toBe(1);
+    await userEvent.setup().click(screen.getByRole('button', { name: '重试' }));
+    await screen.findByRole('button', { name: /不可信标题/ });
+    expect(attempts).toBe(2);
   });
 
   it('refreshes the list even when search filters have not changed', async () => {

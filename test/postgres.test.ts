@@ -53,7 +53,7 @@ test('PostgreSQL initializes new schemas, upgrades version 1, preserves data and
   assert.equal(upgraded.getTenant('default')?.id, 'default');
   upgraded.close();
   const check = rawDatabase(key);
-  assert.equal(Number(check.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()?.version), 15);
+  assert.equal(Number(check.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()?.version), 16);
   assert.equal(check.prepare("SELECT to_regclass(current_schema() || '.import_receipts') AS table_name").get()?.table_name, null);
   assert.equal(Number(check.prepare('SELECT count(*) AS count FROM remote_session_history').get()?.count), 0);
   assert.equal(Number(check.prepare('SELECT count(*) AS count FROM remote_session_images').get()?.count), 0);
@@ -74,7 +74,7 @@ test('version 15 preserves existing issue snapshots and starts their revisions a
   const raw = rawDatabase(key);
   try {
     raw.prepare('ALTER TABLE user_states DROP COLUMN revision').run();
-    raw.prepare('DELETE FROM schema_migrations WHERE version = 15').run();
+    raw.prepare('DELETE FROM schema_migrations WHERE version >= 15').run();
   } finally { raw.close(); }
   const upgraded = openDatabase(key);
   t.after(() => upgraded.close());
@@ -336,4 +336,35 @@ test('database rejects missing configuration and unsupported drivers', () => {
   assert.throws(() => openApplicationDatabase({}), /配置不完整/);
   assert.throws(() => openApplicationDatabase({ DATABASE_DRIVER: 'other' }), /仅支持 postgres/);
   assert.throws(() => postgresConfig({ PGHOST: 'localhost', PGUSER: 'user', PGPASSWORD: 'test', PGDATABASE: 'workflow_test', PGSCHEMA: 'invalid;schema' }), /PGSCHEMA/);
+});
+
+test('version 16 splits inline histories atomically, preserving order, text escapes and tenant boundaries', t => {
+  const key = randomUUID(), db = openDatabase(key);
+  for (const id of ['default', 'other']) db.createTenant({ id, token: id.repeat(43) });
+  db.close();
+  const raw = rawDatabase(key);
+  t.after(() => raw.close());
+  raw.prepare('DROP TABLE task_center_history_sessions').run();
+  raw.prepare('DELETE FROM schema_migrations WHERE version = 16').run();
+  const id = 'a'.repeat(64);
+  for (const tenant of ['default', 'other']) {
+    const sessions = [{ id, nativeId: 'native', deviceId: 'remote', agent: 'codex', recordMode: 'synced', excerpt: tenant + '\0\ud800' },
+      { id: 'managed', source: 'conversation', status: 'preparing' }];
+    raw.prepare('INSERT INTO task_centers VALUES (?, ?)').run(tenant, JSON.stringify({ syncVersion: 8, tasks: [], sessions, devices: [], handoffs: [] }));
+  }
+  const upgraded = openDatabase(key);
+  t.after(() => upgraded.close());
+  const original = upgraded.readTaskCenter('default');
+  raw.prepare('ALTER TABLE task_centers ADD CONSTRAINT block_split CHECK (payload LIKE \'%excerpt%\')').run();
+  assert.throws(() => upgraded.mutateTaskCenter('default', () => {}, []), { code: '23514' });
+  assert.deepEqual(upgraded.readTaskCenter('default'), original);
+  assert.equal(raw.prepare('SELECT count(*) AS n FROM task_center_history_sessions').get()?.n, 0);
+  raw.prepare('ALTER TABLE task_centers DROP CONSTRAINT block_split').run();
+  for (const tenant of ['default', 'other']) upgraded.mutateTaskCenter(tenant, () => {}, []);
+  assert.deepEqual(upgraded.readTaskCenter('default'), { ...original, syncVersion: 9 });
+  assert.equal(upgraded.readTaskCenter('other').sessions[0].excerpt, 'other\0\ud800');
+  assert.deepEqual(upgraded.readConversationSessionCandidates('default').map(s => s.id), ['managed']);
+  assert.equal(raw.prepare('SELECT count(*) AS n FROM task_center_history_sessions').get()?.n, 2);
+  raw.prepare('DELETE FROM task_center_history_sessions WHERE tenant_id = ?').run('default');
+  assert.throws(() => upgraded.readTaskCenter('default'), /同步会话缺失/);
 });

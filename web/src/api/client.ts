@@ -14,9 +14,12 @@ export class ApiError extends Error {
 export async function apiRequest<T>(path: string, init: RequestInit = {}, authorization?: string): Promise<T> {
   const sessionToken = sessionStorage.getItem(SESSION_TOKEN_KEY);
   const token = authorization ?? sessionToken;
+  const compactHistory = (!init.method || init.method === 'GET') &&
+    /^\/api\/(?:task-center(?:\/changes)?|agent-sessions(?:\/[a-f0-9]{64})?)(?:\?|$)/.test(path);
   const response = await fetch(path, {
     ...init,
     headers: {
+      ...(compactHistory ? { 'X-Task-Center-View': 'compact' } : {}),
       ...(init.body ? { 'Content-Type': 'application/json' } : {}),
       ...(init.headers || {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {})
@@ -92,6 +95,6 @@ export function openWindowShare(target: WindowTarget, role: 'host' | 'viewer') {
   const token = sessionStorage.getItem(SESSION_TOKEN_KEY);
   if (!token) throw new ApiError('请登录个人账号', 401);
   const socket = new WebSocket(realtimeUrl(new URL('/api/realtime', location.href)), realtimeProtocol);
-  socket.onopen = () => socket.send(JSON.stringify({ ...target, type: 'subscribe', channel: 'window-share', token, role }));
+  socket.onopen = () => socket.send(JSON.stringify({ ...target, type: 'subscribe', channel: 'window-share', token, role, frames: !!globalThis.crypto?.subtle }));
   return socket;
 }

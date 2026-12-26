@@ -82,6 +82,12 @@ npm install --global --prefix "$HOME/.workflow-data/connector-install" --registr
 
 其他配置沿用源码版。`WORKBENCH_DEVICE_NAME` 设置设备名，`WORKBENCH_SYNC_EXCERPTS=false` 关闭摘要、逐条历史记录和图片预览同步，`IDE_HISTORY_*` 配置历史来源。连接器不包含 Agent 可执行程序，也不复制用户业务仓库。
 
+### 在手机上查看 Mac 的 Agent 窗口
+
+macOS 14+ 的执行连接器支持个人账号的单窗口授权。需要登录桌面，并安装提供 Swift 和 macOS 14+ SDK 的 Xcode 命令行工具。用同一账号在手机打开 HTTPS 工作台，点「设备 → 目标电脑 → 窗口投屏 → 查看 Codex → 请求电脑授权」。在 Mac 上核对账号和来源，按系统提示选择一个应用窗口。电脑无需保持网页打开。
+
+授权最长一小时。若无人查看，连接器暂停发送画面。在 Mac 菜单栏点「窗口共享 → 停止共享窗口」，或在手机点「停止电脑共享」即可结束。将 `WORKBENCH_WINDOW_SHARING=false` 写入配置并重启连接器可以关闭此类请求。常驻模式在部署命令前设置该变量并重新部署。Windows 和 Linux 可从目标电脑的桌面浏览器手动共享窗口。
+
 ### 接入更多 Agent
 
 默认探测 Codex 和 Claude Code。要额外启用 Pi（`pi-acp`）和 DeepSeek Harness（`dsh --profile acp`），请在开发机安装所需的 Agent 和适配器并完成登录。生成命令前展开“额外启用 Agent”，勾选这两个工具。页面会追加 `--acp-agents=pi,deepseekharness`，仅与 `--connect` 一起使用。连接器将所选预设合并到终端已有的列表中，保留明确的禁用设置。
@@ -114,6 +120,6 @@ export ACP_AGENTS=pi,deepseekharness
 
 日常发布可在 GitHub **Actions → Release Agent → Run workflow** 选择 main 和 `patch` / `minor` / `major`。流程自动更新本包版本、提交并打标签，再启动现有 CI / CD 检查和 npm 发布；最终发布状态查看 CI / CD，而非仅看 Release Agent。main / 标签保护必须允许该机器人的推送，否则继续使用版本 PR 和手动标签，不绕过仓库规则。现有 npm Trusted Publisher 仍是 `ci-cd.yml`，无需更换。
 
-在工作台仓库运行 `pnpm agent:pack`，生成 `dist/device-agent/agent-workbench-connector-<版本>.tgz`。包内只包含编译后的连接器、说明、许可证和包元数据；上下文工作区代码已打包，无 `workspace:*` 运行时依赖，ACP SDK 和 Undici 由包管理器安装。源码改动后必须重新打包。
+在工作台仓库运行 `pnpm agent:pack`，生成 `dist/device-agent/agent-workbench-connector-<版本>.tgz`。包内包含编译后的连接器、Mac 单窗口采集脚本、说明、许可证和包元数据。上下文工作区代码已打包，无 `workspace:*` 运行时依赖，ACP SDK 和 Undici 由包管理器安装。源码改动后必须重新打包。
 
 CI / CD 在 `agent-vX.Y.Z` 标签推送后执行完整检查，再发布同一次构建的 tgz。标签版本必须与本包版本一致，提交必须已合入 main；PR 和普通 main 提交只打包不发布。发布使用独立的 GitHub `npm` Environment 和 npm Trusted Publisher（`Gausons/auto-workflow`、`ci-cd.yml`、Environment `npm`），首次发布也可配置临时 `NPM_TOKEN` Secret。具体初始化步骤见[连接器 npm 发布](https://github.com/Gausons/auto-workflow/blob/main/docs/operations.md#连接器-npm-发布)。本机 npm 登录状态不会传递给 CI；包版本一旦发布不能覆盖。安装或构建本身不会自动发布，也不会要求用户在安装机器上构建。

@@ -1,3 +1,4 @@
+import { syncedSessionId } from './sessionIdentity.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { httpError } from './rbac.js';
@@ -33,13 +34,15 @@ export function validateSessionImage(value: unknown): SessionImage {
 type Database = ReturnType<typeof import('./database.js').openDatabase>;
 export function createHistoryImages(database: Database, tenantId: string) {
   const session = (id: string): Session => {
-    const found = database.readTaskCenter(tenantId).sessions.find(item => item.id === id && item.deviceId !== 'local' && item.recordMode === 'synced');
+    const found = database.readTaskCenter(tenantId, { historyIds: [id] }).sessions.find(item => item.id === id && item.deviceId !== 'local' && item.recordMode === 'synced');
     if (!found) throw httpError(404, '会话不存在或未开启正文同步');
     return found;
   };
   return {
     upload(input: Record<string, unknown>, actor: Actor) {
       const image = validateSessionImage(input.image);
+      const ids = typeof input.deviceId === 'string' && typeof input.agent === 'string' && typeof input.nativeId === 'string'
+        ? [syncedSessionId(input.deviceId, input.agent, input.nativeId)] : [];
       return database.mutateTaskCenter(tenantId, data => {
         const device = data.devices.find(item => item.id === input.deviceId);
         if (!device || device.owner !== actor.id) throw httpError(403, '设备不存在或属于其他账号');
@@ -51,7 +54,7 @@ export function createHistoryImages(database: Database, tenantId: string) {
         database.saveRemoteSessionImage(tenantId, found.id, image);
         found.syncedImageCount = database.listRemoteSessionImages(tenantId, found.id, 0, 1).total;
         return { id: image.id };
-      });
+      }, ids);
     },
     list(id: string, params: URLSearchParams) {
       session(id);

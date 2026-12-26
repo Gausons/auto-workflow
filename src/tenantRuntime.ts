@@ -251,6 +251,7 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
       if (chat[2] === 'participants') { sendJson(res, 201, await groupChats.addParticipant(chat[1], input, actor)); return; }
       sendJson(res, 200, chat[2] === 'messages' ? await groupChats.send(chat[1], input, actor) : await groupChats.stop(chat[1], input, actor)); return;
     }
+    const compactHistory = req.headers['x-task-center-view'] === 'compact';
     if (url.pathname === '/api/task-center/device-state' && req.method === 'GET') {
       sendJson(res, 200, deviceControl.snapshot(url.searchParams, requestIdentity.getStore()!.user.id, requestIdentity.getStore()?.connectorDeviceId)); return;
     }
@@ -258,7 +259,7 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
       await deviceControl.serve(req, res, url.searchParams, requestIdentity.getStore()!.user.id); return;
     }
     if (url.pathname === '/api/task-center/changes' && req.method === 'GET') {
-      sendJson(res, 200, await taskCenter.changes(taskCenterSince(url.searchParams))); return;
+      sendJson(res, 200, await taskCenter.changes(taskCenterSince(url.searchParams), compactHistory)); return;
     }
     if (url.pathname === '/api/task-center/updates' && req.method === 'GET') {
       await taskCenterStream.serve(req, res, url.searchParams); return;
@@ -376,7 +377,7 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
       if (req.method === 'GET' && principal.scope === 'connector') {
         sendJson(res, 200, deviceControl.syncSnapshot(principal.user.id, principal.connectorDeviceId)); return;
       }
-      if (req.method === 'GET') { sendJson(res, 200, await taskCenter.snapshot()); return; }
+      if (req.method === 'GET') { sendJson(res, 200, await taskCenter.snapshot(compactHistory)); return; }
       const input = await readDeviceCommand();
       const target = input.action === 'ack' && input.status === 'received' ? workFor('handoff', input.handoffId, principal.user) : { services: deviceServices, actor: principal.user };
       if (input.action === 'heartbeat' && principal.connectorDeviceId && principal.connectorDeviceId !== input.deviceId) throw httpError(403, '连接器凭据属于其他设备');
@@ -400,9 +401,9 @@ export function createTenantRuntime({ database, tenant, environment, rootDir, de
     const continuation = continuationPath.exec(url.pathname);
     if (continuation && req.method === 'POST') { sendJson(res, 202, conversations.has(continuation[1]) ? await conversations.send(continuation[1], await readJson(req)) : await codexExecution.continueHistory(continuation[1], await readJson(req))); return; }
     if (continuation && req.method === 'GET') { sendJson(res, 200, conversations.has(continuation[1]) ? conversations.status(continuation[1]) : await codexExecution.historyExecution(continuation[1])); return; }
-    if (req.method === 'GET' && url.pathname === '/api/agent-sessions') { sendJson(res, 200, await conversations.historyList(url.searchParams)); return; }
+    if (req.method === 'GET' && url.pathname === '/api/agent-sessions') { sendJson(res, 200, await conversations.historyList(url.searchParams, compactHistory)); return; }
     const history = /^\/api\/agent-sessions\/([a-f0-9]{64})$/.exec(url.pathname);
-    if (req.method === 'GET' && history) { sendJson(res, 200, conversations.has(history[1]) ? conversations.detail(history[1], url.searchParams) : conversations.remoteDetail(history[1], url.searchParams) || await agentHistory.detail(history[1], url.searchParams)); return; }
+    if (req.method === 'GET' && history) { sendJson(res, 200, conversations.has(history[1]) ? conversations.detail(history[1], url.searchParams) : conversations.remoteDetail(history[1], url.searchParams, compactHistory) || await agentHistory.detail(history[1], url.searchParams)); return; }
     if (req.method === 'GET' && url.pathname === '/api/bootstrap') { sendJson(res, 200, getBootstrap()); return; }
     if (req.method === 'GET' && url.pathname === '/api/assignment/people') { sendJson(res, 200, { people: state.assignmentPeople }); return; }
     if (req.method === 'PUT' && url.pathname === '/api/assignment/people') {

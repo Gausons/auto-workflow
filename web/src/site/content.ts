@@ -122,6 +122,11 @@ export const docs: DocPage[] = [
         ['普通后台', '适用于 macOS、Linux、Windows PowerShell，也适合临时接入。上线后可关闭终端。', '进程退出、电脑重启或 24 小时设备会话到期。']
       ]) +
       '<p>两种模式均可用于 Google 登录账号，首次安装需要访问 npm 软件源。若设备在线却只显示“仅同步”，请检查下方的 Agent 配置和执行开关。</p>' },
+    { id: 'window', title: '在手机上查看电脑窗口', html: '<ol><li>手机登录同一账号的个人空间，打开<a href="/devices">设备</a>，在目标电脑的“窗口投屏”里点“查看 Codex”或其他 Agent。无需先创建任务。</li>' +
+      '<li>首次查看点“请求电脑授权”，在 Mac 上确认并选择一个应用窗口。需要 macOS 14+、Xcode 命令行工具和支持窗口请求的执行连接器。授权后电脑无需打开浏览器。</li>' +
+      '<li>在手机上切换 Agent、全屏或放大后拖动阅读。“会话 → 远程模式”会优先显示会话专属窗口，其次显示该电脑和 Agent 的默认窗口。</li></ol>' +
+      '<p>在 Windows、Linux 或旧版连接器上，用目标电脑打开“窗口投屏 → 用这台电脑的浏览器共享”，选择窗口并保持标签页打开。直连失败时，新版浏览器会改用加密中继。</p>' +
+      note('共享窗口内的全部内容都能被同一账号看到。只传画面，授权最长一小时。关闭查看会停止传输。要结束授权，请点“停止电脑共享”、Mac 菜单栏的“窗口共享”或电脑浏览器的“正在共享”。') },
     { id: 'agents', title: '检查 Agent 安装与登录', html: '<p>默认探测 Codex 和 Claude Code。要增加 Pi 和 DeepSeek Harness，请先在开发机安装、登录所需工具，在“连接设备 → 额外启用 Agent”勾选后生成部署命令。勾选项会通过 <code>--acp-agents</code> 追加到已有列表。也可在运行部署命令的同一终端设置下列变量，配置文件模式直接写入 <code>ACP_AGENTS=pi,deepseekharness</code>。</p>' +
       code('export ACP_AGENTS=pi,deepseekharness') +
       code("$env:ACP_AGENTS = 'pi,deepseekharness'", 'powershell') +
@@ -138,6 +143,7 @@ export const docs: DocPage[] = [
         ['<code>IDE_HISTORY_SCOPE=workspace</code>', '只扫描工作目录及子目录内的会话。单独指定工作目录不会收窄历史范围。'],
         ['<code>WORKBENCH_SYNC_EXCERPTS=false</code>', '关闭摘要、结构化历史正文和图片预览同步。会话标题、目录等元数据仍会上传。'],
         ['<code>WORKBENCH_EXECUTE_CODEX=false</code>', '关闭远端 Agent 执行，仅同步历史。配置文件模式下可加 --once 单次同步。'],
+        ['<code>WORKBENCH_WINDOW_SHARING=false</code>', '关闭 Mac 执行连接器的窗口授权请求。'],
         ['<code>WORKBENCH_DEVICE_NAME</code>', '设备显示名，默认为主机名。'],
         ['<code>WORKBENCH_DEVICE_DIR</code>', '可选状态目录，绑定工作台地址、空间与账号。迁移时使用原目录的绝对路径。']
       ]) +

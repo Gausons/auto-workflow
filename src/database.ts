@@ -1,3 +1,4 @@
+import { createTaskCenterHistory, taskCenterVersion } from './storage/taskCenterHistory.js';
 import { createSearchVectorStore } from './searchVectorStore.js';
 import { createDeviceControlState } from './storage/deviceControlState.js';
 import { createRemoteGitReadStore } from './storage/remoteGitReads.js';
@@ -23,14 +24,7 @@ export interface Tenant { id: string; name: string; createdAt?: string }
 export interface TenantSettings { config: Record<string, unknown>; assignmentPeople: unknown[] }
 type JsonRecord = Record<string, unknown>;
 type TransferUpdate = (data: TaskCenterData) => void;
-const emptyTaskCenter = '{"syncVersion":0,"tasks":[],"devices":[],"sessions":[],"handoffs":[]}';
 const record = (value: unknown): JsonRecord => value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
-const taskCenterVersion = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
-const parseTaskCenter = (value: unknown): TaskCenterData => {
-  const parsed = JSON.parse(String(value || emptyTaskCenter)) as TaskCenterData;
-  parsed.syncVersion = taskCenterVersion(parsed.syncVersion);
-  return parsed;
-};
 
 function readTaskCenterProjection<T>(project: () => T, readLegacy: () => T): T {
   try { return project(); }
@@ -48,25 +42,28 @@ export function openDatabase(environment: Record<string, string | undefined>) {
   const db: Connection = openPostgres(postgresConfig(environment));
   const taskCenterListeners = new Map<string, Set<(version: number, changes: TaskCenterChangeIds) => void>>();
   let pendingHistoryIds: Set<string> | null = null;
-  const readStoredCenter = (tenantId: string) => parseTaskCenter((db.prepare('SELECT payload FROM task_centers WHERE tenant_id = ?').get(tenantId) as { payload?: string } | undefined)?.payload);
+  const centers = createTaskCenterHistory(db);
 
   function readDevices(tenantId: string): Device[] {
-    const data = readStoredCenter(tenantId);
+    const { data } = centers.read(tenantId, []);
     return data.devices.map(device => ({ ...device, cardHidden: data.hiddenDeviceIds?.includes(device.id) || false }));
   }
   const identity = createIdentityStore(db, transaction, userId => {
     // Runs inside the role/disable transaction. Streams also reconcile these
     // version changes from PostgreSQL when membership is updated by another server.
-    for (const [team, devices] of workspaceDevices.revokeForUser(userId)) saveChange(team, readStoredCenter(team), { devices });
+    for (const [team, devices] of workspaceDevices.revokeForUser(userId)) saveChange(team, centers.read(team, []), { devices });
   });
   const workspaceDevices = createWorkspaceDevices(db, readDevices, mutateTaskCenter, identity.audit);
-  function readTaskCenter(tenantId: string) {
-    const data = readStoredCenter(tenantId);
+  function readTaskCenter(tenantId: string, options: { historyIds?: string[]; compact?: boolean } = {}) {
+    const { data } = centers.read(tenantId, options.historyIds, options.compact);
     data.devices.push(...workspaceDevices.devices(tenantId));
     return data;
   }
 
-  const deviceControl = createDeviceControlState(db, readTaskCenter);
+  const readTaskCenterVersion = (tenantId: string) => readTaskCenterProjection(() => taskCenterVersion(db.prepare(
+    "SELECT payload::json -> 'syncVersion' AS version FROM task_centers WHERE tenant_id = ?"
+  ).get(tenantId)?.version), () => centers.read(tenantId, []).data.syncVersion || 0);
+  const deviceControl = createDeviceControlState(db, id => readTaskCenter(id, { historyIds: [] }));
   const remoteGitReads = createRemoteGitReadStore(db, transaction);
 
   function transaction<T>(fn: () => T): T {
@@ -132,18 +129,21 @@ export function openDatabase(environment: Record<string, string | undefined>) {
     });
     return { skipped: false, users: snapshots.size };
   }
-  function saveChange(tenantId: string, data: TaskCenterData, changes: TaskCenterChangeIds) {
+  function saveChange(tenantId: string, center: ReturnType<typeof centers.read>, changes: TaskCenterChangeIds) {
+    const { data } = center;
     const version = data.syncVersion = (data.syncVersion || 0) + 1;
-    db.prepare('INSERT INTO task_centers VALUES (?, ?) ON CONFLICT(tenant_id) DO UPDATE SET payload = excluded.payload')
-      .run(tenantId, JSON.stringify({ ...data, devices: data.devices.filter(device => !device.sharedFromPersonal) }));
+    centers.save(tenantId, center, changes.sessions);
     db.prepare('INSERT INTO task_center_changes (tenant_id, version, changes) VALUES (?, ?, ?::jsonb)').run(tenantId, version, JSON.stringify(changes));
     db.prepare('DELETE FROM task_center_changes WHERE tenant_id = ? AND version <= ?').run(tenantId, version - taskCenterChangeRetention);
     return { tenantId, version, changes };
   }
-  function mutateTaskCenter<T>(tenantId: string, update: (data: TaskCenterData) => T): T {
+  function mutateTaskCenter<T>(tenantId: string, update: (data: TaskCenterData) => T, historySelection?: string[]): T {
     const sharedReads = new Map<string, { accountId: string; readId?: string }>();
     const { result, data, events } = transaction(() => {
-      const data = readTaskCenter(tenantId), before = taskCenterState(data), historyIds = new Set<string>();
+      const center = centers.read(tenantId, historySelection);
+      const { data } = center;
+      data.devices.push(...workspaceDevices.devices(tenantId));
+      const before = taskCenterState(data), historyIds = new Set<string>();
       pendingHistoryIds = historyIds;
       let result: T;
       try { result = update(data); } finally { pendingHistoryIds = null; }
@@ -157,7 +157,7 @@ export function openDatabase(environment: Record<string, string | undefined>) {
         const accountId = workspaceDevices.sharedDeviceAccount(tenantId, request.deviceId);
         if (accountId) sharedReads.set(request.deviceId, { accountId, readId: request.refsOnly === true ? request.workerId : undefined });
       }
-      const events = [saveChange(tenantId, data, changes)];
+      const events = [saveChange(tenantId, center, changes)];
       // Publish device metadata and the team delta in the heartbeat transaction.
       const teams = new Map<string, string[]>();
       for (const id of changes.devices || []) {
@@ -169,7 +169,7 @@ export function openDatabase(environment: Record<string, string | undefined>) {
           ids.push(id); teams.set(share.tenantId, ids);
         }
       }
-      for (const [team, devices] of teams) events.push(saveChange(team, readStoredCenter(team), { devices }));
+      for (const [team, devices] of teams) events.push(saveChange(team, centers.read(team, []), { devices }));
       return { result, data, events };
     });
     deviceControl.committed(tenantId, data, events[0]!.changes);
@@ -384,9 +384,7 @@ export function openDatabase(environment: Record<string, string | undefined>) {
     readDeviceGitState: deviceControl.readDeviceGitState,
     readLegacyGitRequest: deviceControl.readLegacyGitRequest,
     readDeviceControlState: deviceControl.readDeviceControlState,
-    readTaskCenterVersion: (tenantId: string) => readTaskCenterProjection(() => taskCenterVersion(db.prepare(
-      "SELECT payload::json -> 'syncVersion' AS version FROM task_centers WHERE tenant_id = ?"
-    ).get(tenantId)?.version), () => readTaskCenter(tenantId).syncVersion || 0),
+    readTaskCenterVersion,
     readConversationExecutionCandidates: (tenantId: string) => readTaskCenterProjection(() => {
       const rows = db.prepare(`
         SELECT job AS execution
@@ -426,19 +424,23 @@ export function openDatabase(environment: Record<string, string | undefined>) {
       WHERE tenant_id = ? AND room -> 'round' ->> 'status' = 'running'
       LIMIT 1
     `).get(tenantId)), () => Boolean(readTaskCenter(tenantId).groupChatRooms?.some(room => room.round?.status === 'running'))),
-    readTaskCenterChanges: (tenantId: string, since: number) => transaction(() => {
-      const data = readTaskCenter(tenantId), version = data.syncVersion || 0;
-      if (since === version) return { data, version, reset: false, changes: {} as TaskCenterChangeIds };
-      if (since > version || version - since > taskCenterChangeRetention) return { data, version, reset: true, changes: {} as TaskCenterChangeIds };
+    readTaskCenterChanges: (tenantId: string, since: number, compact = false) => transaction(() => {
+      const version = readTaskCenterVersion(tenantId);
+      const result = (reset: boolean, changes: TaskCenterChangeIds = {}) => {
+        const historyIds = reset || changes.executions?.length ? undefined : changes.sessions || [];
+        return { data: readTaskCenter(tenantId, { historyIds, compact }), version, reset, changes };
+      };
+      if (since === version) return result(false);
+      if (since > version || version - since > taskCenterChangeRetention) return result(true);
       const rows = db.prepare('SELECT version, changes FROM task_center_changes WHERE tenant_id = ? AND version > ? AND version <= ? ORDER BY version')
         .all(tenantId, since, version) as unknown as Array<{ version: number; changes: TaskCenterChangeIds }>;
-      if (rows.length !== version - since || rows.some((row, index) => row.version !== since + index + 1)) return { data, version, reset: true, changes: {} as TaskCenterChangeIds };
+      if (rows.length !== version - since || rows.some((row, index) => row.version !== since + index + 1)) return result(true);
       const changes: TaskCenterChangeIds = {};
       for (const key of taskCenterCollections) {
         const ids = [...new Set(rows.flatMap(row => row.changes[key] || []))];
         if (ids.length) changes[key] = ids;
       }
-      return { data, version, reset: false, changes };
+      return result(false, changes);
     }),
     mutateTaskCenter, workspaceDevices,
     bindConnectorDevice(token: string, deviceId: string) {
@@ -448,7 +450,7 @@ export function openDatabase(environment: Record<string, string | undefined>) {
     },
     otherDeviceActivity(tenantId: string, device: Device) {
       return workspaceDevices.otherSpaces(tenantId, device).map(id => {
-        const data = readStoredCenter(id);
+        const { data } = centers.read(id, []);
         return { executions: (data.executions || []).filter(job => job.deviceId === device.id),
           gitRequests: (data.gitRequests || []).filter(r => r.deviceId === device.id) };
       });

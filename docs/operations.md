@@ -125,6 +125,12 @@ docker exec auto-workflow-local node scripts/deploy/container-health.mjs
 
 数据库版本 14 为远端分支读取记录增加 `refs_only` 字段，已有请求保留完整统计。升级前请备份，旧版工作台无法直接使用版本 14 的数据库。先升级工作台，再更新并重启连接器，才能在远端跳过首次工作区扫描。
 
+数据库版本 16 将已同步的远程会话元数据与文本片段存入 `task_center_history_sessions`，任务中心按原顺序保存引用。升级前备份数据库并停掉旧版写入实例。每个空间首次成功写入时在同一事务中拆分旧记录，历史较多时这一次写入会较慢。回退旧程序需要配套的旧版数据库备份，恢复前请核对升级后的新增数据。
+
+网页读取 `GET /api/task-center`、增量 `/changes` 和 `/api/agent-sessions` 列表及详情时发送 `X-Task-Center-View: compact`，省略已有同步正文的远程会话片段。展开会话时通过详情接口读取正文。仅有片段的旧会话仍显示原文。未带该请求头的客户端继续获取完整字段。
+
+在测试环境运行 `node --import tsx scripts/testing/run.ts node scripts/testing/taskCenter.bench.ts` 可用 1,000 条模拟会话比较心跳、增量和快照的耗时及字节数。计时覆盖本机服务逻辑和隔离的 PostgreSQL，未计入公网传输与浏览器渲染。
+
 ## 分支读取性能验证
 
 安装 Playwright Chromium 后，单独运行以下测试，避免与其他高负载测试争用资源。

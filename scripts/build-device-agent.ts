@@ -20,4 +20,5 @@ await build({
   }
 });
 await copyFile(path.join(root, 'LICENSE'), path.join(outDir, 'LICENSE'));
+await copyFile(path.join(root, 'src/windowCapture.swift'), path.join(outDir, 'windowCapture.swift'));
 await chmod(path.join(outDir, 'agent.mjs'), 0o755);

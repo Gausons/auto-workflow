@@ -165,12 +165,91 @@ test('changes API enforces authentication, cursor validation, tenant isolation a
   if (!delta.reset) assert.equal(delta.changes.tasks?.upsert[0].title, 'first-only');
   const other = await fetch(base + '/api/task-center/changes?since=0', { headers: { Authorization: `Bearer ${b.token}` } });
   assert.equal((await other.text()).includes('first-only'), false);
+  const upload = await fetch(base + '/api/task-center', { method: 'POST', headers, body: JSON.stringify({
+    action: 'heartbeat', deviceId: 'remote', name: '测试设备', agents: ['codex'], sessions: [{
+      nativeId: 'remote-id', agent: 'codex', title: '历史', excerpt: '同步片段',
+      remoteHistory: { offset: 0, total: 1, sourcePartial: false, truncated: false, messages: [{ role: 'user', text: '原始正文' }] }
+    }]
+  }) });
+  assert.equal(upload.status, 200);
+  const full = await (await fetch(base + '/api/task-center', { headers })).json() as TaskCenterData;
+  const synced = full.sessions.find(item => item.nativeId === 'remote-id')!;
+  assert.equal(synced.excerpt, '同步片段');
+  const compact = { headers: { ...headers, 'X-Task-Center-View': 'compact' } };
+  for (const path of ['/api/task-center', '/api/task-center/changes?since=' + delta.version, '/api/agent-sessions']) {
+    const result = await fetch(base + path, compact);
+    assert.equal(result.status, 200);
+    const body = await result.text();
+    assert.ok(body.includes(synced.id));
+    assert.ok(!body.includes('同步片段'));
+  }
+  const detail = await fetch(base + '/api/agent-sessions/' + synced.id, compact);
+  assert.equal(detail.status, 200);
+  assert.ok((await detail.text()).includes('原始正文'));
   const abort = new AbortController();
   const stream = await fetch(base + '/api/task-center/updates?since=0', { headers, signal: abort.signal });
   const reader = stream.body!.getReader();
-  assert.ok(new TextDecoder().decode((await reader.read()).value).includes(`"version":${delta.version}`));
+  assert.ok(new TextDecoder().decode((await reader.read()).value).includes(`"version":${full.syncVersion}`));
   const next = reader.read();
   await app.close(); closed = true;
   assert.equal((await next).done, true);
   abort.abort();
+});
+
+test('scoped sync leaves unrelated histories untouched and replays compact and full views', async t => {
+  const { key, database, center } = fixture(t);
+  const raw = rawDatabase(key);
+  t.after(() => raw.close());
+  const item = (nativeId: string) => ({ nativeId, agent: 'codex', title: nativeId, excerpt: '原始片段' + nativeId,
+    remoteHistory: { offset: 0, total: 1, sourcePartial: false, truncated: false, messages: [{ role: 'user', text: '完整内容' }] } });
+  const beat = (sessions: unknown[]) => center.command({ action: 'heartbeat', deviceId: 'remote', name: '设备', agents: ['codex'], sessions }, actor);
+  await beat([item('first'), { ...item('legacy'), remoteHistory: undefined }, item('last')]);
+  const base = await center.snapshot(), compact = await center.snapshot(true);
+  assert.deepEqual(compact.sessions.map(s => s.excerpt), [undefined, '原始片段legacy', undefined]);
+  const revisions = () => raw.prepare('SELECT session_id, xmin::text AS revision FROM task_center_history_sessions WHERE tenant_id = ? ORDER BY session_id').all('default');
+  const original = revisions();
+  assert.equal(original.length, 2);
+  await beat([]);
+  assert.deepEqual(revisions(), original);
+  await beat([{ ...item('last'), title: '更新' }, item('new')]);
+  const first = base.sessions[0].id;
+  assert.deepEqual(revisions().find(row => row.session_id === first), original.find(row => row.session_id === first));
+  for (const [before, light] of [[base, false], [compact, true]] as const) {
+    const delta = await center.changes(before.syncVersion!, light);
+    assert.ok(!delta.reset);
+    assert.deepEqual(delta.changes.sessions?.upsert.map(s => s.nativeId), ['last', 'new']);
+    const replay = applyTaskCenterDelta(before, delta);
+    assert.deepEqual(replay.sessions, (await center.snapshot(light)).sessions);
+    assert.deepEqual(replay.sessions.map(s => s.nativeId), ['first', 'legacy', 'last', 'new']);
+  }
+  const reset = await center.changes(999, true);
+  assert.ok(reset.reset);
+  assert.equal(reset.snapshot.sessions[0].excerpt, undefined);
+  await beat([{ ...item('first'), remoteHistory: undefined }]);
+  assert.equal(revisions().some(row => row.session_id === first), false);
+  assert.equal((await center.snapshot(true)).sessions[0].excerpt, '原始片段first');
+  database.mutateTaskCenter('default', data => { data.sessions = []; });
+  assert.deepEqual(revisions(), []);
+});
+
+test('scoped history sync preserves managed aliases without redistributing other sessions', async t => {
+  const { database, center } = fixture(t);
+  const beat = (title: string, agents = ['codex', 'claude']) => center.command({ action: 'heartbeat', deviceId: 'remote', name: '设备', agents,
+    sessions: agents.map(agent => ({ nativeId: 'alias', agent, title,
+      remoteHistory: { offset: 0, total: 0, sourcePartial: false, truncated: false, messages: [] } })) }, actor);
+  await beat('原始');
+  const imported = (await center.snapshot()).sessions[0];
+  database.mutateTaskCenter('default', data => data.sessions.push(
+    { ...session('managed'), nativeId: 'alias', source: 'agentExecution' },
+    { ...session('other'), agent: 'claude', nativeId: 'alias', source: 'agentExecution' }));
+  const base = await center.snapshot();
+  await beat('新标题', ['codex']);
+  const delta = await center.changes(base.syncVersion!);
+  assert.ok(!delta.reset);
+  assert.deepEqual(delta.changes.sessions?.removed, [imported.id]);
+  assert.deepEqual(delta.changes.sessions?.upsert.map(s => s.historyId), [imported.id]);
+  assert.deepEqual(applyTaskCenterDelta(base, delta).sessions, (await center.snapshot()).sessions);
+  database.mutateTaskCenter('default', data => { data.sessions = data.sessions.filter(s => s.id !== 'managed'); });
+  const restored = applyTaskCenterDelta(base, await center.changes(base.syncVersion!));
+  assert.equal(restored.sessions.find(s => s.id === imported.id)?.title, '新标题');
 });

@@ -6,6 +6,45 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it('keeps a working WebRTC video direct and ignores its media events after a switch', () => {
+  vi.useFakeTimers();
+  const send = vi.fn(), close = vi.fn(), update = vi.fn();
+  let message!: (value: object) => void;
+  let play!: () => void;
+  vi.stubGlobal('sessionStorage', { getItem: () => 'test-token' });
+  vi.stubGlobal('WebSocket', class {
+    onmessage?: (event: MessageEvent) => void;
+    send = send;
+    close() {}
+    constructor() {
+      message = input => this.onmessage?.(new MessageEvent('message', { data: JSON.stringify(input) }));
+    }
+  });
+  vi.stubGlobal('RTCPeerConnection', class {
+    ontrack?: (event: { track: { kind: string; muted: boolean } }) => void;
+    close = close;
+    constructor() { play = () => this.ontrack?.({ track: { kind: 'video', muted: false } }); }
+  });
+  vi.stubGlobal('MediaStream', class {});
+  const leave = watchWindow({ deviceId: 'mac', agent: 'codex' }, update);
+  message({ type: 'paired', connection: 'one', canRelay: true, specific: false });
+  play();
+  vi.advanceTimersByTime(4000);
+  expect(send).not.toHaveBeenCalled();
+  expect(update.mock.lastCall?.[0].stream).toBeInstanceOf(MediaStream);
+  expect(update.mock.lastCall?.[0].specific).toBe(false);
+  message({ type: 'waiting' });
+  expect(close).toHaveBeenCalledOnce();
+  update.mockClear();
+  play();
+  expect(update).not.toHaveBeenCalled();
+  message({ type: 'paired', connection: 'two', canRelay: true, specific: true });
+  vi.advanceTimersByTime(3000);
+  expect(send).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ type: 'relay', connection: 'two' }));
+  leave();
+  expect(close).toHaveBeenCalledTimes(2);
+});
+
 it('retries a closing viewer once and cancels the retry on another session change', () => {
   vi.useFakeTimers();
   const sockets: Socket[] = [];

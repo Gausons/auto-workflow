@@ -48,6 +48,23 @@ test('device WebSocket authenticates in its first frame, handles heartbeat and r
   assert.equal(pongs, 1); stop.abort(); await running; assert.equal(feedback, undefined);
 });
 
+test('window requests need a ready connector and a valid target and never wake execution', { timeout: 5000 }, async t => {
+  const stop = new AbortController(), seen: string[] = [];
+  const request = { type: 'window-request', id: 'd62beedc-fc17-4556-9906-0649eb347632', agent: 'codex' };
+  const url = await socketServer(t, socket => socket.once('message', raw => {
+    assert.equal(JSON.parse(raw.toString()).windowPicker, true);
+    for (const input of [request, { type: 'ready', channel: 'device-control' },
+      { ...request, id: 'invalid' }, { ...request, agent: '../codex' }, request]) {
+      socket.send(JSON.stringify(input));
+    }
+  }));
+  let wakes = 0;
+  await connectDeviceUpdates({ url, token: 'test', deviceId: 'remote', signal: stop.signal, wake() { wakes++; },
+    onWindowRequest(id, agent) { seen.push(id, agent); stop.abort(); } });
+  assert.deepEqual(seen, [request.id, request.agent]);
+  assert.equal(wakes, 1, 'only the ready event should trigger reconciliation');
+});
+
 test('malformed device notifications reject without waking the worker', { timeout: 5000 }, async t => {
   const url = await socketServer(t, socket => socket.once('message', () => socket.send(JSON.stringify({ type: 'device-control', version: -1 }))));
   await assert.rejects(connectDeviceUpdates({ url, token: 'test', deviceId: 'remote', signal: new AbortController().signal,

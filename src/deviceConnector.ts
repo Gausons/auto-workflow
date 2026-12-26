@@ -8,6 +8,7 @@ import { defaultHistoryAdapters } from './agentHistory/adapters.js';
 import { createSessionDelivery } from './sessionDelivery/index.js';
 import { RemoteCodexWorker } from './remoteCodexWorker.js';
 import { runDeviceControl, watchDeviceUpdates } from './deviceControlClient.js';
+import { sendDeviceWindow, supportsWindowCapture } from './deviceWindow.js';
 import { retryDeviceConnection, withDeviceConnectionTimeout } from './deviceReconnect.js';
 import { deviceFetch } from './deviceTransport.js';
 import type { ExecutionFeedback, SendExecutionFeedback } from '../shared/realtime.js';
@@ -310,13 +311,16 @@ async function connectDevice({ environment = { ...process.env }, once = false, r
   const stateDir = await realpath(directory);
   await bindDeviceConnection(stateDir, connectionIdentity);
   const release = await onStateDirectory?.(stateDir, connectionIdentity);
-  try { await runAuthenticatedConnector({ environment, once, renewable, signal, onReady, defaults, base, token, stateDir }); }
+  const user = record(identity.user);
+  const windowAccount = !user.isWorkspaceMember && environment.WORKBENCH_WINDOW_SHARING !== 'false' && supportsWindowCapture(base)
+    ? typeof user.username === 'string' ? user.username : userId : undefined;
+  try { await runAuthenticatedConnector({ environment, once, renewable, signal, onReady, defaults, base, token, stateDir, windowAccount }); }
   finally { await release?.(); }
 }
 
-async function runAuthenticatedConnector({ environment, once, renewable, signal, onReady, defaults, base, token, stateDir }: {
+async function runAuthenticatedConnector({ environment, once, renewable, signal, onReady, defaults, base, token, stateDir, windowAccount }: {
   environment: Environment; once: boolean; renewable: boolean; signal?: AbortSignal; onReady?: ConnectorOptions['onReady'];
-  defaults: ReturnType<typeof deviceConnectorDefaults>; base: URL; token: string; stateDir: string;
+  defaults: ReturnType<typeof deviceConnectorDefaults>; base: URL; token: string; stateDir: string; windowAccount?: string;
 }) {
   let deviceId;
   try { deviceId = (await readFile(path.join(stateDir, 'id'), 'utf8')).trim(); }
@@ -438,6 +442,11 @@ async function runAuthenticatedConnector({ environment, once, renewable, signal,
         onControlsWake: wake => { wakeControls = wake; },
         onError: reportError,
         subscribe: (wake, signal) => watchDeviceUpdates({ url: new URL('/api/realtime', base), token, deviceId, signal, wake,
+          onWindowRequest: windowAccount ? (requestId, agent) => {
+            if (!heartbeatAgents.includes(agent)) return;
+            void sendDeviceWindow({ base, token, deviceId, account: windowAccount, requestId, agent, signal })
+              .catch(() => console.warn('无法建立窗口共享连接，请稍后重试'));
+          } : undefined,
           onFeedback: send => { feedback = send; },
           onReady: () => console.log('设备 WebSocket 已连接，正在核对控制状态并补报心跳'),
           onError: () => console.warn('设备 WebSocket 暂不可用，继续每 3 秒补查控制请求，执行回报保留待重连') }) }));

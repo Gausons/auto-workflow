@@ -18,7 +18,7 @@ import { httpError } from './rbac.js';
 import { remoteContinuationProject } from './remoteSession.js';
 import { paginateHistoryTurns } from './historyPagination.js';
 import { remoteHistorySummary } from './remoteHistory.js';
-import { executionMatchesSession, executionSession, sameNativeSession, sessionExecutionResult, publicExecution } from './sessionIdentity.js';
+import { executionMatchesSession, executionSession, nativeSessionKey, sameNativeSession, sessionExecutionResult, publicExecution } from './sessionIdentity.js';
 import { verifyBundle, verifySnapshot } from '@auto-workflow/context-engine';
 import { detachSnapshot, restoreDetachedSnapshot, verifyDetachedManifest, type DetachedManifest } from '@auto-workflow/context-engine/detached-bundle';
 
@@ -82,6 +82,24 @@ const matchingHistory = (data: TaskCenterData, session: Session) => data.session
 const workbenchJobs = (data: TaskCenterData, session: Session) => data.executions.filter(job =>
   executionMatchesSession(job, session) && job.sessionId === session.nativeId && job.cwd === session.cwd);
 
+function historyExecutions(data: TaskCenterData) {
+  const messages = new Map<string, number>();
+  const native = new Map<string, Execution[]>();
+  for (const job of data.executions || []) {
+    if (job.conversationId) {
+      messages.set(job.conversationId, (messages.get(job.conversationId) || 0) + (job.output ? 2 : 1));
+      continue;
+    }
+    const nativeId = job.sessionId || job.threadId;
+    if (!nativeId) continue;
+    const key = nativeSessionKey({ deviceId: job.deviceId, agent: job.agent || 'codex', nativeId });
+    const group = native.get(key) || [];
+    group.push(job);
+    native.set(key, group);
+  }
+  return { messages, native };
+}
+
 function workbenchSummary(data: TaskCenterData, session: Session, jobs: Execution[]): Session {
   const { excerpt, ...metadata } = sessionExecutionResult(session, { ...data, executions: jobs });
   return { ...metadata, agentLabel: session.agentLabel || agentDisplayName(session.agent), canContinue: false, partial: true, recordMode: undefined,
@@ -126,7 +144,8 @@ const messageText = (value: unknown, optional = false) => {
 
 export function createConversations({ database, tenantId, history, delivery, execution, contextRoot, summarize, vectorSearch, environment = {} }: ConversationServices) {
   const read = () => database.readTaskCenter(tenantId);
-  const managed = (id: string, data = read()) => data.sessions.find((session): session is ManagedSession => session.id === id && session.source === 'conversation');
+  const readManaged = () => database.readTaskCenter(tenantId, { historyIds: [] });
+  const managed = (id: string, data = readManaged()) => data.sessions.find((session): session is ManagedSession => session.id === id && session.source === 'conversation');
   const remoteSource = (session: ManagedSession, data: TaskCenterData): RemoteContextHandoff => {
     let id = session.sourceSessionId;
     let sourceFreezeId = session.id;
@@ -232,30 +251,34 @@ export function createConversations({ database, tenantId, history, delivery, exe
   const service = {
     close() { closed = true; },
     has: (id: string) => Boolean(managed(id)),
-    list() { return read().sessions.filter(session => session.source === 'conversation'); },
-    async historyList(params = new URLSearchParams()) {
+    list() { return readManaged().sessions.filter(session => session.source === 'conversation'); },
+    async historyList(params = new URLSearchParams(), compact = false) {
       const offset = Number(params.get('offset') || 0), limit = Number(params.get('limit') || 30);
       if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw httpError(400, '分页参数无效');
       const q = (params.get('q') || '').trim().toLowerCase(), agent = params.get('agent') || '', workspace = params.get('workspace') || '', deviceId = params.get('deviceId') || '';
       if (q.length > 200) throw httpError(400, '搜索词不能超过 200 字符');
       if (deviceId && !/^[a-zA-Z0-9_-]{1,80}$/.test(deviceId)) throw httpError(400, '设备标识无效');
-      const catalog = await history.catalog(), data = read();
+      const catalog = await history.catalog(), data = database.readTaskCenter(tenantId, { compact });
       const continued = data.sessions.filter(session => session.source === 'conversation');
-      const nativeKeys = new Set(continued.filter(session => session.nativeId).map(session => `${session.deviceId}:${session.agent}:${session.nativeId}`));
-      const stored = data.sessions.filter(session => (session.deviceId !== 'local' || workbenchHistory(session)) && session.source !== 'conversation' && !nativeKeys.has(`${session.deviceId}:${session.agent}:${session.nativeId}`))
-        .filter(session => !executionSession(session) || !matchingHistory(data, session));
+      const nativeKeys = new Set(continued.filter(session => session.nativeId).map(nativeSessionKey));
+      const imported = new Set(data.sessions.filter(session => session.nativeId && session.source !== 'conversation' && !executionSession(session)).map(nativeSessionKey));
+      const stored = data.sessions.filter(session => (session.deviceId !== 'local' || workbenchHistory(session)) && session.source !== 'conversation' && !nativeKeys.has(nativeSessionKey(session)))
+        .filter(session => !executionSession(session) || !imported.has(nativeSessionKey(session)));
+      const { messages, native } = historyExecutions(data);
       const added = [...continued, ...stored].flatMap(session => {
         const fields = { sessionId: session.nativeId, workspaces: session.cwd ? [session.cwd] : [], model: session.model || '', branch: session.branch || '' };
+        const executions = native.get(nativeSessionKey(session));
         if (workbenchHistory(session)) {
-          const jobs = workbenchJobs(data, session);
+          const jobs = executions ? workbenchJobs({ ...data, executions }, session) : [];
           return jobs.length ? [{ ...workbenchSummary(data, session, jobs), ...fields }] : [];
         }
         const conversation = session.source === 'conversation';
-        return [{ ...remoteHistorySummary(conversation ? session : sessionExecutionResult(session, data)), ...fields,
+        const result = !conversation && executions ? sessionExecutionResult(session, { ...data, executions }) : session;
+        return [{ ...remoteHistorySummary(result), ...fields,
           recordMode: conversation ? undefined : session.recordMode === 'synced' ? 'synced' as const : 'excerpt' as const,
-          messageCount: conversation ? currentMessages(jobsFor(data, session.id)).length : session.syncedRange?.total ?? (session.excerpt ? 1 : 0) }];
+          messageCount: conversation ? messages.get(session.id) ?? 0 : session.syncedRange?.total ?? (session.excerpt ? 1 : 0) }];
       });
-      const sessions = [...catalog.sessions.filter(session => !nativeKeys.has(`local:${session.agent}:${session.sessionId}`)).map(session => ({ ...session, deviceId: 'local' })), ...added];
+      const sessions = [...catalog.sessions.filter(session => !nativeKeys.has(nativeSessionKey({ deviceId: 'local', agent: session.agent, nativeId: session.sessionId }))).map(session => ({ ...session, deviceId: 'local' })), ...added];
       const providers = [...(catalog.providers || [])];
       for (const session of added) if (!providers.some(provider => provider.id === session.agent)) {
         const label = isAdditionalAcpAgent(session.agent) ? agentDisplayName(session.agent) : session.agentLabel || session.agent;
@@ -282,7 +305,7 @@ export function createConversations({ database, tenantId, history, delivery, exe
       const byId = new Map(candidates.map(session => [session.id, session]));
       let matches = search ? search.ids.flatMap(id => byId.get(id) || []) : candidates.filter(session => !q || text(session).toLowerCase().includes(q));
       if (search) {
-        const current = await history.catalog(), saved = read();
+        const current = await history.catalog(), saved = database.readTaskCenter(tenantId, { compact: true });
         const visible = new Map([...current.sessions, ...saved.sessions.filter(session => session.source === 'conversation' || session.deviceId !== 'local' || workbenchHistory(session))].map(session => [session.id, session]));
         matches = matches.filter(session => {
           const live = visible.get(session.id);
@@ -293,8 +316,8 @@ export function createConversations({ database, tenantId, history, delivery, exe
         ...(params.get('includeFilters') === '1' && { deviceFilters: historyDeviceFilters(sessions, devices, labels) }),
         sessions: matches.slice(offset, offset + limit), total: matches.length, offset, limit, providers, devices, agents, scope: catalog.scope, workspace, workspaces: workspaceCounts(counts) };
     },
-    remoteDetail(id: string, params = new URLSearchParams()) {
-      const data = read();
+    remoteDetail(id: string, params = new URLSearchParams(), compact = false) {
+      const data = database.readTaskCenter(tenantId, { compact });
       const source = data.sessions.find(session => session.id === id && (session.deviceId !== 'local' || workbenchHistory(session)) && session.source !== 'conversation');
       if (!source) return null;
       const body = executionSession(source) ? matchingHistory(data, source) || source : source;
@@ -320,7 +343,7 @@ export function createConversations({ database, tenantId, history, delivery, exe
       return { session: { ...s, recordMode: 'excerpt' as const, sessionId: s.nativeId, canContinue: Boolean(remoteContinuationProject(data, s)), partial: true }, messages: messages.slice(offset, offset + limit), total: messages.length, offset, limit };
     },
     detail(id: string, params = new URLSearchParams()) {
-      const data = read(), session = managed(id, data);
+      const data = database.readTaskCenter(tenantId, { compact: true }), session = managed(id, data);
       if (!session) throw httpError(404, '会话不存在');
       const offset = Number(params.get('offset') || 0), limit = Number(params.get('limit') || 100);
       if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw httpError(400, '分页参数无效');

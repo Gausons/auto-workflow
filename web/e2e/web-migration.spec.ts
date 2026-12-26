@@ -1500,6 +1500,7 @@ test('the open new-task picker offers Codex as soon as the same device reports i
 });
 
 test('remote mode follows session windows and releases the previous video without recapturing', async ({ browser, page, request }, info) => {
+  test.setTimeout(60_000);
   const username = 'owner';
   const account = await request.post('/api/auth/login', { data: { username, password } });
   expect(account.ok()).toBeTruthy();
@@ -1534,9 +1535,12 @@ test('remote mode follows session windows and releases the previous video withou
   await page.goto('/devices');
   const card = page.getByRole('article', { name: '投屏开发机' });
   await card.getByText('窗口投屏').click();
+  await card.getByText('用这台电脑的浏览器共享').click();
   await card.getByRole('button', { name: 'Codex', exact: true }).click();
-  await card.getByRole('button', { name: /Claude/ }).click();
+  await card.getByRole('button', { name: 'Claude Code', exact: true }).click();
   await expect(page.getByText('正在共享 2 个窗口')).toBeVisible();
+  await card.getByRole('button', { name: '查看 Codex' }).click();
+  await expect(page.getByText('正在共享此窗口，可在手机上查看。')).toBeVisible();
 
   const context = await browser.newContext();
   try {
@@ -1546,11 +1550,13 @@ test('remote mode follows session windows and releases the previous video withou
     await viewer.goto('/history');
     await viewer.getByRole('button', { name: '远程模式', exact: true }).click();
     const pick = async (index: number) => viewer.getByRole('button', { name: new RegExp('投屏会话' + index) }).click();
-    const video = viewer.locator('video');
+    // Direct WebRTC uses a video element. On networks blocking peer traffic
+    // the same authorized window is received as encrypted image frames.
+    const video = viewer.locator('video, img[alt$=" 远程窗口"]');
     async function checkColour(channel: number) {
-      await expect(video).toBeVisible();
-      await expect.poll(() => video.evaluate((v: HTMLVideoElement) => {
-        if (!v.videoWidth) return -1;
+      await expect(video).toBeVisible({ timeout: 10_000 });
+      await expect.poll(() => video.evaluate((v: HTMLVideoElement | HTMLImageElement) => {
+        if (!(v instanceof HTMLVideoElement ? v.videoWidth : v.naturalWidth)) return -1;
         const ctx = document.createElement('canvas').getContext('2d')!;
         ctx.drawImage(v, 0, 0);
         const rgb = Array.from(ctx.getImageData(88, 88, 1, 1).data).slice(0, 3);
@@ -1558,6 +1564,8 @@ test('remote mode follows session windows and releases the previous video withou
       })).toBe(channel);
     }
     await pick(0);
+    await checkColour(0);
+    await page.getByRole('button', { name: '关闭查看' }).click();
     await checkColour(0);
     await pick(1);
     await checkColour(2);

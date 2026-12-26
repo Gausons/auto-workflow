@@ -85,9 +85,10 @@ test('a different tenant or account cannot replace an existing service in the sa
   assert.deepEqual(await configuration(), registrations[0]);
 });
 
-test('service profiles retain configured ACP launch settings without unrelated credentials or unregistered commands', async t => {
+test('service profiles retain window sharing opt-out and ACP settings without unrelated credentials or unregistered commands', async t => {
   const { install, configuration } = await fixture(t);
   const settings = {
+    WORKBENCH_WINDOW_SHARING: 'false',
     ACP_ENABLED: 'true', ACP_AGENTS: 'pi,deepseekharness,my-agent',
     ACP_PI_EXECUTABLE: './tools/pi adapter', ACP_PI_ARGS: '[]',
     ACP_DEEPSEEKHARNESS_ENABLED: 'false',

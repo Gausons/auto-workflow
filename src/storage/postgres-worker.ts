@@ -109,6 +109,10 @@ async function initialize() {
       await client.query(readFileSync(new URL('../../migrations/postgres/015_issue_state_revision.sql', import.meta.url), 'utf8'));
       await client.query(`INSERT INTO "${schema}".schema_migrations VALUES (15)`);
     }
+    if (version < 16) {
+      await client.query(readFileSync(new URL('../../migrations/postgres/016_task_center_history.sql', import.meta.url), 'utf8'));
+      await client.query(`INSERT INTO "${schema}".schema_migrations VALUES (16)`);
+    }
     await client.query('COMMIT');
   } catch (error) { await client.query('ROLLBACK'); throw error; }
 }

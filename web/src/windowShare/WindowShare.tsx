@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { agentDisplayName } from '../../../shared/agentLabels.js';
 import type { Device, Session } from '../../../shared/taskTypes.js';
 import type { WindowTarget } from '../../../shared/windowShare.js';
-import { captureWindow, connectWindow, watchWindow, type ShareState } from './stream.js';
+import { captureWindow, connectWindow, watchWindow, type ShareState, type WindowFrame } from './stream.js';
 import styles from './WindowShare.module.css';
 
 interface Source {
@@ -105,30 +105,122 @@ function SourceButton({ target, label, children }: { target: WindowTarget; label
   </button>;
 }
 
-export function DeviceWindows({ device, agents }: { device: Device; agents: string[] }) {
-  const sharing = useContext(ShareContext);
-  if (!sharing || !agents.length || device.sharedFromPersonal || (device.id !== 'local' && device.owner !== sharing.owner)) return null;
-  return <details className={styles.setup + ' ' + styles.deviceSetup}>
-    <summary>窗口投屏</summary>
-    <p>在开发机上为每个 Agent 选择一次窗口。同一账号在「会话」中开启远程模式后，画面自动跟随会话。请保持此标签页打开，最长共享一小时。</p>
-    <div>{agents.map(agent => <SourceButton key={agent} target={{ agent, deviceId: device.id }}
-      label={`${device.name} · ${agentDisplayName(agent)}`}>{agentDisplayName(agent)}</SourceButton>)}</div>
-  </details>;
+function DesktopOnly({ children }: { children: ReactNode }) {
+  const [desktop, setDesktop] = useState(false);
+  useEffect(() => {
+    if (!navigator.mediaDevices?.getDisplayMedia || !window.matchMedia) return;
+    const media = window.matchMedia('(min-width: 861px) and (pointer: fine)');
+    const change = () => setDesktop(media.matches);
+    change();
+    media.addEventListener('change', change);
+    return () => media.removeEventListener('change', change);
+  }, []);
+  return desktop ? children : null;
 }
 
-function LiveWindow({ stream, label }: { stream: MediaStream; label: string }) {
+export function DeviceWindows({ device, agents }: { device: Device; agents: string[] }) {
+  const sharing = useContext(ShareContext);
+  const [selected, setSelected] = useState('');
+  const offline = device.id !== 'local' && !device.online;
+  useEffect(() => {
+    if (offline || !agents.includes(selected)) setSelected('');
+  }, [offline, agents, selected]);
+  if (!sharing || !agents.length || device.sharedFromPersonal || (device.id !== 'local' && device.owner !== sharing.owner)) return null;
+  return <>
+    <details className={styles.setup + ' ' + styles.deviceSetup}>
+      <summary>窗口投屏</summary>
+      {offline ? <p>电脑已离线，重新连接后可查看窗口。</p> : <>
+        <DesktopOnly><p>在手机上登录同一账号，进入「设备」选择这台电脑和 Agent。首次查看需在电脑上授权。</p></DesktopOnly>
+        <div className={styles.viewActions}>{agents.map(agent => <button key={agent} type="button" onClick={() => setSelected(agent)}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+            <path d="M2 12Q12 -3 22 12Q12 27 2 12Z" /><circle cx="12" cy="12" r="3" />
+          </svg>查看 {agentDisplayName(agent)}
+        </button>)}</div>
+        <DesktopOnly><details className={styles.manual}>
+          <summary>用这台电脑的浏览器共享</summary>
+          <p>仅在 {device.name} 上使用。选择这台电脑的应用窗口后，保持此页打开。仅同一账号可查看，最长一小时。直连失败时使用加密中继。</p>
+          <div>{agents.map(agent => <SourceButton key={agent} target={{ agent, deviceId: device.id }}
+            label={`${device.name} · ${agentDisplayName(agent)}`}>{agentDisplayName(agent)}</SourceButton>)}</div>
+        </details></DesktopOnly>
+      </>}
+    </details>
+    {selected && !offline && agents.includes(selected) && <DeviceViewer device={device} agent={selected} agents={agents} select={setSelected} />}
+  </>;
+}
+
+function DeviceViewer({ device, agent, agents, select }: { device: Device; agent: string; agents: string[]; select(agent: string): void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const target = { deviceId: device.id, agent };
+  const local = useContext(ShareContext)?.sources.find(item => item.key === keyFor(target));
+  useEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  return <dialog ref={dialog} className={styles.viewer} aria-label={device.name + ' 的 Agent 窗口'} onCancel={() => select('')}>
+    <header>
+      <strong title={device.name}>{device.name}</strong>
+      <select aria-label="切换 Agent" value={agent} onChange={event => select(event.target.value)}>
+        {agents.map(id => <option key={id} value={id}>{agentDisplayName(id)}</option>)}
+      </select>
+      <button type="button" onClick={() => select('')} aria-label="关闭查看">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6" /></svg>
+      </button>
+    </header>
+    {local ? <>
+      <div className={styles.status} role="status">正在共享此窗口，可在手机上查看。</div>
+      <LiveWindow key={local.key} stream={local.stream} label={agentDisplayName(agent) + ' 本机窗口'} />
+    </> : <RemoteFeed target={target} key={agent} />}
+  </dialog>;
+}
+
+function LiveWindow({ stream, frame, label }: { stream?: MediaStream; frame?: WindowFrame; label: string }) {
   const video = useRef<HTMLVideoElement>(null);
+  const image = useRef<HTMLImageElement>(null);
+  const [ratio, setRatio] = useState(1);
+  const [zoom, setZoom] = useState(1);
   const [expanded, setExpanded] = useState(false);
   useEffect(() => {
+    if (!stream) return;
     const element = video.current!;
+    const resize = () => { if (element.videoHeight) setRatio(element.videoWidth / element.videoHeight); };
+    element.addEventListener('resize', resize);
     element.srcObject = stream;
-    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') setExpanded(false); };
-    window.addEventListener('keydown', escape);
-    return () => { element.srcObject = null; window.removeEventListener('keydown', escape); };
+    return () => { element.removeEventListener('resize', resize); element.srcObject = null; };
   }, [stream]);
+  useEffect(() => {
+    if (!frame) return;
+    const url = URL.createObjectURL(frame.image);
+    image.current!.src = url;
+    return () => URL.revokeObjectURL(url);
+  }, [frame]);
+  useEffect(() => {
+    if (!expanded) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { event.preventDefault(); setExpanded(false); }
+    };
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, [expanded]);
+  // Enlarge the fitted image, leaving letterboxing outside the scroll range.
+  const size = zoom * 100;
   return <div className={styles.stage} data-expanded={expanded}>
-    <video ref={video} autoPlay playsInline muted aria-label={label} />
-    <button type="button" onClick={() => setExpanded(!expanded)}>{expanded ? '退出全屏' : '全屏'}</button>
+    <div className={styles.viewport}>
+      <div style={{ width: `max(100%, min(${size}cqw, ${size * ratio}cqh))`,
+        height: `max(100%, min(${size}cqh, ${size / ratio}cqw))` }}>
+        {frame ? <img ref={image} alt={label} draggable={false} onLoad={({ currentTarget }) => {
+          setRatio(currentTarget.naturalWidth / currentTarget.naturalHeight);
+          frame.loaded();
+        }} onError={frame.failed} /> :
+          <video ref={video} autoPlay playsInline muted aria-label={label} />}
+      </div>
+    </div>
+    <div className={styles.tools}>
+      <button type="button" aria-label="缩小" disabled={zoom === 1} onClick={() => setZoom(zoom - 1)}>−</button>
+      <button type="button" aria-label="适应窗口" onClick={() => setZoom(1)}>{zoom}×</button>
+      <button type="button" aria-label="放大" disabled={zoom === 4} onClick={() => setZoom(zoom + 1)}>＋</button>
+      <button type="button" onClick={() => setExpanded(!expanded)}>{expanded ? '退出全屏' : '全屏'}</button>
+    </div>
   </div>;
 }
 
@@ -142,10 +234,21 @@ function RemoteFeed({ target }: { target: WindowTarget }) {
     catch (failure) { setState({ message: problem(failure), error: true }); }
   }, [deviceId, agent, sessionId, retry]);
   return <>
-    <div className={styles.status} role="status">{state.stream ? (state.specific ? '会话专属窗口' : 'Agent 默认窗口') : state.message}
+    <div className={styles.status} data-live={!!(state.frame || state.stream)} role="status">
+      {!sessionId && state.request && <div className={styles.requestTitle}>
+        <svg viewBox="0 0 72 52" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" aria-hidden="true">
+          <rect x="3" y="5" width="49" height="34" rx="5" /><path d="M27 39v7m-11 0h22M17 22h19m-6-6 6 6-6 6" />
+          <rect x="45" y="16" width="23" height="34" rx="4" fill="var(--bg)" /><path d="M55 45h3" />
+        </svg>
+        查看 {agentDisplayName(agent)} 窗口
+      </div>}
+      <span>{state.stream ? (state.specific ? '会话专属窗口' : 'Agent 默认窗口') : state.message}</span>
+      {state.request && <button type="button" onClick={state.request}>请求电脑授权</button>}
+      {state.frame && <small>加密中继</small>}
+      {state.frame?.stopSharing && <button type="button" onClick={state.frame.stopSharing}>停止电脑共享</button>}
       {state.error && <button type="button" onClick={() => setRetry(value => value + 1)}>重试</button>}
     </div>
-    {state.stream && <LiveWindow stream={state.stream} label={agentDisplayName(agent) + ' 远程窗口'} />}
+    {(state.stream || state.frame) && <LiveWindow stream={state.stream} frame={state.frame} label={agentDisplayName(agent) + ' 远程窗口'} />}
   </>;
 }
 
@@ -160,14 +263,14 @@ export function SessionWindow({ session, id }: { session: Session; id: string })
   const local = sharing.sources.find(item => item.key === keyFor(target)) || sharing.sources.find(item => item.key === keyFor(base));
   return <section className={styles.projection} aria-label="会话投屏">
     <div className={styles.bar}><strong>{label} · 跟随会话</strong>
-      <details className={styles.setup}>
+      <DesktopOnly><details className={styles.setup}>
         <summary>共享本机窗口</summary>
-        <p>仅向同一账号投屏，最长一小时。选「仅此会话」可为同一 Agent 的不同会话指定独立窗口。</p>
+        <p>仅向同一账号投屏，最长一小时。直连失败时使用加密中继。选「仅此会话」可为同一 Agent 的不同会话指定独立窗口。</p>
         <div>
           <SourceButton target={target} label={`${label} · ${session.title}`}>仅此会话</SourceButton>
           <SourceButton target={base} label={`${label} · ${deviceId}`}>此 Agent 的默认窗口</SourceButton>
         </div>
-      </details>
+      </details></DesktopOnly>
     </div>
     {local ? <LiveWindow stream={local.stream} label={label + ' 本机窗口'} /> : <RemoteFeed target={target} key={keyFor(target)} />}
   </section>;

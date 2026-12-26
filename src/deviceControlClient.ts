@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { realtimeEvent, realtimeMaxPayload, realtimeProtocol, realtimeUrl, type SendExecutionFeedback } from '../shared/realtime.js';
+import { parseWindowTarget } from '../shared/windowShare.js';
 import { createDeviceReconnectBackoff } from './deviceReconnect.js';
 import { openDeviceSocket } from './deviceTransport.js';
 
@@ -9,6 +10,7 @@ const gitReadId = (value: unknown) => typeof value === 'string' && /^[a-f0-9-]{3
 export async function connectDeviceUpdates(options: {
   url: URL; token: string; deviceId: string; signal: AbortSignal; wake: WakeDevice;
   onFeedback?: (send: SendExecutionFeedback | undefined) => void; onReady?: () => void;
+  onWindowRequest?: (requestId: string, agent: string) => void;
 }) {
   if (options.signal.aborted) return;
   const socket = openDeviceSocket(realtimeUrl(options.url), realtimeProtocol);
@@ -37,7 +39,8 @@ export async function connectDeviceUpdates(options: {
       catch (error) { clearTimeout(timeout); pending.delete(id); fail(error instanceof Error ? error : new Error('执行回报发送失败')); }
     });
     const abort = () => finish();
-    const open = () => socket.send(JSON.stringify({ type: 'subscribe', channel: 'device-control', token: options.token, deviceId: options.deviceId }));
+    const open = () => socket.send(JSON.stringify({ type: 'subscribe', channel: 'device-control', token: options.token,
+      deviceId: options.deviceId, windowPicker: options.onWindowRequest ? true : undefined }));
     const message = (event: Event) => {
       try {
         clearTimeout(timer); timer = setTimeout(() => finish(new Error('设备实时连接心跳超时')), 45_000);
@@ -54,6 +57,13 @@ export async function connectDeviceUpdates(options: {
           return;
         }
         if (input.type === 'error' && 'status' in input && typeof input.status === 'number') throw Object.assign(new Error('message' in input ? String(input.message) : '设备实时连接失败'), { status: input.status });
+        if (input.type === 'window-request') {
+          const target = parseWindowTarget({ deviceId: options.deviceId, agent: 'agent' in input ? input.agent : null });
+          if (ready && target && 'id' in input && typeof input.id === 'string' && /^[a-f0-9-]{36}$/.test(input.id)) {
+            options.onWindowRequest?.(input.id, target.agent);
+          }
+          return;
+        }
         if (input.type === 'report-ack' && 'id' in input && typeof input.id === 'string' && 'status' in input && typeof input.status === 'number') {
           const item = pending.get(input.id);
           if (item) { clearTimeout(item.timer); pending.delete(input.id);

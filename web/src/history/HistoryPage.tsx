@@ -35,6 +35,22 @@ function historyPreference(value: unknown) {
   return { deviceId: typeof record.deviceId === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(record.deviceId) ? record.deviceId : '', agent: typeof record.agent === 'string' && record.agent.length <= 100 ? record.agent : '', workspace: typeof record.workspace === 'string' && record.workspace.length <= 2000 ? record.workspace : '' };
 }
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
+async function readHistory<T>(path: string, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted();
+  const controller = new AbortController();
+  const cancel = () => controller.abort(signal.reason);
+  signal.addEventListener('abort', cancel, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error('读取历史会话超时，请重试。')), 30_000);
+  try {
+    const data = await apiRequest<T>(path, { signal: controller.signal });
+    // An abort while reading the JSON body can also end up as an empty response.
+    controller.signal.throwIfAborted();
+    return data;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', cancel);
+  }
+}
 const statusLabels: Record<string, string> = { ready: '等待输入', preparing: '正在准备上下文', queued: '等待执行', launching: '正在连接', running: '正在回复', waiting: '等待处理', failed: '执行失败', completed: '本轮结束', interrupted: '已中断', error: '发生错误', unknown: '运行状态未知' };
 const sourceLabels: Record<string, string> = { available: '可读取', missing: '未找到历史目录', unconfigured: '未配置', error: '无法读取目录' };
 const statusLabel = (value: unknown) => statusLabels[String(value)] || '运行状态未知';
@@ -78,7 +94,8 @@ function HistoryDetail({ id, canExecute, fromTask, executionExcerpt }: { id: str
   const detail = useInfiniteQuery({
     queryKey: ['history', 'detail', id, 'turns'],
     initialPageParam: null as number | null,
-    queryFn: ({ pageParam, signal }) => apiRequest<HistoryDetailResponse>(`/api/agent-sessions/${encodeURIComponent(id)}?turns=10${pageParam === null ? '' : `&before=${pageParam}`}`, { signal }),
+    queryFn: ({ pageParam, signal }) => readHistory<HistoryDetailResponse>(`/api/agent-sessions/${encodeURIComponent(id)}?turns=10${pageParam === null ? '' : `&before=${pageParam}`}`, signal),
+    retry: false,
     getNextPageParam: lastPage => lastPage.turnPage?.before ?? undefined
   });
   const first = detail.data?.pages[0];
@@ -192,19 +209,21 @@ export function HistoryPage({ taskId, fromTask = false }: { taskId?: string | nu
   const snapshot = useQuery({
     queryKey: ['task-center', 'snapshot'],
     queryFn: ({ signal }) => apiRequest<TaskCenterData>('/api/task-center', { signal }),
-    enabled: route.active && hasSessionToken(), refetchOnWindowFocus: false
+    enabled: route.active && hasSessionToken(), staleTime: 15_000, refetchOnWindowFocus: false
   });
   useTaskCenterUpdates(route.active, snapshot.data?.syncVersion);
   const list = useQuery({
     queryKey: ['history', 'list', filters],
-    queryFn: ({ signal }) => apiRequest<HistoryListResponse>(`/api/agent-sessions?${new URLSearchParams({ offset: String(filters.offset), limit: '30', deviceId: filters.deviceId, agent: filters.agent, q: filters.query, workspace: filters.workspace, includeFilters: '1' })}`, { signal }),
+    queryFn: ({ signal }) => readHistory<HistoryListResponse>(`/api/agent-sessions?${new URLSearchParams({ offset: String(filters.offset), limit: '30', deviceId: filters.deviceId, agent: filters.agent, q: filters.query, workspace: filters.workspace, includeFilters: '1' })}`, signal),
     enabled: route.active && hasSessionToken(),
+    staleTime: 15_000, retry: false,
     placeholderData: keepPreviousData,
     refetchOnWindowFocus: false
   });
   const identity = useQuery({
-    queryKey: ['history', 'identity'],
-    queryFn: ({ signal }) => apiRequest<{ permissions: string[] }>('/api/bootstrap', { signal }),
+    queryKey: ['app', 'bootstrap'],
+    queryFn: ({ signal }) => apiRequest<{ permissions?: string[] }>('/api/bootstrap', { signal }),
+    refetchOnMount: query => !query.state.data?.permissions,
     enabled: route.active && hasSessionToken(),
     refetchOnWindowFocus: false
   });
@@ -231,7 +250,7 @@ export function HistoryPage({ taskId, fromTask = false }: { taskId?: string | nu
   const selectedAgent = selectedDevice?.agents.find(agent => agent.id === filters.agent);
   const filterLabel = [filters.deviceId ? deviceNames.get(filters.deviceId) || filters.deviceId : '全部设备',
     filters.agent && (selectedAgent?.label || agentDisplayName(filters.agent)), filters.workspace && projectName(filters.workspace)].filter(Boolean).join(' · ');
-  const canExecute = identity.data?.permissions.includes('work.execute') === true;
+  const canExecute = identity.data?.permissions?.includes('work.execute') === true;
   function selectedConversation() {
     if (route.id) {
       // A local execution may be visible before its native transcript has been indexed.

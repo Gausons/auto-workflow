@@ -1,6 +1,9 @@
+import { createHash } from 'node:crypto';
 import type { Execution, Session, TaskCenterData } from '../shared/taskTypes.js';
 import { codexProviderError } from './agentExecutionError.js';
 
+export const syncedSessionId = (device: string, agent: string, nativeId: string) =>
+  createHash('sha256').update(`${device}\0${agent}:${nativeId}`).digest('hex');
 export const executionSession = (session: Session) => ['codexExecution', 'agentExecution'].includes(session.source || '');
 export const nativeSessionKey = (session: Pick<Session, 'deviceId' | 'agent' | 'nativeId'>) => JSON.stringify([session.deviceId, session.agent, session.nativeId || '']);
 export const sameNativeSession = (left: Session, right: Session) => Boolean(left.nativeId && right.nativeId && nativeSessionKey(left) === nativeSessionKey(right));

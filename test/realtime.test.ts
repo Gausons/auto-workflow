@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
 import { createApp, openDatabase } from '../scripts/testing/database.js';
 import { realtimeProtocol } from '../shared/realtime.js';
+import { maxWindowPacketBytes } from '../shared/windowFrames.js';
 import type { Execution } from '../shared/taskTypes.js';
 
 type Message = Record<string, unknown>;
@@ -39,7 +40,11 @@ async function fixture(t: import('node:test').TestContext) {
   const connect = async (input: unknown) => {
     const socket = new WebSocket(url, realtimeProtocol); clients.push(socket);
     const queue: Message[] = [], waiting: Array<(value: Message) => void> = [];
-    socket.on('message', raw => { const message = JSON.parse(raw.toString()) as Message; const deliver = waiting.shift(); if (deliver) deliver(message); else queue.push(message); });
+    socket.on('message', (raw, binary) => {
+      const message: Message = binary ? { type: 'frame', packet: raw } : JSON.parse(raw.toString());
+      const deliver = waiting.shift();
+      if (deliver) deliver(message); else queue.push(message);
+    });
     await once(socket, 'open'); socket.send(JSON.stringify(input));
     const next = async (type: string): Promise<Message> => {
       while (true) {
@@ -260,7 +265,7 @@ test('window projection isolates personal browser sessions, accounts and device 
     [{ deviceId: 'local', token: member.token }, 403],
     [{ token: '' }, 401], [{ token: tokens.viewer }, 403], [{ token: deviceToken }, 403],
     [{ token: tokens.owner }, 403], [{ token: tokens.other }, 403],
-    [{ role: 'viewer' }, 400], [{ agent: 'bad/id' }, 400], [{ sessionId: 'x' }, 400]
+    [{ role: 'unknown' }, 400], [{ agent: 'bad/id' }, 400], [{ sessionId: 'x' }, 400]
   ] as const) assert.equal((await (await connect({ ...share, ...input })).next('error')).status, status);
 
   const host = await connect({ ...share, deviceId: 'local' });
@@ -273,6 +278,179 @@ test('window projection isolates personal browser sessions, accounts and device 
   db.updateUser('default', connector.id, { enabled: false }, owner);
   host.socket.send(JSON.stringify({ type: 'pong' }));
   assert.equal((await host.next('error')).status, 401);
+});
+
+test('a phone can view the device default without a history session, but never receives a dedicated window', { timeout: 20_000 }, async t => {
+  const { connect, tokens } = await fixture(t);
+  const target = { type: 'subscribe', channel: 'window-share', deviceId: 'remote', agent: 'codex', token: tokens.connector };
+  const viewer = await connect({ ...target, role: 'viewer' });
+  await viewer.next('waiting');
+  const dedicated = await connect({ ...target, role: 'host', sessionId: 'a'.repeat(64) });
+  await dedicated.next('waiting');
+  const host = await connect({ ...target, role: 'host' });
+  const pair = await viewer.next('paired');
+  assert.equal(pair.specific, false);
+  assert.equal((await host.next('paired')).connection, pair.connection);
+  assert.equal(dedicated.queue.length, 0);
+  host.socket.close();
+  await viewer.next('waiting');
+  assert.equal(dedicated.queue.length, 0);
+});
+
+test('a browser relay uses fresh pairs and only follows viewers that support encrypted frames', { timeout: 20_000 }, async t => {
+  const { connect, tokens } = await fixture(t);
+  const target = { type: 'subscribe', channel: 'window-share', deviceId: 'remote', agent: 'codex', token: tokens.connector, frames: true };
+  const host = await connect({ ...target, role: 'host' });
+  await host.next('waiting');
+  const viewer = await connect({ ...target, role: 'viewer' });
+  const first = await viewer.next('paired');
+  assert.equal(first.canRelay, true);
+  assert.equal((await host.next('paired')).connection, first.connection);
+  viewer.socket.send(JSON.stringify({ type: 'relay', connection: first.connection }));
+  const relay = await viewer.next('paired');
+  assert.equal(relay.transport, 'frames');
+  assert.equal(relay.native, false);
+  assert.notEqual(relay.connection, first.connection);
+  assert.equal((await host.next('paired')).connection, relay.connection);
+  viewer.socket.close();
+  await host.next('waiting');
+  const returning = await connect({ ...target, role: 'viewer' });
+  const again = await returning.next('paired');
+  assert.notEqual(again.connection, relay.connection);
+  assert.equal(again.transport, 'frames');
+  returning.socket.send(Buffer.alloc(80));
+  assert.equal((await returning.next('error')).status, 400);
+  await host.next('waiting');
+  const legacy = await connect({ ...target, role: 'viewer', frames: false });
+  const direct = await legacy.next('paired');
+  assert.equal(direct.transport, undefined);
+  assert.equal(direct.canRelay, false);
+  legacy.socket.send(JSON.stringify({ type: 'relay', connection: direct.connection }));
+  assert.equal((await legacy.next('error')).status, 400);
+});
+
+async function windowFixture(t: import('node:test').TestContext) {
+  const f = await fixture(t);
+  const { db, tokens, base, connect } = f;
+  const token = db.exchangeDeviceDeployment(db.issueDeviceDeployment(tokens.connector).deploymentToken).token;
+  const device = { type: 'subscribe', channel: 'device-control', token, deviceId: 'remote', windowPicker: true };
+  const view = { ...device, token: tokens.connector, channel: 'window-share', role: 'viewer', agent: 'codex', frames: true };
+  const source = { ...view, token, role: 'device' };
+  const deny = async (input: object, status = 403) => assert.equal((await (await connect(input)).next('error')).status, status);
+  await deny(device);
+  const response = await fetch(base + '/api/task-center', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'heartbeat', deviceId: device.deviceId, name: 'PC', agents: ['codex', 'claude'], sessions: [] })
+  });
+  assert.equal(response.status, 200); await response.json();
+  const control = await connect(device);
+  await control.next('ready');
+  const viewer = await connect(view);
+  assert.equal((await viewer.next('waiting')).canRequest, true);
+  const ask = () => viewer.socket.send(JSON.stringify({ type: 'request-window' }));
+  return { ...f, device, source, view, viewer, control, ask, deny };
+}
+
+test('only a requested, bound connector can open the picker and claims cannot outlive the phone', { timeout: 20_000 }, async t => {
+  const { tokens, connect, device, view, source, viewer, control, ask, deny } = await windowFixture(t);
+  await deny({ ...device, deviceId: 'another-device' });
+  await deny({ ...source, requestId: randomUUID() });
+  await deny({ ...view, token: device.token });
+  await deny({ ...view, token: tokens.other });
+  await deny({ ...view, token: tokens.owner });
+  await deny({ ...view, token: tokens.viewer });
+  await deny({ ...view, tenantId: 'other' });
+  await deny(view, 409);
+  const sibling = await connect({ ...view, agent: 'claude' });
+  await sibling.next('waiting');
+  ask(); ask();
+  const request = await control.next('window-request');
+  assert.equal(request.agent, 'codex');
+  await viewer.next('selecting');
+  sibling.socket.send(JSON.stringify({ type: 'request-window' }));
+  assert.match(String((await sibling.next('waiting')).message), /其他窗口/);
+  const claim = { ...source, requestId: request.id };
+  for (const override of [{ token: tokens.connector }, { deviceId: 'another-device' }, { agent: 'claude' }, { sessionId: 'e'.repeat(64) }]) {
+    await deny({ ...claim, ...override });
+  }
+  const host = await connect(claim);
+  await host.next('select');
+  await deny(claim);
+  assert.equal(control.queue.some(message => message.type === 'window-request'), false);
+  assert.equal(viewer.queue.some(message => message.type === 'paired'), false);
+  viewer.socket.close();
+  await host.next('ended');
+  await deny(claim);
+  const invalid = await connect({ ...view, agent: 'undeclared' });
+  await invalid.next('waiting');
+  invalid.socket.send(JSON.stringify({ type: 'request-window' }));
+  assert.equal((await invalid.next('error')).status, 400);
+  assert.equal(control.queue.some(message => message.type === 'window-request'), false);
+});
+
+test('reconnecting the PC cancels an unapproved picker and requires another explicit phone request', { timeout: 20_000 }, async t => {
+  const { connect, device, source, viewer, control, ask, deny } = await windowFixture(t);
+  ask();
+  const requestId = (await control.next('window-request')).id;
+  const oldHost = await connect({ ...source, requestId });
+  await oldHost.next('select');
+  const replacement = await connect(device);
+  await replacement.next('ready');
+  await oldHost.next('ended');
+  const reset = await viewer.next('waiting');
+  assert.equal(reset.canRequest, true);
+  assert.match(String(reset.message), /重新连接/);
+  await deny({ ...source, requestId });
+  control.socket.close();
+  await once(control.socket, 'close');
+  assert.equal(replacement.queue.length, 0);
+  ask();
+  const second = await replacement.next('window-request');
+  assert.notEqual(second.id, requestId);
+  const picker = await connect({ ...source, requestId: second.id });
+  await picker.next('select');
+  replacement.socket.close();
+  await picker.next('ended');
+  assert.equal((await viewer.next('waiting')).canRequest, false);
+  assert.equal(viewer.queue.some(event => event.type === 'paired'), false);
+});
+
+test('relayed windows fence delayed frames, cap packet size and recheck the viewer before forwarding', { timeout: 20_000 }, async t => {
+  const { db, tokens, connect, view, source, viewer, control, ask } = await windowFixture(t);
+  const key = Buffer.alloc(65).toString('base64');
+  async function share() {
+    ask();
+    const host = await connect({ ...source, requestId: (await control.next('window-request')).id });
+    await host.next('select');
+    host.socket.send(JSON.stringify({ type: 'ready' }));
+    const { connection, transport } = await viewer.next('paired');
+    assert.equal(transport, 'frames');
+    assert.equal((await host.next('paired')).connection, connection);
+    viewer.socket.send(JSON.stringify({ type: 'viewer-key', connection, key }));
+    await host.next('viewer-key');
+    host.socket.send(JSON.stringify({ type: 'device-key', connection, key }));
+    await viewer.next('device-key');
+    const send = (size = 80) => host.socket.send(Buffer.alloc(size).fill(String(connection), 0, 36));
+    return { host, send };
+  }
+  const first = await share();
+  first.host.socket.send(Buffer.alloc(100).fill(randomUUID(), 0, 36));
+  first.send();
+  assert.equal((await viewer.next('frame')).packet instanceof Buffer, true);
+  first.send();
+  assert.equal((await first.host.next('error')).status, 409);
+  await viewer.next('waiting');
+  const second = await share();
+  second.send(maxWindowPacketBytes + 1);
+  assert.equal((await second.host.next('error')).status, 400);
+  await viewer.next('waiting');
+  const last = await share();
+  db.logout(tokens.connector);
+  last.send();
+  assert.equal((await last.host.next('error')).status, 401);
+  await viewer.next('waiting');
+  assert.equal(viewer.queue.some(message => message.type === 'frame'), false);
+  assert.equal((await (await connect(view)).next('error')).status, 401);
 });
 
 test('window projection follows the device, Agent and session, discards stale answers and releases slots', { timeout: 20_000 }, async t => {

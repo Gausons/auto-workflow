@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { copyFile, mkdtemp, mkdir, readdir, readFile, realpath, rm, writeFile, stat } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, release, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
@@ -28,7 +28,7 @@ test('packed device agent installs and runs outside the repository without TypeS
   await exec('pnpm', ['--dir', path.join(root, 'packages/device-agent'), 'pack', '--pack-destination', directory], { cwd: root, timeout: 30000 });
   const archive = path.join(directory, (await readdir(directory)).find(name => name.endsWith('.tgz'))!);
   const { stdout: listing } = await exec('tar', ['-tzf', archive]);
-  assert.deepEqual(listing.trim().split('\n').sort(), ['package/README.md', 'package/dist/LICENSE', 'package/dist/agent.mjs', 'package/package.json']);
+  assert.deepEqual(listing.trim().split('\n').sort(), ['package/README.md', 'package/dist/LICENSE', 'package/dist/agent.mjs', 'package/dist/windowCapture.swift', 'package/package.json']);
   const releaseRoot = path.join(directory, 'release');
   await mkdir(path.join(releaseRoot, 'packages/device-agent'), { recursive: true });
   await mkdir(path.join(releaseRoot, 'dist/device-agent'), { recursive: true });
@@ -154,12 +154,29 @@ test('packed device agent installs and runs outside the repository without TypeS
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   let subscriptions = 0;
+  const macPicker = process.platform === 'darwin' && Number(release().split('.')[0]) >= 23;
+  const windowId = '1167a9de-b676-45d4-aa74-97d028c46ff9';
+  const claims: string[] = [];
   const realtime = new WebSocketServer({ server, path: '/api/realtime' });
   realtime.on('connection', socket => socket.on('message', raw => {
-    const input = JSON.parse(raw.toString()) as { type: string; token?: string };
+    const input = JSON.parse(raw.toString()) as { type: string; token?: string; channel?: string; windowPicker?: boolean;
+      role?: string; requestId?: string; deviceId: string; agent?: string };
     if (input.type === 'subscribe') {
+      if (input.channel === 'window-share') {
+        assert.equal(input.role, 'device');
+        assert.equal(input.token, sessionToken);
+        assert.equal(input.requestId, windowId);
+        assert.equal(input.agent, 'codex');
+        claims.push(input.deviceId);
+        // End the claim before the select message. Never access the OS picker in a package test.
+        socket.send(JSON.stringify({ type: 'ended' }));
+        return;
+      }
       assert.equal(input.token, sessionToken); subscriptions++;
       socket.send(JSON.stringify({ type: 'ready', channel: 'device-control' }));
+      if (input.windowPicker && subscriptions === 1) {
+        socket.send(JSON.stringify({ type: 'window-request', id: windowId, agent: 'codex' }));
+      }
     }
   }));
   t.after(() => new Promise<void>((resolve, reject) => { server.close(error => error ? reject(error) : resolve()); server.closeAllConnections(); }));
@@ -298,6 +315,8 @@ test('packed device agent installs and runs outside the repository without TypeS
     const current = (await listConnectors(directory)).find(item => item.status === 'running')!;
     assert.ok(current);
     const deviceId = heartbeats.at(-1)!.deviceId;
+    for (let attempt = 0; macPicker && !claims.length && attempt < 50; attempt++) await delay(100);
+    assert.deepEqual(claims, macPicker ? [deviceId] : []);
     const heartbeatCount = heartbeats.length;
     for (const socket of realtime.clients) socket.close(1012, 'fixture server restart');
     for (let attempt = 0; subscriptions < before + 2 && attempt < 50; attempt++) await delay(100);

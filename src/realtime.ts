@@ -4,7 +4,7 @@ import type { Environment } from './issueSources/types.js';
 import type { Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
-import type { openDatabase } from './database.js';
+import { hashToken, type openDatabase } from './database.js';
 import type { createTenantRuntime } from './tenantRuntime.js';
 import { httpError, permissionForRealtimeChannel, permissionsFor } from './rbac.js';
 import { realtimeMaxPayload, realtimeProtocol, type ExecutionFeedback, type RealtimeEvent, type RealtimeSubscription } from '../shared/realtime.js';
@@ -14,7 +14,8 @@ type Principal = NonNullable<ReturnType<Database['authenticateSession']>>;
 const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 export function createRealtime(server: Server, database: Database, runtimeFor: (principal: Principal['tenant']) => ReturnType<typeof createTenantRuntime>, environment: Environment = {}) {
-  const joinWindowShare = createWindowShares(environment);
+  const windows = createWindowShares(environment);
+  const deviceKey = (actor: Principal, deviceId: string) => JSON.stringify([actor.tenant.id, actor.user.id, deviceId]);
   const sockets = new WebSocketServer({ noServer: true, maxPayload: realtimeMaxPayload, perMessageDeflate: false });
   let closing = false;
   const reject = (socket: Duplex, status: number) => {
@@ -29,8 +30,8 @@ export function createRealtime(server: Server, database: Database, runtimeFor: (
     if (url.pathname !== '/api/realtime') { reject(socket, 404); return; }
     if (url.search || req.headers['sec-websocket-protocol'] !== realtimeProtocol) { reject(socket, 400); return; }
     sockets.handleUpgrade(req, socket, head, ws => {
-      let token = '', principal: Principal | null = null, subscription: RealtimeSubscription | { channel: 'window-share'; deviceId: string } | null = null;
-      let share: ReturnType<typeof joinWindowShare> | undefined;
+      let token = '', principal: Principal | null = null, subscription: RealtimeSubscription | { channel: 'window-share'; deviceId: string; native: boolean } | null = null;
+      let share: ReturnType<typeof windows.join> | undefined, unregisterPicker: (() => void) | undefined;
       let listener: { check(): void; close(): void } | undefined, reporting = false, lastPong = Date.now();
       const send = (value: unknown) => {
         if (ws.readyState !== WebSocket.OPEN) return;
@@ -47,8 +48,10 @@ export function createRealtime(server: Server, database: Database, runtimeFor: (
         if (!current) throw httpError(401, '请重新登录个人账号');
         if (!principal || current.tenant.id !== principal.tenant.id || current.user.id !== principal.user.id ||
           !permissionsFor(current.user.role).includes(permissionForRealtimeChannel(subscription?.channel) || '')) throw httpError(403, '实时连接权限已失效');
-        if (subscription?.channel === 'window-share' && (current.scope !== 'browser' || current.user.isWorkspaceMember)) {
-          throw httpError(403, '仅允许在个人空间使用浏览器投屏');
+        if (subscription?.channel === 'window-share' && (current.user.isWorkspaceMember ||
+            (subscription.native && subscription.deviceId === 'local') ||
+            (current.scope !== 'browser' && (!subscription.native || current.connectorDeviceId !== subscription.deviceId)))) {
+          throw httpError(403, '仅允许在个人空间查看自己的设备窗口');
         }
         const deviceId = subscription?.channel === 'device-control' || (subscription?.channel === 'window-share' && subscription.deviceId !== 'local')
           ? subscription.deviceId : undefined;
@@ -70,6 +73,7 @@ export function createRealtime(server: Server, database: Database, runtimeFor: (
         clearTimeout(authTimeout);
         clearInterval(heartbeat);
         listener?.close();
+        unregisterPicker?.();
         try { share?.close(); }
         catch { console.error('投屏连接关闭时未能写入结束审计记录'); }
       };
@@ -77,7 +81,14 @@ export function createRealtime(server: Server, database: Database, runtimeFor: (
       ws.on('message', (raw, binary) => {
         if (ws.readyState !== WebSocket.OPEN) return;
         try {
-          if (binary) throw httpError(400, '实时连接只接受 JSON 文本');
+          if (binary) {
+            if (!share || !Buffer.isBuffer(raw)) {
+              throw httpError(400, '仅设备窗口通道接受二进制画面');
+            }
+            authorize();
+            share.frame(raw);
+            return;
+          }
           const text = raw.toString();
           if (share && Buffer.byteLength(text) > 65536) throw httpError(400, '投屏协商数据过长');
           if (!subscription && Buffer.byteLength(text) > 16_384) throw httpError(400, '实时认证消息过长');
@@ -88,7 +99,9 @@ export function createRealtime(server: Server, database: Database, runtimeFor: (
             if (input.type !== 'subscribe' || typeof input.token !== 'string' || input.token.length > 512) throw httpError(401, '请登录个人账号');
             token = input.token; principal = database.authenticateSession(token);
             if (!principal) throw httpError(401, '请登录个人账号');
-            if (principal.scope === 'connector' && input.channel !== 'device-control') throw httpError(403, '设备会话只能订阅设备控制通道');
+            if (principal.scope === 'connector' && input.channel !== 'device-control' && !(input.channel === 'window-share' && input.role === 'device')) {
+              throw httpError(403, '此通道不允许设备会话订阅');
+            }
             if (req.headers['x-tenant-id'] && req.headers['x-tenant-id'] !== principal.tenant.id || input.tenantId && input.tenantId !== principal.tenant.id) throw httpError(403, '登录会话不属于指定账号空间');
             const permission = permissionForRealtimeChannel(input.channel);
             if (!permission) throw httpError(404, '实时订阅不存在');
@@ -99,10 +112,15 @@ export function createRealtime(server: Server, database: Database, runtimeFor: (
             if (input.channel === 'window-share') {
               const target = parseWindowTarget(input);
               if (!target) throw httpError(400, '投屏目标无效');
-              subscription = { channel: 'window-share', deviceId: target.deviceId };
+              subscription = { channel: 'window-share', deviceId: target.deviceId, native: input.role === 'device' };
               const actor = authorize();
-              share = joinWindowShare(JSON.stringify([actor.tenant.id, actor.user.id, target.deviceId, target.agent]), input.role, {
-                sessionId: target.sessionId,
+              share = windows.join(deviceKey(actor, target.deviceId), target.agent, input.role, {
+                sessionId: target.sessionId, requestId: input.requestId, sessionHash: hashToken(token), frames: input.frames === true,
+                frame(packet) {
+                  if (ws.readyState !== WebSocket.OPEN) return;
+                  if (ws.bufferedAmount > 1_000_000) { ws.close(1013, '窗口连接积压'); return; }
+                  ws.send(packet);
+                },
                 authorize, send, end(message) {
                   if (ws.readyState !== WebSocket.OPEN) return;
                   send({ type: 'ended', message });
@@ -122,6 +140,21 @@ export function createRealtime(server: Server, database: Database, runtimeFor: (
             listener = runtimeFor(principal.tenant).subscribeRealtime(subscription, principal.user.id, (event: RealtimeEvent) => {
               try { authorize(); send(event); } catch (error) { fail(error); }
             }, fail, principal.connectorDeviceId);
+            if (subscription.channel === 'device-control' && input.windowPicker === true && !principal.user.isWorkspaceMember) {
+              const { deviceId } = subscription;
+              if (principal.scope === 'connector' && principal.connectorDeviceId !== deviceId) throw httpError(403, '连接器凭据未绑定此设备');
+              unregisterPicker = windows.register(deviceKey(principal, deviceId), {
+                sessionHash: hashToken(token), request(id, agent) {
+                  const actor = authorize();
+                  const device = database.readDeviceControlState(actor.tenant.id, deviceId).devices[0];
+                  if (!device?.agents.includes(agent) && !device?.codexProjects?.some(project => (project.agent || 'codex') === agent)) {
+                    throw httpError(400, '该电脑未提供此 Agent');
+                  }
+                  database.audit(actor.tenant.id, actor.user, 'window_share.requested', id, { deviceId, agent });
+                  send({ type: 'window-request', id, agent });
+                }
+              });
+            }
             clearTimeout(authTimeout); send({ type: 'ready', channel: subscription.channel }); return;
           }
           const actor = authorize();

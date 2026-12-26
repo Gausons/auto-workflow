@@ -1058,6 +1058,31 @@ test('history listing merges, filters and paginates managed conversations withou
   await assert.rejects(f.service.historyList(new URLSearchParams({ limit: '0' })), { statusCode: 400 });
 });
 
+test('history matches the first equally recent execution by device, agent and native thread', async t => {
+  const f = await fixture(t);
+  const center = createTaskCenter({ database: f.database, tenantId: 'default', history: f.history });
+  const nativeId = 'same-id', updatedAt = '2026-10-02T00:00:00Z';
+  for (const deviceId of ['dev-a', 'dev-b']) {
+    await center.command({ action: 'heartbeat', deviceId, name: deviceId, agents: ['codex'], sessions: [
+      { nativeId, agent: 'codex', title: deviceId, updatedAt, remoteHistory: {
+        offset: 0, total: 1, sourcePartial: false, truncated: false, messages: [{ role: 'user', text: '详细消息' }]
+      } }
+    ] }, { id: 'owner' });
+  }
+  f.database.mutateTaskCenter('default', data => {
+    const job = { deviceId: 'dev-a', threadId: nativeId, taskId: 't', title: '执行', prompt: '请求', cwd: '', contextVersion: 1, createdAt: updatedAt, updatedAt };
+    data.executions.push({ ...job, id: 'first', status: 'failed', message: '原始错误' },
+      { ...job, id: 'second', status: 'completed' }, { ...job, id: 'other', agent: 'claude', status: 'running' });
+  });
+  const result = await f.service.historyList(new URLSearchParams({ q: nativeId }));
+  assert.equal(result.total, 2);
+  const a = result.sessions.find(s => s.deviceId === 'dev-a')!;
+  assert.ok('executionError' in a && a.executionError === '原始错误');
+  const b = result.sessions.find(s => s.deviceId === 'dev-b')!;
+  assert.ok('status' in b && b.status === 'unknown');
+  assert.equal(f.service.remoteDetail(a.id)?.messages[0]?.text, '详细消息');
+});
+
 test('history facets and counts are scoped by device and agent before pagination', async t => {
   const f = await fixture(t);
   const updatedAt = '2026-10-02T00:00:00Z';

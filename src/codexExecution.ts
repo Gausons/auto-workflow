@@ -58,8 +58,8 @@ interface CodexThread { id: string; path?: string; status?: { type?: string }; t
 interface InteractionInput { decision?: string; answers?: Record<string, string> }
 interface TaskCenterDatabase {
   otherDeviceActivity?(tenantId: string, device: Device): DeviceActivity[];
-  readTaskCenter(tenantId: string): TaskCenterData;
-  mutateTaskCenter<T>(tenantId: string, update: (data: TaskCenterData) => T): T;
+  readTaskCenter(tenantId: string, options?: { compact?: boolean; historyIds?: string[] }): TaskCenterData;
+  mutateTaskCenter<T>(tenantId: string, update: (data: TaskCenterData) => T, historySelection?: string[]): T;
 }
 interface ExecutionRunner {
   projects?(root: string): Promise<AgentProject[]>;
@@ -556,6 +556,7 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
     }
     return new AgentRunnerSet(entries);
   })();
+  const readControl = () => database.readTaskCenter(tenantId, { historyIds: [] });
   database.mutateTaskCenter(tenantId, (data) => {
     data.executions ||= [];
     for (const job of data.executions) {
@@ -565,7 +566,7 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
       job.status = 'unknown'; job.request = null; job.message = '工作台已重启，请核对原 Agent 会话，避免重复执行';
       const task = data.tasks.find((item) => item.id === job.taskId); if (task) { task.status = 'error'; task.revision++; }
     }
-  });
+  }, []);
   const localProjects = async (fresh = false) => {
     if (!canExecuteLocally) return [];
     const configured = workspace();
@@ -586,7 +587,7 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
     let target: ChatDelivery | undefined;
     if (job.chatDelivery) {
       requireLocalExecution();
-      const queued = database.readTaskCenter(tenantId).executions.find(item => item.id === job.id);
+      const queued = readControl().executions.find(item => item.id === job.id);
       if (!queued?.chatDelivery || queued.status !== 'queued' || queued.deviceId !== 'local') return;
       target = await prepareChatDelivery(resolveLocalDirectory(workspace(), queued.cwd));
     }
@@ -633,7 +634,7 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
       let localError: string | null = null, projects: TargetProject[] = [];
       try { projects = await localProjects(true); }
       catch (error: unknown) { localProjectCache = { at: 0, root: '', projects: [] }; localError = asError(error).message; }
-      const data = database.readTaskCenter(tenantId), devices = data.devices;
+      const data = database.readTaskCenter(tenantId, { compact: true }), devices = data.devices;
       for (const d of devices) for (const p of d.codexProjects || []) projects.push({ ...p, deviceId: d.id, deviceName: d.name, online: Date.now() - Date.parse(d.lastSeen) < 90000, commonDirectories: [], gitBranches: d.capabilities?.gitBranches === true, taskAttachments: d.capabilities?.taskAttachments === true, collaborationSessions: d.capabilities?.collaborationSessions === true });
       const hidden = new Set(visibleOnly ? data.hiddenDeviceIds : []);
       projects = projects.filter(project => !hidden.has(project.deviceId))
@@ -655,7 +656,7 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
       if (!['switch', 'create'].includes(input.action || '')) throw httpError(400, '分支操作无效');
       if (localBranchChanges.has(repo)) throw httpError(409, '此仓库正在处理分支操作，请稍后重试');
       const change = (async () => {
-        const activeJobs = database.readTaskCenter(tenantId).executions.filter(job => job.deviceId === 'local' && isExecutionUnresolved(job));
+        const activeJobs = readControl().executions.filter(job => job.deviceId === 'local' && isExecutionUnresolved(job));
         const activeRepos = await Promise.all(activeJobs.map(job => gitRoot(job.cwd).catch(() => '')));
         if (activeRepos.includes(repo)) throw httpError(409, '此仓库有任务正在执行，请结束后再切换分支');
         return switchGitBranch(cwd, input.branch, input.action === 'create');
@@ -674,12 +675,13 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
         const request = { id: randomUUID(), deviceId, projectId: input.projectId || null, requestedBy: actor.id!, status: 'pending' as const, createdAt: timestamp(), updatedAt: timestamp() };
         (data.directoryRequests ||= []).push(request); data.directoryRequests = data.directoryRequests.slice(-100);
         return { requestId: request.id, status: request.status };
-      });
+      }, []);
     },
     directoryStatus(input: DirectoryInput, actor: Actor = {}) {
-      const request = database.readTaskCenter(tenantId).directoryRequests?.find((item) => item.id === input.requestId);
+      const data = readControl();
+      const request = data.directoryRequests?.find((item) => item.id === input.requestId);
       if (!request) throw httpError(404, '目录选择请求不存在');
-      const device = database.readTaskCenter(tenantId).devices.find((item) => item.id === request.deviceId);
+      const device = data.devices.find((item) => item.id === request.deviceId);
       if (!device || request.requestedBy !== actor.id) throw httpError(403, '无权查看该目录选择请求');
       return structuredClone(request);
     },
@@ -697,7 +699,7 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
         request.status = input.cwd ? 'completed' : input.cancelled ? 'cancelled' : 'failed';
         request.cwd = input.cwd || null; request.message = input.message ? String(input.message).slice(0, 2000) : null; request.updatedAt = timestamp();
         return { requestId: request.id, status: request.status };
-      });
+      }, []);
     },
     async execute(input: ExecuteInput, actor: Actor = {}) {
       const attachments = decodeAttachments(input.attachments);
@@ -739,7 +741,7 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
         (data.executions ||= []).push(job); task.status = 'running'; task.revision++; task.updatedAt = timestamp();
         task.events.unshift({ id: randomUUID(), at: task.updatedAt, message: `已提交 ${job.agentLabel} 执行（${job.protocol === 'acp' ? 'ACP' : '原通道'}）` });
         return structuredClone(job);
-      });
+      }, input.sourceSessionId ? [input.sourceSessionId] : []);
       } catch (error) { if (saved.directory) await rm(saved.directory, { recursive: true, force: true }); throw error; }
       this.launch(job);
       return { executionId: job.id };
@@ -788,17 +790,17 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
       return { executionId: result.job.id, taskId: result.job.taskId };
     },
     async historyExecution(id: string) {
-      const remote = database.readTaskCenter(tenantId).sessions.some(item => item.id === id && item.deviceId !== 'local');
+      const remote = database.readTaskCenter(tenantId, { historyIds: [id] }).sessions.some(item => item.id === id && item.deviceId !== 'local');
       if (!remote) {
         if (!history) throw httpError(503, '历史会话服务不可用');
         await history.resolveSource(id);
       }
-      const executions = database.readTaskCenter(tenantId).executions?.filter((item) => item.historySessionId === id).map(publicExecution) || [];
+      const executions = readControl().executions?.filter((item) => item.historySessionId === id).map(publicExecution) || [];
       const job = executions.at(-1);
       return { executions, execution: job?.status === 'failed' && /already has an active writer/i.test(job.message || '') ? { ...job, status: 'blocked', errorCode: 'CODEX_THREAD_BUSY', message: writerConflictMessage } : job || null };
     },
     async action(input: ActionInput, actor: Actor = {}) {
-      const snapshot = database.readTaskCenter(tenantId);
+      const snapshot = readControl();
       const job = snapshot.executions?.find((item) => item.id === input.executionId);
       if (!job) throw httpError(404, '执行不存在');
       if (actor.connectorDeviceId !== undefined && actor.connectorDeviceId !== job.deviceId) throw httpError(403, '执行不属于此设备');
@@ -814,7 +816,7 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
         return { executionId: job.id };
       }
       if (input.action === 'attachments') {
-        const device = database.readTaskCenter(tenantId).devices.find(item => item.id === job.deviceId);
+        const device = snapshot.devices.find(item => item.id === job.deviceId);
         if (job.deviceId === 'local' || !actor.id || device?.owner !== actor.id || (device.sharedFromPersonal && actor.sharedDeviceId !== device.id)) throw httpError(403, '只有目标设备的连接器账号可以读取附件');
         if (job.status !== 'launching') throw httpError(409, '请先领取执行，再读取附件');
         const files = await Promise.all((job.attachments || []).map(async file => {
@@ -954,7 +956,7 @@ export function createCodexExecution({ database, tenantId, workspace, history, a
           if (input.action === 'respond' && saved.status !== 'waiting') throw httpError(409, 'Codex 当前没有待处理请求');
           saved.control = { id: randomUUID(), action: input.action!, decision: input.decision, answers: input.answers };
           return { executionId: saved.id };
-        });
+        }, []);
       }
       requireLocalExecution();
       if (localControls.has(job.id)) throw httpError(409, '此执行正在处理上一条操作，请稍后重试');

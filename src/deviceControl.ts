@@ -106,7 +106,8 @@ export function createDeviceControl(database: ReturnType<typeof openDatabase>, t
   return {
     snapshot, subscribe,
     syncSnapshot(userId: string, boundDevice?: string): TaskCenterData {
-      const data = database.readTaskCenter(tenantId);
+      const readSync = (id: string) => database.readTaskCenter(id, { compact: true });
+      const data = readSync(tenantId);
       const devices = data.devices.filter(device => device.owner === userId && !device.sharedFromPersonal)
         .map(device => ({ ...device, online: Date.now() - Date.parse(device.lastSeen) < 90_000 }));
       const owned = new Set(devices.map(device => device.id));
@@ -116,7 +117,7 @@ export function createDeviceControl(database: ReturnType<typeof openDatabase>, t
       // prompts are delivered through the selected device's control endpoint.
       const sessions = data.sessions.filter(session => owned.has(session.deviceId) && targets.has(session.id))
         .map(({ id, nativeId, deviceId, agent, title, cwd, updatedAt }) => ({ id, nativeId, deviceId, agent, title, cwd, updatedAt }));
-      for (const scope of sharedDeviceScopes(database, tenantId, userId, boundDevice)) {
+      for (const scope of sharedDeviceScopes(database, tenantId, userId, boundDevice, readSync)) {
         const packets = scope.data.handoffs.filter(h => scope.devices.has(h.deviceId));
         handoffs.push(...packets);
         const referenced = new Set(packets.map(h => h.targetSessionId));

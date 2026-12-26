@@ -78,7 +78,7 @@ function NavLabel({ children, short }: { children: string; short: string }) {
 }
 
 function Shell() {
-  const bootstrap = useQuery({ queryKey: ['app', 'bootstrap'], queryFn: ({ signal }) => apiRequest<Bootstrap>('/api/bootstrap', { signal }) }).data!;
+  const bootstrap = useQuery({ queryKey: ['app', 'bootstrap'], queryFn: ({ signal }) => apiRequest<Bootstrap>('/api/bootstrap', { signal }), refetchOnMount: false }).data!;
   const location = useLocation();
   const navigate = useNavigate();
   const activeSessionId = useMatch('/history/:id')?.params.id;
